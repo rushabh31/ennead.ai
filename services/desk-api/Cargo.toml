@@ -44,6 +44,7 @@ url = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+brokers = { workspace = true, features = ["testkit"] }
 http-body-util = { workspace = true }
 tower = { workspace = true }
 tempfile = { workspace = true }

@@ -6,6 +6,8 @@ pub mod capabilities;
 pub mod conformance;
 pub mod robinhood_mcp;
 pub mod simulator;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 pub mod types;
 
 pub use capabilities::{capabilities_for, Capabilities, CapabilityQuery, McpIdentity, McpTool};

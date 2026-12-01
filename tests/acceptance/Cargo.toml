@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+default = []
+# Enables the test-only alpaca-stub binary. Never part of the release build.
+stub = ["brokers/testkit"]
+
+[[bin]]
+name = "alpaca-stub"
+path = "src/bin/alpaca-stub.rs"
+required-features = ["stub"]
+
 [dev-dependencies]
 domain = { workspace = true }
 market = { workspace = true }
@@ -11,7 +21,7 @@ features = { workspace = true }
 strategy = { workspace = true }
 risk = { workspace = true }
 execution = { workspace = true }
-brokers = { workspace = true }
+brokers = { workspace = true, features = ["testkit"] }
 ledger = { workspace = true }
 sim = { workspace = true }
 storage = { workspace = true }

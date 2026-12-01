@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Test-only: Alpaca stub/mocks. Must never be enabled in release builds (scripts/check-release-features.sh).
+testkit = ["dep:wiremock"]
+
 [dependencies]
 domain = { workspace = true }
 sim = { workspace = true }
@@ -26,6 +31,7 @@ hex = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
+wiremock = { workspace = true, optional = true }
 
 [dev-dependencies]
 wiremock = { workspace = true }

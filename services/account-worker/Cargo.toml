@@ -31,6 +31,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+brokers = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
 rust_decimal_macros = { workspace = true }
 proptest = { workspace = true }
