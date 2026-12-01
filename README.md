@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-dark.gif">
-  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-light.gif">
-  <img src="assets/ennead-banner-light.gif" alt="Ennead AI: your AI trader team. Research, challenge, plan, you approve." width="1000">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-v2-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-v2-light.gif">
+  <img src="assets/ennead-banner-v2-light.gif" alt="Ennead AI: your autonomous AI trading team. You set the limits, then research, challenge, trade." width="1000">
 </picture>
 
 ### Nine agents research every trade. Deterministic code checks, sizes and books it.
