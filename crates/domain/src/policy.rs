@@ -101,12 +101,26 @@ const STRATEGIES: [(&str, &str); 3] = [
 const LEGACY_IDS: [(&str, &str); 1] = [("event-continuation@3", "Event continuation")];
 
 pub fn strategy_id_for_label(label: &str) -> Option<&'static str> {
-    STRATEGIES
-        .iter()
-        .find(|(l, _)| *l == label)
-        .map(|(_, id)| *id)
+    strategy_id_for_label_in(&STRATEGIES, label)
 }
 
+/// `strategy_id_for_label` against an explicit "current" table (so tests can model a future
+/// version replacing `@5` as current).
+pub fn strategy_id_for_label_in(
+    current: &[(&'static str, &'static str)],
+    label: &str,
+) -> Option<&'static str> {
+    current.iter().find(|(l, _)| *l == label).map(|(_, id)| *id)
+}
+
+/// The current label -> id table (the argument `strategy_id_for_label_in` takes by default).
+pub fn current_strategies() -> &'static [(&'static str, &'static str)] {
+    &STRATEGIES
+}
+
+/// Label of ANY known fixture version id: current, legacy, or any fixture version ever paired in
+/// `MARKET_SIBLING`, so retiring a version from `STRATEGIES` never makes its label unresolvable.
+/// Market-only ids stay `None` here (see `display_label_for_id`).
 pub fn strategy_label_for_id(id: &str) -> Option<&'static str> {
     STRATEGIES
         .iter()
@@ -114,6 +128,34 @@ pub fn strategy_label_for_id(id: &str) -> Option<&'static str> {
         .chain(LEGACY_IDS.iter().copied())
         .find(|(i, _)| *i == id)
         .map(|(_, l)| l)
+        .or_else(|| {
+            // Every fixture version ever shipped is in MARKET_SIBLING; resolve it through the
+            // label whose id family matches.
+            let (name, _) = split_version(id)?;
+            MARKET_SIBLING.iter().find(|(f, _)| *f == id).and_then(|_| {
+                STRATEGIES
+                    .iter()
+                    .chain(MARKET_STRATEGIES.iter())
+                    .chain(LEGACY_IDS.iter())
+                    .map(|(l, i)| (*l, *i))
+                    .find(|(_, i)| split_version(i).map(|(n, _)| n) == Some(name))
+                    .map(|(l, _)| l)
+            })
+        })
+}
+
+/// The `'static` form of a known fixture version id (so a mandate can keep its pin).
+pub fn known_fixture_id(id: &str) -> Option<&'static str> {
+    MARKET_SIBLING
+        .iter()
+        .find(|(f, _)| *f == id)
+        .map(|(f, _)| *f)
+}
+
+/// True only for fixture versions whose stored mandate digests predate `strategy_id` in the
+/// digested fields (the seeded `event-continuation@3`). Every other version's digest includes it.
+pub fn is_legacy_digest_id(id: &str) -> bool {
+    id == "event-continuation@3"
 }
 
 /// The market-data version a strategy label selects for a new Market mandate

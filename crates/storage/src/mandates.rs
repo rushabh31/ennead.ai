@@ -9,7 +9,10 @@ use domain::enums::Authority;
 use domain::error::{ApiError, DomainError, ErrorCode};
 use domain::ids::{AccountId, MandateId, TenantId, UserId};
 use domain::money::{fmt2, parse_decimal, Currency};
-use domain::policy::{strategy_id_for_label, strategy_label_for_id, MandatePolicy};
+use domain::policy::{
+    current_strategies, is_legacy_digest_id, strategy_id_for_label_in, strategy_label_for_id,
+    MandatePolicy,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -125,6 +128,15 @@ impl Terms {
     /// the first pin keeps that pin (an `@3` mandate stays `@3` on a Save that leaves the strategy
     /// unchanged); a different label maps to the current id. A mandate never moves by itself.
     fn parse(i: &MandateInput, pinned: Option<&[String]>) -> Result<Self, StorageError> {
+        Self::parse_in(i, pinned, current_strategies())
+    }
+
+    /// `parse` against an explicit current-strategy table (tests model a newer current version).
+    fn parse_in(
+        i: &MandateInput,
+        pinned: Option<&[String]>,
+        current: &[(&'static str, &'static str)],
+    ) -> Result<Self, StorageError> {
         let bad = || api(ErrorCode::Validation, LIMITS_MESSAGE);
         let money = |s: &str| {
             parse_decimal(s)
@@ -145,7 +157,7 @@ impl Terms {
                 .filter(|id| strategy_label_for_id(id) == Some(i.strategy.as_str()))
             {
                 Some(id) => id.clone(),
-                None => strategy_id_for_label(&i.strategy)
+                None => strategy_id_for_label_in(current, &i.strategy)
                     .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?
                     .to_string(),
             },
@@ -174,10 +186,11 @@ impl Terms {
             "daily_model_budget": fmt2(self.daily_model_budget), "strategy": self.strategy_label,
             "authority": self.authority.as_str(),
         });
-        // The pinned id binds the digest, except for a legacy pin (e.g. `@3`): its digest keeps the
-        // form it was created with, so a Save that changes nothing leaves it unchanged. A move to
-        // the current id adds `strategy_id`, which changes the digest.
-        if strategy_id_for_label(&self.strategy_label) == Some(self.strategy_id.as_str()) {
+        // The pinned id binds the digest, except for the ids whose stored digests predate
+        // `strategy_id` (`is_legacy_digest_id`, i.e. the seeded `@3`): those keep their original
+        // form so a Save that changes nothing leaves them unchanged. Every other id, current or
+        // not, is included, so retiring a version from "current" never changes a digest.
+        if !is_legacy_digest_id(&self.strategy_id) {
             fields["strategy_id"] = json!(self.strategy_id);
         }
         seed::policy_digest(&fields, policy)
@@ -472,11 +485,24 @@ pub async fn patch(
     if_match: Option<i32>,
     input: &MandateInput,
 ) -> Result<MandateDto, StorageError> {
+    patch_in(tx, tenant, user, id, if_match, input, current_strategies()).await
+}
+
+/// `patch` against an explicit current-strategy table (tests model a newer current version).
+async fn patch_in(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    user: UserId,
+    id: MandateId,
+    if_match: Option<i32>,
+    input: &MandateInput,
+    table: &[(&'static str, &'static str)],
+) -> Result<MandateDto, StorageError> {
     let current = lock(tx, id).await?;
     if if_match != Some(current.revision) {
         return Err(stale(tx, id).await?);
     }
-    let terms = Terms::parse(input, Some(&current.strategy_version_ids))?;
+    let terms = Terms::parse_in(input, Some(&current.strategy_version_ids), table)?;
     let policy = input.policy.clone().unwrap_or(current.policy);
     check_policy(&policy)?;
     let revision = current.revision + 1;
@@ -817,4 +843,133 @@ pub async fn set_paused(
     )
     .await?;
     get(tx, id).await
+}
+#[cfg(test)]
+mod platform_pin_tests {
+    use super::*;
+    use crate::testkit::{role_pool, seeded};
+    use crate::tx;
+    use sqlx::PgPool;
+
+    /// A future table where `@7` replaced `@5` as the current Event continuation.
+    const AT7: [(&str, &str); 3] = [
+        ("Event continuation", "event-continuation@7"),
+        ("Range breakout", "range-breakout@2"),
+        ("Trend following", "trend-following@4"),
+    ];
+
+    fn input(strategy: &str) -> MandateInput {
+        serde_json::from_value(serde_json::json!({
+            "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00",
+            "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
+            "strategy": strategy, "authority": "review"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_keeps_a_pin_while_the_label_is_unchanged_and_moves_on_a_label_change() {
+        let i = input("Event continuation");
+        let kept =
+            Terms::parse_in(&i, Some(&["event-continuation@5".to_string()][..]), &AT7).unwrap();
+        assert_eq!(kept.strategy_id, "event-continuation@5");
+        let new = Terms::parse_in(&i, None, &AT7).unwrap();
+        assert_eq!(new.strategy_id, "event-continuation@7");
+        // A label change moves to the new label's current version.
+        let moved = Terms::parse_in(
+            &input("Range breakout"),
+            Some(&["event-continuation@5".to_string()][..]),
+            &AT7,
+        )
+        .unwrap();
+        assert_eq!(moved.strategy_id, "range-breakout@2");
+        // A legacy @3 pin is kept too (as before).
+        let legacy =
+            Terms::parse_in(&i, Some(&["event-continuation@3".to_string()][..]), &AT7).unwrap();
+        assert_eq!(legacy.strategy_id, "event-continuation@3");
+    }
+
+    #[test]
+    fn digest_includes_strategy_id_except_for_legacy_ids() {
+        let i = input("Event continuation");
+        let p = MandatePolicy::default();
+        let d5 = Terms::parse_in(&i, Some(&["event-continuation@5".to_string()][..]), &AT7)
+            .unwrap()
+            .digest(&p);
+        let d7 = Terms::parse_in(&i, None, &AT7).unwrap().digest(&p);
+        assert_ne!(d5, d7);
+        let mut legacy = Terms::parse_in(&i, None, &AT7).unwrap();
+        legacy.strategy_id = "event-continuation@3".to_string();
+        let fields = serde_json::json!({
+            "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00",
+            "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
+            "strategy": "Event continuation", "authority": "review",
+        });
+        assert_eq!(legacy.digest(&p), crate::seed::policy_digest(&fields, &p));
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn an_at5_mandate_saved_unchanged_when_at7_is_current_keeps_pin_digest_and_activity(
+        owner: PgPool,
+    ) {
+        let t = seeded(&owner).await;
+        let api = role_pool(&owner, "desk_api").await;
+        let (tenant, user, id) = (t.ids.tenant, t.ids.user, t.ids.mandate);
+        let i = input("Event continuation");
+        let edited = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM desk.activity WHERE message LIKE '%Mandate edited%'",
+            )
+            .fetch_one(&owner)
+            .await
+            .unwrap()
+        };
+        // Seeded @3, moved to @5 by a label round trip (today's table).
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let at3 = get(&mut tr, id).await.unwrap();
+        let other = patch(
+            &mut tr,
+            tenant,
+            user,
+            id,
+            Some(at3.revision),
+            &input("Range breakout"),
+        )
+        .await
+        .unwrap();
+        let at5 = patch(&mut tr, tenant, user, id, Some(other.revision), &i)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(at5.strategy_version_ids, ["event-continuation@5"]);
+        let before = edited().await;
+
+        // Now @7 is current: a no-change save keeps @5, the digest and writes no activity row.
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let again = patch_in(&mut tr, tenant, user, id, Some(at5.revision), &i, &AT7)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(again.strategy_version_ids, ["event-continuation@5"]);
+        assert_eq!(again.policy_digest, at5.policy_digest);
+        assert_eq!(again.strategy, "Event continuation");
+        assert_eq!(edited().await, before);
+
+        // A label change moves to the new label's current version.
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let moved = patch_in(
+            &mut tr,
+            tenant,
+            user,
+            id,
+            Some(again.revision),
+            &input("Range breakout"),
+            &AT7,
+        )
+        .await
+        .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(moved.strategy_version_ids, ["range-breakout@2"]);
+        assert_eq!(edited().await, before + 1);
+    }
 }
