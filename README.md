@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-v2-dark.gif">
-  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-v2-light.gif">
-  <img src="assets/ennead-banner-v2-light.gif" alt="Ennead AI: your autonomous AI trading team. You set the limits, then research, challenge, trade." width="1000">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-hd-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-hd-light.gif">
+  <img src="assets/ennead-banner-hd-light.gif" alt="Ennead AI: your autonomous AI trading team. You set the limits, then research, challenge, trade." width="1000">
 </picture>
 
 ### Nine agents research every trade. Deterministic code checks, sizes and books it.
@@ -38,9 +38,9 @@ Ennead is a multi-agent research desk that runs locally, end to end.
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-desk-dark.gif">
-  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-desk-light.gif">
-  <img src="assets/ennead-desk-light.gif" alt="The Ennead desk: the crew researching KITE inside the limits you set, with each agent's status and the next triggers" width="1000">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-desk-hd-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-desk-hd-light.gif">
+  <img src="assets/ennead-desk-hd-light.gif" alt="The Ennead desk: the crew researching KITE inside the limits you set, with each agent's status and the next triggers" width="1000">
 </picture>
 
 <sub>The desk on a paper account replaying fixture data: the crew researches inside your limits while every agent's status updates live.</sub>
