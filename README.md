@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="assets/ennead-logo.svg" alt="Ennead: nine agents, one calm desk" width="560">
+<img src="assets/ennead-logo.svg" alt="Ennead AI: your AI trader team" width="620">
 
-### A trading desk run by nine AI agents, where every trade is checked, sized and booked by deterministic code.
+### Your AI trader team: nine agents research every trade, and deterministic code checks, sizes and books it.
 
 Agents propose. Your limits decide. Every step is on screen and on the record.
 
