@@ -20,83 +20,112 @@ fn seed_input() -> MandateInput {
 
 mod platform_mandate_strategy_move {
     use super::*;
+    use storage::mandates::MandateDto;
 
-    #[sqlx::test(migrator = "storage::MIGRATOR")]
-    async fn a_noop_save_of_an_at3_mandate_moves_it_visibly_and_activation_binds_it(owner: PgPool) {
-        let t = seeded(&owner).await;
-        let api = role_pool(&owner, "desk_api").await;
-        let (tenant, user, id) = (t.ids.tenant, t.ids.user, t.ids.mandate);
-        let mut tr = tx::scoped(&api, tenant).await.unwrap();
-        let at3 = mandates::get(&mut tr, id).await.unwrap();
-        drop(tr);
-        assert_eq!(at3.strategy_version_ids, ["event-continuation@3"]);
-        let activity = || async {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM desk.activity WHERE kind = 'Risk' AND message LIKE '%Mandate edited%'",
-            )
-            .fetch_one(&owner)
-            .await
-            .unwrap()
-        };
-        assert_eq!(activity().await, 0);
+    fn input_for(strategy: &str) -> MandateInput {
+        let mut i = seed_input();
+        i.strategy = strategy.to_string();
+        i
+    }
 
-        let mut tr = tx::scoped(&api, tenant).await.unwrap();
-        let moved = mandates::patch(&mut tr, tenant, user, id, Some(at3.revision), &seed_input())
+    async fn activity(owner: &PgPool) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM desk.activity WHERE kind = 'Risk' AND message LIKE '%Mandate edited%'",
+        )
+        .fetch_one(owner)
+        .await
+        .unwrap()
+    }
+
+    async fn save(api: &PgPool, t: &storage::testkit::SeededTenant, from: &MandateDto, i: &MandateInput) -> MandateDto {
+        let mut tr = tx::scoped(api, t.ids.tenant).await.unwrap();
+        let out = mandates::patch(&mut tr, t.ids.tenant, t.ids.user, t.ids.mandate, Some(from.revision), i)
             .await
             .unwrap();
         tr.commit().await.unwrap();
-        assert_eq!(moved.strategy_version_ids, ["event-continuation@5"]);
-        assert_ne!(moved.policy_digest, at3.policy_digest);
-        assert_eq!(activity().await, 1, "the version move is recorded");
+        out
+    }
 
-        // Activation confirms the new digest (and refuses the old one).
-        let mut tr = tx::scoped(&api, tenant).await.unwrap();
-        let old = mandates::activate(
-            &mut tr,
-            tenant,
-            id,
-            Some(moved.revision),
-            &at3.policy_digest,
-            None,
-        )
-        .await;
-        match old {
-            Err(storage::StorageError::Api(e)) => {
-                assert_eq!(e.code, domain::error::ErrorCode::Conflict);
-                assert_eq!(e.message, "The policy digest does not match this revision.");
-            }
-            other => panic!("expected a digest Conflict, got {other:?}"),
-        }
-        drop(tr);
-        let mut tr = tx::scoped(&api, tenant).await.unwrap();
-        let active = mandates::activate(
-            &mut tr,
-            tenant,
-            id,
-            Some(moved.revision),
-            &moved.policy_digest,
-            None,
-        )
-        .await
-        .unwrap();
+    async fn current(api: &PgPool, t: &storage::testkit::SeededTenant) -> MandateDto {
+        let mut tr = tx::scoped(api, t.ids.tenant).await.unwrap();
+        mandates::get(&mut tr, t.ids.mandate).await.unwrap()
+    }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_noop_save_of_an_at3_mandate_keeps_it_at3_and_activation_works(owner: PgPool) {
+        let t = seeded(&owner).await;
+        let api = role_pool(&owner, "desk_api").await;
+        let at3 = current(&api, &t).await;
+        assert_eq!(at3.strategy_version_ids, ["event-continuation@3"]);
+        assert_eq!(activity(&owner).await, 0);
+
+        let kept = save(&api, &t, &at3, &seed_input()).await;
+        assert_eq!(kept.strategy_version_ids, ["event-continuation@3"]);
+        assert_eq!(kept.policy_digest, at3.policy_digest);
+        assert_eq!(activity(&owner).await, 0, "no change, no Mandate edited row");
+        // The market sibling stays @4 and fixtures follow the pin.
+        assert_eq!(
+            domain::policy::market_strategies_for(&kept.strategy_version_ids),
+            ["event-continuation@3", "event-continuation@4"]
+        );
+        let ids: Vec<&str> = mandates::runnable_fixtures(&kept.strategy_version_ids)
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        assert_eq!(ids, ["earnings-session", "wide-spread-session"]);
+
+        let mut tr = tx::scoped(&api, t.ids.tenant).await.unwrap();
+        let active = mandates::activate(&mut tr, t.ids.tenant, t.ids.mandate, Some(kept.revision), &kept.policy_digest, None)
+            .await
+            .unwrap();
         tr.commit().await.unwrap();
-        assert_eq!(active.policy_digest, moved.policy_digest);
+        assert_eq!(active.strategy_version_ids, ["event-continuation@3"]);
+    }
 
-        // An @5 mandate saved again with no edits is a true no-op: same digest, no activity row.
-        let mut tr = tx::scoped(&api, tenant).await.unwrap();
-        let again = mandates::patch(
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn changing_the_strategy_and_back_pins_at5_and_records_each_change(owner: PgPool) {
+        let t = seeded(&owner).await;
+        let api = role_pool(&owner, "desk_api").await;
+        let at3 = current(&api, &t).await;
+
+        let other = save(&api, &t, &at3, &input_for("Range breakout")).await;
+        assert_eq!(other.strategy_version_ids, ["range-breakout@2"]);
+        assert_ne!(other.policy_digest, at3.policy_digest);
+        assert_eq!(activity(&owner).await, 1);
+
+        let back = save(&api, &t, &other, &seed_input()).await;
+        assert_eq!(back.strategy_version_ids, ["event-continuation@5"]);
+        assert_ne!(back.policy_digest, at3.policy_digest);
+        assert_eq!(activity(&owner).await, 2);
+
+        // An @5 mandate saved with no change stays @5 and records nothing.
+        let again = save(&api, &t, &back, &seed_input()).await;
+        assert_eq!(again.strategy_version_ids, ["event-continuation@5"]);
+        assert_eq!(again.policy_digest, back.policy_digest);
+        assert_eq!(activity(&owner).await, 2);
+    }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_new_mandate_pins_at5(owner: PgPool) {
+        let t = seeded(&owner).await;
+        let api = role_pool(&owner, "desk_api").await;
+        let mut tr = tx::scoped(&api, t.ids.tenant).await.unwrap();
+        let account: uuid::Uuid = sqlx::query_scalar("SELECT account_id FROM desk.mandate WHERE mandate_id = $1")
+            .bind(t.ids.mandate.as_uuid())
+            .fetch_one(&mut *tr)
+            .await
+            .unwrap();
+        let m = mandates::create(
             &mut tr,
-            tenant,
-            user,
-            id,
-            Some(active.revision),
+            t.ids.tenant,
+            t.ids.user,
+            domain::ids::AccountId::from_uuid(account),
             &seed_input(),
+            None,
         )
         .await
         .unwrap();
-        tr.commit().await.unwrap();
-        assert_eq!(again.policy_digest, moved.policy_digest);
-        assert_eq!(activity().await, 1);
+        assert_eq!(m.strategy_version_ids, ["event-continuation@5"]);
     }
 }
 

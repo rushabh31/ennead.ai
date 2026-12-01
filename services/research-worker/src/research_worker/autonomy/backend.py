@@ -177,6 +177,10 @@ class ApiBackend:
                 "with its sized terms and the strategy's exit policy."
             )
 
+    def exit_policy(self) -> ExitPolicy:
+        """The exit policy a plan must carry: the server's, as `_check_terms` reads it."""
+        return self.ctx.exit_policy or self._manifest_exit_policy()
+
     def _manifest_exit_policy(self) -> ExitPolicy:
         if self.ctx.fixture is None:
             raise PlanRefused("A Market run has no fixture exit policy to read.")

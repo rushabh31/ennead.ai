@@ -8,9 +8,7 @@ checkpoint thread per run, and every ending becomes a server action:
 - a pending question: returned to the caller, who resumes with the person's answer.
 - anything else: `abstainRun` with a contract reason code, so the run never hangs.
 
-Not wired in yet: the job dispatcher (`cli.py`) and the run graph (`graph/build.py`) belong to
-another session until the `autonomous_team` variant lands in the contracts. Call `run_team` from
-the dispatcher for that variant, with a `checkpointer` from `checkpoint.open_checkpointer`.
+Called from `dispatch.py`, which the job dispatcher (`cli.py`) uses when the team is switched on.
 """
 
 import logging
@@ -45,6 +43,8 @@ ABSTAIN_CODE = {
     "DECLINED_BY_USER": "NO_ELIGIBLE_SCORE",
     "DONE": "NO_ELIGIBLE_SCORE",  # the desk head finished without proposing
     "PROVIDER_OUTAGE": "PROVIDER_OUTAGE",
+    "POLICY_REJECTED": "POLICY_REJECTED",
+    "TERMS_INVALID": "TERMS_INVALID",
 }
 
 

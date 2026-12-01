@@ -315,8 +315,23 @@ def test_backend_errors_become_tool_failures(exc: Exception):
     ]
     for name, role, args, st, answer in cases:
         r = run(name, role, args, st, desk, answer)
-        assert r.error is True, name
+        if name == "propose_plan" and isinstance(exc, ApiError):
+            # the terms are Rust's: a refusal at submit ends the run with the desk's code
+            assert r.terminal == ("TERMS_INVALID", "terms differ"), name
+        else:
+            assert r.error is True, name
     assert not desk.submitted
+
+
+@pytest.mark.parametrize("status", [409, 500, 503])
+def test_a_server_fault_is_raised_so_the_job_retries(status: int):
+    desk = Desk()
+    state = prepared(desk)
+    desk.raises = ApiError(status, "X", "fault")
+    with pytest.raises(ApiError):
+        run("screen_and_score", "coordinator", {}, state, desk)
+    with pytest.raises(ApiError):
+        run("propose_plan", "coordinator", plan_args(), state, desk)
 
 
 def test_revise_and_exit_refuse_without_a_known_position():

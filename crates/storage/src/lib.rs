@@ -46,6 +46,7 @@ pub mod scoring; // BE-MARKET
 pub mod settlement; // G
 pub mod strategy_approval; // FIX-APPROVE
 pub mod summary; // G
+pub mod team_questions; // team questions
 pub mod usage; // G
 pub mod workspace; // D
 

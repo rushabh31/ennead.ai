@@ -116,12 +116,15 @@ struct Terms {
     daily_loss: Decimal,
     daily_model_budget: Decimal,
     strategy_label: String,
-    strategy_id: &'static str,
+    strategy_id: String,
     authority: Authority,
 }
 
 impl Terms {
-    fn parse(i: &MandateInput) -> Result<Self, StorageError> {
+    /// `pinned` is the edited mandate's current pins. A strategy label that equals the label of
+    /// the first pin keeps that pin (an `@3` mandate stays `@3` on a Save that leaves the strategy
+    /// unchanged); a different label maps to the current id. A mandate never moves by itself.
+    fn parse(i: &MandateInput, pinned: Option<&[String]>) -> Result<Self, StorageError> {
         let bad = || api(ErrorCode::Validation, LIMITS_MESSAGE);
         let money = |s: &str| {
             parse_decimal(s)
@@ -137,8 +140,15 @@ impl Terms {
             stress_limit: money(&i.stress_limit)?,
             daily_loss: money(&i.daily_loss)?,
             daily_model_budget: money(&i.daily_model_budget)?,
-            strategy_id: strategy_id_for_label(&i.strategy)
-                .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?,
+            strategy_id: match pinned
+                .and_then(|p| p.first())
+                .filter(|id| strategy_label_for_id(id) == Some(i.strategy.as_str()))
+            {
+                Some(id) => id.clone(),
+                None => strategy_id_for_label(&i.strategy)
+                    .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?
+                    .to_string(),
+            },
             strategy_label: i.strategy.clone(),
             authority: i
                 .authority
@@ -158,12 +168,18 @@ impl Terms {
     }
 
     fn digest(&self, policy: &MandatePolicy) -> String {
-        let fields = json!({
+        let mut fields = json!({
             "name": self.name, "capital": fmt2(self.capital), "planned_loss": fmt2(self.planned_loss),
             "stress_limit": fmt2(self.stress_limit), "daily_loss": fmt2(self.daily_loss),
             "daily_model_budget": fmt2(self.daily_model_budget), "strategy": self.strategy_label,
-            "strategy_id": self.strategy_id, "authority": self.authority.as_str(),
+            "authority": self.authority.as_str(),
         });
+        // The pinned id binds the digest, except for a legacy pin (e.g. `@3`): its digest keeps the
+        // form it was created with, so a Save that changes nothing leaves it unchanged. A move to
+        // the current id adds `strategy_id`, which changes the digest.
+        if strategy_id_for_label(&self.strategy_label) == Some(self.strategy_id.as_str()) {
+            fields["strategy_id"] = json!(self.strategy_id);
+        }
         seed::policy_digest(&fields, policy)
     }
 }
@@ -344,7 +360,7 @@ async fn insert_version(
     .bind(terms.daily_loss)
     .bind(terms.daily_model_budget)
     .bind(terms.authority.as_str())
-    .bind(vec![terms.strategy_id.to_string()])
+    .bind(vec![terms.strategy_id.clone()])
     .bind(serde_json::to_value(policy).map_err(|e| DomainError::Invalid(e.to_string()))?)
     .bind(terms.digest(policy))
     .bind(reason)
@@ -406,7 +422,7 @@ pub async fn create(
     if let Some(dto) = replayed(tx, &scope, idem_key, &hash).await? {
         return Ok(dto);
     }
-    let terms = Terms::parse(input)?;
+    let terms = Terms::parse(input, None)?;
     let policy = input.policy.clone().unwrap_or_default();
     check_policy(&policy)?;
     let id = MandateId::from_uuid(Uuid::new_v4());
@@ -460,7 +476,7 @@ pub async fn patch(
     if if_match != Some(current.revision) {
         return Err(stale(tx, id).await?);
     }
-    let terms = Terms::parse(input)?;
+    let terms = Terms::parse(input, Some(&current.strategy_version_ids))?;
     let policy = input.policy.clone().unwrap_or(current.policy);
     check_policy(&policy)?;
     let revision = current.revision + 1;
