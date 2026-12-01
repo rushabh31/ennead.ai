@@ -1,8 +1,12 @@
 <div align="center">
 
-<img src="assets/ennead-ai-logo.svg" alt="Ennead AI: your AI trader team" width="640">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-light.gif">
+  <img src="assets/ennead-banner-light.gif" alt="Ennead AI: your AI trader team. Research, challenge, plan, you approve." width="1000">
+</picture>
 
-### Your AI trader team: nine agents research every trade, and deterministic code checks, sizes and books it.
+### Nine agents research every trade. Deterministic code checks, sizes and books it.
 
 Agents propose. Your limits decide. Every step is on screen and on the record.
 
