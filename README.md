@@ -33,6 +33,20 @@ Ennead is a multi-agent research desk that runs locally, end to end.
 
 > A model's text never moves money. Agents can only propose; the decision and the order always come from deterministic code inside limits you set.
 
+## See it in action
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-desk-dark.gif">
+  <source media="(prefers-color-scheme: light)" srcset="assets/ennead-desk-light.gif">
+  <img src="assets/ennead-desk-light.gif" alt="The Ennead desk: the crew researching KITE inside the limits you set, with each agent's status and the next triggers" width="1000">
+</picture>
+
+<sub>The desk on a paper account replaying fixture data: the crew researches inside your limits while every agent's status updates live.</sub>
+
+</div>
+
 ## The crew
 
 | | Role | Job |
