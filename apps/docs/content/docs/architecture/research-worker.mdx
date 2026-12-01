@@ -1,0 +1,122 @@
+---
+title: "research-worker"
+description: "Overview of the Python 3.13 worker that runs the LangGraph research graph and the model gateway, with no broker or cash access."
+---
+
+`services/research-worker` is a Python 3.13 process (package `research_worker`, console script `research-worker` pointing at `research_worker.cli:main`). It runs the research roles: it freezes a snapshot, plans, fans out analysts, challenges, selects a candidate and submits a proposal. It never decides a trade: deterministic Rust code scores, sizes, gates and executes. Research content (roles, graph, memory, autonomy) is documented in the [Research](/docs/research) section; this page covers how the process fits into the system.
+
+## Isolation boundary
+
+| What the worker can do | How |
+|---|---|
+| Lease and complete jobs | direct SQL on `desk.research_job` (`SELECT` and `UPDATE` only, role `desk_research`) |
+| Keep LangGraph checkpoints | direct SQL in its own `research` schema (`USAGE, CREATE` on that schema only) |
+| Do everything else | HTTP calls to `/internal/v1` with the service bearer token and an `X-Desk-Tenant` header |
+| Call a model | through the gateway, only with `--provider profile` (alias `live`) and `DESK_ALLOW_MODEL_EGRESS=1` |
+
+The worker has no broker token, no cash access and no grant on money or account tables. It cannot unlock live, change live limits or widen authority. `desk.research_job` is deliberately not under RLS: it is the cross-tenant service queue. It carries `tenant_id`, and every effect of a job goes through `/internal/v1`, where the tenant comes from the job row and RLS applies to all other tables.
+
+## Process loop (`cli.py`)
+
+```text
+ main(--provider fixture|profile|live [--once])
+   Settings = load_settings()             DESK_API_URL, DESK_SERVICE_TOKEN_FILE, DB settings
+   ConnectionPool(min 1, max 3) + checkpointer (research schema)
+   Gateway, JobQueue, compiled graph, Worker
+   heartbeat thread  every 10 s:  renew current job lease + POST /internal/v1/heartbeat
+   loop until SIGTERM/SIGINT:
+       reconcile_if_due()     settle pending usage on start and every 10 minutes
+       run_once()             lease_next -> dispatch by kind -> complete / fail
+       sleep poll_interval (0.5 s) when idle
+```
+
+`--provider fixture` is the default for local work: the gateway answers from the fixture session file and no network call is made. `--once` processes at most one job and exits (used by tests and replays).
+
+## Job queue (`jobs.py`, `desk.research_job`)
+
+Kinds (CHECK in migration `0008_fix_wave.sql`): `run.start`, `run.resume`, `run.watch`, `run.review`, `model.check`. The Rust side enqueues; the worker leases.
+
+- A lease is `UPDATE ... SET status='leased', lease_owner, lease_epoch = lease_epoch + 1, lease_expires_at = now() + 30 s, attempts = attempts + 1` on the oldest eligible job, using `SKIP LOCKED`.
+- Jobs of one run are processed one at a time in insertion order, and every write is fenced by the lease epoch.
+- A leased job whose lease expired more than `MAX_ATTEMPTS` (5) times is marked `dead` by the reaper.
+- `UNIQUE (tenant_id, run_id, kind, dedupe_key)` makes enqueueing idempotent.
+- A failure is retried with backoff `2^lease_epoch` seconds; a `BadJob` (unknown kind, `run.resume` without a disposition) fails permanently.
+- If a later stage arrives before an earlier one (for example `run.watch` before the graph reached its interrupt), the job is deferred 5 seconds.
+
+## The graph (`graph/build.py`)
+
+One LangGraph thread per run (`thread_id` is the run id), checkpointed in the `research` schema, so a restarted worker resumes the same run. Nodes and edges:
+
+```text
+ START -> freeze -> plan -> collect (Send fan-out) -> challenge -> select -> authority -> watch -> review -> END
+              |        |                                  |           |          |
+              +--------+----------- END when the run is terminal ---+----------+
+```
+
+- `freeze`: freezes the snapshot via the run context.
+- `plan`, `collect`: the coordinator plans; the analysts the run variant requires run in parallel (one `Send` per required role).
+- `challenge`, `select`: the challenger and selector.
+- `authority`: when the decision's authority is `approval_required` the graph interrupts until the human decision arrives as a `run.resume` job; a `mandate_authorized` decision does not wait.
+- `watch` and `review` exist only for the `full_team` variant (other variants end after `authority`): `watch` interrupts until `position.opened` (`run.watch`), `review` until `position.closed` (`run.review`), then the outcome review is submitted.
+
+Trace events are appended in a fixed role order so replays match: parallel `collect` results are posted by the following node. Replaying a node is safe because reservations, events and proposals are idempotent on the server. Details are on [Graph](/docs/research/graph) and [Agent crew](/docs/research/agent-crew).
+
+## Model gateway (`gateway/`)
+
+| File | Role |
+|---|---|
+| `base.py` | provider adapter protocol, `ModelRequest`, `ModelResult`, `Tariff`, capabilities |
+| `fixture.py` | deterministic provider backed by the fixture session file (default) |
+| `providers.py` | HTTP adapters: OpenAI, Anthropic, Google, OpenRouter, Groq, Ollama and a custom OpenAI-compatible adapter |
+| `registry.py` | adapter selection and the lifecycle of one role call (reserve, start attempt, invoke, settle) |
+| `usage.py` | usage cost; buckets are mutually exclusive |
+
+A key is sent only to the provider type's default host or to a local host, and in clear text only to a local host. Provider credentials are fetched per call from `GET /internal/v1/providers/{providerId}/credential`; the API holds them in memory only. Every call reserves its worst-case cost first (`POST /internal/v1/usage/reservations`), records an attempt, and settles with the provider's usage; unsettled attempts are reconciled every ten minutes (`reconcile.py`). Details on [Model gateway](/docs/research/model-gateway).
+
+## Internal API client (`api_client.py`)
+
+`InternalApi` is the typed `httpx` client for every `internal.v1` operation: run context, snapshot evidence and features, `score_run`, `size_preview`, `evaluate_scenario`, `append_role_event`, `get_node_result`, usage reservations, attempts and settlement, `submit_proposal`, `abstain_run`, `record_no_model_call`, `submit_outcome_review`, model-check detail and result, and `heartbeat`. See [Internal API](/docs/api/internal-v1).
+
+## Other modules
+
+| Module | Role |
+|---|---|
+| `models.py` | Pydantic mirrors of the contracts (frozen) |
+| `context.py` | context builder for role calls |
+| `checkpoint.py` | `open_checkpointer`: LangGraph checkpoints in the `research` schema |
+| `checks.py` | `model.check` jobs: the real provider probe and the metered test of a draft profile |
+| `market_news.py` | vendor news for the News analyst on a Market run |
+| `reconcile.py` | pending usage: ask for the later billing record and settle the attempt |
+| `autonomy/` | the autonomous team (below) |
+
+### Autonomy package
+
+`autonomy/` holds the autonomous trader team: a coordinator-led think/act cycle (`team.py`), role-allow-listed tools (`tools.py`), the Trade Plan and its envelope (`plan.py`), a metered model turn (`metered.py`), a backend interface (`backend.py`) and a runner (`runner.py`). Agents decide what to do; code decides what is allowed. Every effect is a tool call and every Trade Plan is checked against an envelope built only from numbers the deterministic Rust tools returned.
+
+<Callout type="info" title="Not wired into the run graph">
+
+The package's own docstring says it is opt-in: nothing is wired into the run graph until an `autonomous_team` variant is added to the contracts, and `execute_job` in `cli.py` drives only the graph above. See [Autonomy](/docs/research/autonomy) for what exists today.
+
+</Callout>
+
+## Configuration
+
+| Variable | Meaning |
+|---|---|
+| `DESK_API_URL` | base URL of `desk-api` (required) |
+| `DESK_SERVICE_TOKEN_FILE` | file with the `/internal/v1` bearer token (required, must be non-empty) |
+| `DESK_RESEARCH_DSN`, or `DESK_DB_HOST` (required) with `DESK_DB_PORT`, `DESK_DB_NAME` (default `desk`), `DESK_DB_USER` (default `desk_research`) | database; the password comes from `DESK_DB_PASSWORD_FILE` (default `/run/secrets/db_research`) |
+| `DESK_WORKER_ID` | worker id; default `research-<hostname>-<pid>` |
+| `DESK_FIXTURES_DIR` | fixture sessions (default `/usr/share/desk/fixtures`) |
+| `DESK_ALLOW_MODEL_EGRESS` | `1` allows real model calls with `--provider profile` |
+
+## Running and testing
+
+```bash
+cd services/research-worker
+uv run --frozen pytest
+uv run --frozen ruff check .
+uv run --frozen mypy src
+```
+
+Python tests use a database named `desk_research_test_<pid>`. See [Testing](/docs/development/testing).

@@ -1,0 +1,98 @@
+---
+title: "Claude Code workflow"
+description: "How the repo is set up for Claude Code: model split, project skills, hooks, the invariants reviewer and MCP servers."
+---
+
+The repository ships a `.claude/` directory and a `.mcp.json` so that Claude Code sessions follow the same rules as human contributors. Nothing here changes what the desk does at runtime; it shapes how changes are made and checked.
+
+## Model split
+
+- **Plan, design and review on Opus.**
+- **Sonnet subagents implement in parallel**, one ownership slice each (see [ownership](/docs/development/ownership)).
+- Use the `superpowers:subagent-driven-development` skill to run plan tasks and `superpowers:writing-plans` for new multi-step work.
+- Use `superpowers:test-driven-development` for reducers, gates, scorers, the ledger and anything with a test vector.
+
+The research crew inside the desk is a separate matter: those roles (for example <Agent name="coordinator">Coordinator</Agent> or <Agent name="quant">Quant</Agent>) propose trades at runtime and never change the repo. See [agent crew](/docs/research/agent-crew).
+
+## Before saying "done"
+
+1. Run the project `verify` skill (`.claude/skills/verify`).
+2. Run the `invariants-reviewer` subagent on any change to `crates/`, `services/`, `db/` or UI economics.
+3. Report in the [contributing](/docs/development/contributing) format.
+
+## Project skills
+
+| Skill | Invocation | What it does |
+|---|---|---|
+| `verify` | model or user | Maps changed paths to the smallest correct set of checks, runs them in order and reports pass/fail counts |
+| `contract-change` | `/contract-change` (user only) | Edits `contracts/` and propagates the change. See [contract changes](/docs/development/contract-changes) |
+| `new-migration` | `/new-migration` (user only) | Adds a migration with RLS and grants intact. See [new migration](/docs/development/new-migration) |
+| `impeccable` | user | A design skill for frontend work, with its own agents |
+
+`contract-change` and `new-migration` set `disable-model-invocation: true`, so only the user starts them.
+
+### The verify skill
+
+`verify` finds changed files (`git status --porcelain`, `git diff --name-only HEAD`), then runs, in order and stopping at the first failure:
+
+| Changed path | Checks |
+|---|---|
+| `crates/<name>/**` | `cargo check -p <name> --locked`, `cargo clippy -p <name> --locked -- -D warnings`, `cargo test -p <name> --locked` |
+| shared `crates/domain/**` or storage core files | the above, then `cargo check --workspace --locked` |
+| desk-api area code | `cargo check -p desk-api --locked`, `cargo test -p desk-api --locked <area>` |
+| `services/account-worker/**` | `cargo test -p account-worker --locked` |
+| `apps/deskctl/**` | `cargo check -p deskctl --locked` |
+| `tests/acceptance/**` | `cargo test -p acceptance --locked` (needs Postgres) |
+| `services/research-worker/**` | `uv run --frozen ruff check .`, `uv run --frozen mypy src`, `uv run --frozen pytest -q` |
+| `apps/desk-web/**` | `pnpm typecheck`, `pnpm test` |
+| `contracts/**` | `make contracts`, `scripts/gen-contract-types.sh`, then web and Python checks |
+| `db/migrations/**` | `cargo test -p storage --locked` |
+
+It never runs `cargo test --workspace` or `make ci` unless the user asks.
+
+## The invariants-reviewer subagent
+
+`.claude/agents/invariants-reviewer.md` defines a read-only reviewer (tools: Read, Grep, Glob, Bash) that reads `CLAUDE.md` and the diff, then checks:
+
+1. The live lock: nothing weakens the DB CHECK on `desk.account`, the T1 `LIVE_DISABLED` gate, the API 403 or the worker gateway allowlist.
+2. Money: no `f32`/`f64`, `float` or JS `number` for money; 2 dp half-even on receipts and proposals; wire money is a string.
+3. Determinism: pure crates never call `Utc::now()`, `SystemTime` or `rand::thread_rng`; no `HashMap` order leaks into digests.
+4. Expiries: the decision expiry (sim time) only in T1, the intent expiry (`p_expiry`) is wall clock.
+5. Tenancy: every SQL path through `storage::tx::scoped`; new tables have RLS, FORCE and a policy.
+6. Ledger: stable `source_key`, balanced postings, no UPDATE/DELETE on append-only tables.
+7. Boundaries: only `storage` touches SQL, only `brokers` touches venues, the worker reaches state only via `/internal/v1`.
+8. Ownership and frozen surfaces.
+9. Contract conformance and golden vectors.
+10. Tests accompany behaviour changes, and `#[ignore]` carries a reason.
+
+Findings are ranked **BLOCKER** (money, live, tenancy or determinism), **MAJOR** (contract or ownership breach, missing test for a risky path) and **MINOR**, each with `file:line`, the broken rule, a failure scenario and a fix. If nothing survives scrutiny it says "No invariant violations found" and lists what it checked.
+
+## Hooks
+
+Configured in `.claude/settings.json`:
+
+| Hook | Event and matcher | Script | Behaviour |
+|---|---|---|---|
+| Path guard | `PreToolUse`, Edit, Write, MultiEdit and NotebookEdit | `.claude/hooks/guard-paths.sh` | Denies edits to the spec, the sha256-checked Ennead and vector files, secrets and lock files; asks for frozen migrations `0001`-`0006` and dependency manifests |
+| Formatter | `PostToolUse`, Edit, Write and MultiEdit | `.claude/hooks/format-file.sh` | Runs `rustfmt --edition 2021` on `.rs` files and `ruff format` plus `ruff check --fix` on research-worker `.py` files. Never fails the edit |
+
+See [contributing](/docs/development/contributing) for the full deny/ask table.
+
+### Permissions
+
+`.claude/settings.json` allows the read-mostly commands (`cargo check`, `cargo test`, `cargo clippy`, `cargo fmt`, `make contracts`, `uv run`, `pnpm test`, `pg_isready`, read-only git) and puts these on the `ask` list: `make dev-db`, `scripts/dev-db.sh`, `dropdb`, `cargo clean`, `cargo update`, `cargo add`, `pnpm add`, `uv add` and `make ci`. Force pushes and reading `.env`, `deploy/.env` and `secrets/**` are denied.
+
+## MCP servers
+
+Declared in `.mcp.json`:
+
+| Server | Purpose | Notes |
+|---|---|---|
+| `context7` | Current library documentation (Axum, SQLx, LangGraph, React, Vite) | Queries leave the machine, so never put project code, data or secrets in them. Check it before using an unfamiliar API, with the versions pinned in plan section 0.4 |
+| `desk-postgres` | Read-only SQL and schema search on `desk_dev` as role `desk_mcp` | Started by `.claude/mcp/postgres.sh`, which re-applies the read-only grants because `scripts/dev-db.sh` drops the database. RLS applies, so it shows the seed tenant only. It is for inspection, not for tests or fixes. After `make dev-db`, reconnect it with `/mcp` |
+
+<Callout type="warn" title="Live trading is not a development convenience">
+
+Agents and the research worker can never unlock live, change live limits or widen authority. Do not build tooling that works around the gate (`DESK_LIVE_TRADING=enabled` on both the API and the worker, the five live-access steps and typing GO LIVE, an unexpired authority, an Alpaca live connection). Robinhood live stays refused. Alpaca live has never been exercised against the real service.
+
+</Callout>

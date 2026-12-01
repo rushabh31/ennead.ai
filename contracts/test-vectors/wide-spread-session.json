@@ -1,0 +1,41 @@
+{
+  "$comment": "Wave 0 materialises fixtures/wide-spread-session/session.json = earnings-session.json with the overrides below applied (same bars, evidence, roles; wider quotes). Expected behaviour: the Rust numeric screen excludes every instrument (spread > mandate max_spread_bp 15), so the run abstains synchronously at creation with NO research job and NO model call (spec 19.3 'Submit research work').",
+  "extends": "earnings-session",
+  "overrides": {
+    "session_id": "wide-spread-session-v1",
+    "fixture": "wide-spread-session",
+    "dataset_label": "Wide-spread session",
+    "quotes_at_decision": {
+      "observed_at": "2026-11-20T15:10:00Z",
+      "quote_age_ms": 400,
+      "rows": [
+        { "instrument_id": "SYN:KITE", "bid": "49.94", "ask": "50.06", "bid_size": 900, "ask_size": 800, "spread_bp": "24.00" },
+        { "instrument_id": "SYN:ORLN", "bid": "39.95", "ask": "40.05", "bid_size": 600, "ask_size": 700, "spread_bp": "25.00" },
+        { "instrument_id": "SYN:VLTA", "bid": "59.90", "ask": "60.10", "bid_size": 500, "ask_size": 500, "spread_bp": "33.33" },
+        { "instrument_id": "SYN:MRDN", "bid": "24.95", "ask": "25.05", "bid_size": 400, "ask_size": 300, "spread_bp": "40.00" }
+      ]
+    },
+    "candidate_copy": {
+      "$comment": "Why text per instrument at the default 15 bp limit: every pair fails the spread gate. The desk derives the displayed text from the gate outcomes.",
+      "SYN:KITE": "Observed spread of 24 bp exceeds the 15 bp mandate limit.",
+      "SYN:ORLN": "Observed spread of 25 bp exceeds the 15 bp mandate limit.",
+      "SYN:VLTA": "Observed spread of 33.33 bp exceeds the 15 bp mandate limit.",
+      "SYN:MRDN": "Observed spread of 40 bp exceeds the 15 bp mandate limit."
+    }
+  },
+  "expected": {
+    "run_status": "Abstained",
+    "gate": "SPREAD_LIMIT",
+    "reason": "Spread exceeds the 15 bp ceiling.",
+    "research_jobs_enqueued": 0,
+    "usage_attempts": 0,
+    "clock_bar": 6,
+    "tape": [
+      [2, 0, "Observe", "Snapshot pinned", "Coordinator pinned the one-minute KITE tape and the run’s agent profile revisions.", 0, "0"],
+      [4, 1, "Observe", "Release verified", "The two news headlines point to the same issuer release. Counted once.", 0, "0"],
+      [6, 2, "Gate", "Entry blocked", "Spread exceeds the 15 bp ceiling.", 0, "0"]
+    ],
+    "receipt": { "receipt_kind": "abstained", "reason": "Spread exceeds the 15 bp ceiling.", "llm_total": "0.00", "net_contribution": "0.00" },
+    "$note": "Abstained/declined tapes reuse the prototype's events 0-1 (bars 2,4). For a synchronous abstain these two events are produced deterministically by the Rust freeze + syndication-resolve step (producer 'market.resolve'), not by a model."
+  }
+}

@@ -1,0 +1,123 @@
+---
+title: "Failure modes"
+description: "Every place LIVE_DISABLED and its related refusals are raised, what the user sees, and how to diagnose each one."
+---
+
+<Callout type="error" title="Off by default, fail closed">
+
+Live trading is off by default. Any missing or unreadable condition is `LIVE_DISABLED` (HTTP 403). Alpaca live and live Target 2 have never been exercised against the real service, so these refusals are verified against mocks only. Robinhood live is always refused.
+
+</Callout>
+
+`LIVE_DISABLED` is `ErrorCode::LiveDisabled` in `crates/domain/src/error.rs` and `GateCode::LiveDisabled` in `crates/domain/src/enums.rs`. Every variant of `LiveRefusal` in `crates/domain/src/live.rs` maps to it. The message the user sees is the refusal's message, listed in `contracts/test-vectors/live-access.json#messages`.
+
+## The refusals, in evaluation order
+
+`live_ready` returns the **first** failing condition, in this order (`live_ready_order` in the test vector). `GET /v1/live-access` reports it as `blocked_reason`, and is `null` exactly when `live_ready` is true.
+
+| # | Refusal | Message | How to fix |
+|---|---|---|---|
+| 1 | `operator_disabled` | Live trading is turned off by the operator. Nothing can be sent to a live broker. | Set `DESK_LIVE_TRADING=enabled` on the API **and** the worker. See [enabling](/docs/live-trading/enabling) |
+| 2 | `not_live_account` | This is not a live account. | The order is for a paper account; check the `environment` of the account |
+| 3 | `no_connection` | Live trading is locked: choose a live broker connection. | Step 1 |
+| 4 | `robinhood_live` | Robinhood live is not supported. | Choose Alpaca. This cannot be fixed |
+| 5 | `connection_not_alpaca_live` | Live trading is locked: the live account must route to Alpaca live. | The chosen connection is paper, the simulator, withdrawn, or has no alias or `vault:` reference |
+| 6 | `no_paper_proof` | Live trading is locked: close and reconcile at least one paper trade first. | Step 2 |
+| 7 | `no_limits` | Live trading is locked: save the live limits. | Step 3 |
+| 8 | `invalid_limits` | Live trading is locked: the live limits are inconsistent. | Re-save step 3 |
+| 9 | `no_authority` | Live trading is locked: choose the live authority. | Step 4 |
+| 10 | `revoked` | Live trading was revoked. Unlock again to trade live. | A new GO LIVE |
+| 11 | `not_unlocked` | Live trading is locked: type GO LIVE to unlock. | Step 5, or a re-lock after an edit |
+| 12 | `authority_expired` | Live authority has expired. Unlock again to trade live. | Choose a new authority and GO LIVE again |
+| 13 | `account_locked` | Live trading is locked on this account. | `desk.account.entry_enabled` is false |
+
+Entries have two more refusals after those:
+
+| Refusal | Message | Cause |
+|---|---|---|
+| `review_required` | Live authority requires a human to approve every proposal. | An automatic (mandate-authorised) entry under authority `review` |
+| `fixture_run` | Live entries need a real market-data run. | The run's source is a fixture (synthetic prices, simulated clock). Fixture runs never go live whatever (a) to (d) say |
+
+An **exit** is refused only by `operator_disabled` (and `not_live_account`). Everything else in the table is ignored for exits.
+
+## Where it is raised
+
+| Layer | Location | Surfaces as |
+|---|---|---|
+| Unlock | `services/desk-api/src/routes/live_access.rs` `unlock` | 403 `LIVE_DISABLED` for flag off and Robinhood; 409 `CONFLICT` for other unmet steps |
+| API gate on live proposals | `crates/storage/src/decisions.rs` (`submit_proposal` with the operator flag), `live_access::check_entry` | The decision is created rejected with gate `LIVE_DISABLED` |
+| Market runs | `crates/storage/src/market_runs.rs` | A refused live run is a rejected decision and the run abstains |
+| T1 (approve) | `crates/storage/src/admission.rs` `accept_gated`, under the account lock | 403 `LIVE_DISABLED` on approve; 422 `VALIDATION` first if a live approval lacks `live_acknowledged` |
+| Live limits | `crates/storage/src/limits.rs` | `LIVE_DISABLED` when step 3 is not saved; then `INSUFFICIENT_CAPITAL` against the live allocation and `DAILY_LOSS_LATCHED` against the daily ceiling |
+| Mandate activation, loss-limit reset | `crates/storage/src/mandates.rs` (`activate_gated`, reset) | 403 `LIVE_DISABLED` on a live mandate when the flag is off or `check_ready` fails |
+| Connection routing | `crates/storage/src/connections.rs` `gateway_for_account`, `switch_target` | `activateConnection` switches paper accounts only; a live account routes to Alpaca live only through live access, else `LIVE_DISABLED` |
+| Database | `account_live_entry_check`, `account_live_entry_guard` trigger (migration `0009`) | A database error if code ever tried to enable entry without an unlocked, unexpired, Alpaca live access row |
+| Worker start | `services/account-worker/src/lib.rs` `allowed_gateway_with` | The process exits: `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled` |
+| Worker send time | `services/account-worker/src/dispatch.rs` `live_refusal` -> `check_send_intent` | The command is refused with local reason `local:live_disabled`; nothing is sent |
+
+The worker never caches the gate: every live command re-reads the facts in its own read transaction. An entry is also refused with `local:live_disabled` if the account's binding no longer names the venue account the live keys were verified to reach (`storage::booking::live_verified_matches`). A read error is an error, not a pass: nothing is sent.
+
+## The strategy gate
+
+A live entry needs an approved, reviewed strategy version. The check is `check_strategy` in `crates/storage/src/live_access.rs`; a refusal is `LIVE_DISABLED` with `Live entries need an approved, reviewed strategy version.`
+
+A version passes only if both hold:
+
+1. its manifest lists `market` in `run_sources`. A fixture-only version (no `market` run source) is **never** live, whatever its review state. That is why `event-continuation@5` and `@3` can never go live;
+2. it is `approved` with a real `reviewer` (not blank, not `unreviewed`), **or** a person of the tenant approved it at its current content digest.
+
+The shipped market manifests under `strategies/market/` are `draft` with reviewer `unreviewed`, so each needs a person's approval before it can go live:
+
+| Version | Run sources |
+|---|---|
+| `event-continuation@6` | `market` (added to the live set by the user on 2026-12-01; it includes the Target 2 final-target exit, which has never run against real Alpaca) |
+| `event-continuation@4`, `range-breakout@3`, `trend-following@5` | `market` |
+| `event-continuation@5`, `@3` | none (fixture only) |
+
+Approval is `POST /v1/strategy-versions/{strategyVersionId}/approve` by a signed-in person, typing `APPROVE <strategy_version_id>`; `GET /v1/strategy-approvals` lists the state (`crates/storage/src/strategy_approval.rs`). The approval records the version's `content_digest`, so a changed manifest voids it, and a later withdraw ends it. The log is append-only. A quarantined version cannot be approved. Approval alone never unlocks live and never sends an order.
+
+Existing mandates adopt `@5` or `@6` only when the user edits them; nothing migrates a mandate onto a new strategy version.
+
+The strategy is checked three times: when the live decision is created, in T1, and again at send time for the claimed intent's own decision (an intent with no decision or strategy version refuses). Exits never read it. The worker's sweep also withdraws working entries whose approval is no longer current.
+
+## What the user sees
+
+- A failing API call returns the error body with `code: "LIVE_DISABLED"` and the message above (some routes also carry `gate: "LIVE_DISABLED"`).
+- The Go live screen shows a warning notice with `blocked_reason` when the flag is off, authority was revoked, or an unlock no longer carries.
+- On a 403 `LIVE_DISABLED` approval, the Agent Room keeps the user's draft.
+- Every `LIVE_DISABLED` answer makes the web client re-read live access (`apps/desk-web/src/api/client.ts` listeners, `state/store.tsx`), so a stale screen corrects itself.
+
+## Diagnosing
+
+<Steps>
+<Step>
+
+**Read the server's verdict.** `GET /v1/live-access` returns `operator_enabled`, `live_ready`, `blocked_reason`, `unlocked`, `authority_expires_at`, `revoked_at`. The first failing item in the table above is your answer. Remember `operator_enabled` on the API says nothing about the worker.
+
+</Step>
+<Step>
+
+**Check the worker.** The live worker is a separate process in the `live` compose profile. If it is not running or crash-loops, look for `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled`, `cannot run with DESK_READ_ONLY=1`, or `the Alpaca live key id must not be the paper key id`. Empty key files (mounted from `/dev/null`) also fail closed.
+
+</Step>
+<Step>
+
+**Read the audit trail.**
+
+```sql
+SELECT step, actor_user_id, revision, detail, occurred_at
+  FROM desk.live_access_event
+ ORDER BY event_id DESC LIMIT 20;
+```
+
+A `relock` or `expire` row explains an unexpectedly locked account.
+
+</Step>
+<Step>
+
+**Look for a refused command.** A live command refused at send time carries local reason `local:live_disabled`; the worker also logs `live command refused` with the account and the message.
+
+</Step>
+</Steps>
+
+See [troubleshooting](/docs/operations/troubleshooting), the [error catalogue](/docs/api/errors), and [revocation and expiry](/docs/live-trading/revocation-and-expiry).

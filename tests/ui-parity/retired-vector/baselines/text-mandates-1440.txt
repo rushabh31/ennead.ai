@@ -1,0 +1,18 @@
+Mandates
+
+Capital allocations, authority and risk limits.
+
+Create mandate
+Active
+Event-driven equities
+
+Event continuation
+
+Allocated capital
+$2,050.00
+Planned loss / trade
+$25.00
+Stress limit
+$55.00
+Edit limits
+Pause entries

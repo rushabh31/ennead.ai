@@ -1,0 +1,138 @@
+---
+title: "Model gateway"
+description: "How the worker turns a pinned role profile into a metered, validated model call, with the fixture provider as the default and real providers behind two gates."
+---
+
+The gateway (`services/research-worker/src/research_worker/gateway/`) is the only code in the worker that talks to a model provider. Its job for each role call is: dedupe, reserve worst-case spend, attempt, settle actual usage, validate the output against the role's schema, and fall back to another route if the first one fails. `Gateway.invoke_role` in `registry.py` is the lifecycle.
+
+## Pinned profiles, not live settings
+
+A run is started with one **pinned profile per role**, shaped by `contracts/schemas/model-profile.v1.json` and delivered in `GET /internal/v1/runs/{runId}/context`. The worker never reads drafts. A profile is immutable per revision, and active runs keep their pinned revision when the user publishes a new one.
+
+| Field | Meaning |
+|---|---|
+| `role`, `environment`, `profile_id`, `revision` | identity; `profile_id` matches `paper.<role>` or `live.<role>` |
+| `provider`, `provider_id` | one of `openai`, `anthropic`, `google`, `openrouter`, `ollama`, `groq`, `custom`, and the tenant's connection |
+| `credential_method` | `fixture`, `session`, `vault` or `none` |
+| `model_ref`, `endpoint` | model id and optional endpoint |
+| `reasoning` | `{kind, value}`; kind is `effort`, `adaptive`, `tokens`, `toggle` or `none` |
+| `limits` | `max_output_tokens`, `timeout_ms`, `max_attempts` (at least 1), `context_tokens` |
+| `budget` | `currency` USD, `max_call` and `max_day` as decimal strings |
+| `tools` | closed enum of read tools (see [agent crew](/docs/research/agent-crew#tool-names-in-a-profile)) |
+| `prompt_ref`, `prompt_body` | immutable prompt version, for example `challenger@4`, and its text |
+| `secret_ref` | opaque reference; resolved only inside the gateway, never in prompts, traces or the browser |
+| `fallback_routes` | ordered list of `{provider_id, model_ref, endpoint?, provider_type?}` |
+| `harness` | `research_rounds`, `retry_limit`, `memory_scope` |
+
+## Providers
+
+`ADAPTERS` in `providers.py` registers seven adapters, all subclasses of `HttpAdapter`. Each implements the `ProviderAdapter` protocol (`gateway/base.py`): `discover_models`, `capabilities`, `validate`, `estimate_upper_bound`, `invoke`, `cancel_attempt` and `normalize_usage`.
+
+| Provider type | Adapter | Notes |
+|---|---|---|
+| `openai` | `OpenAIAdapter` | reasoning effort hint |
+| `anthropic` | `AnthropicAdapter` | adaptive or token-budget thinking where the model allows it |
+| `google` | `GoogleAdapter` | response schema converted by `gemini_schema` |
+| `openrouter` | `OpenRouterAdapter` | chat-compatible |
+| `ollama` | `OllamaAdapter` | local endpoint; no provider charge |
+| `groq` | `GroqAdapter` | chat-compatible |
+| `custom` | `CustomAdapter` | OpenAI-compatible protocol |
+| `fixture` | `FixtureAdapter` (`fixture.py`) | deterministic replay, not in `ADAPTERS` |
+
+### The fixture provider (default)
+
+`adapter_for` returns `FixtureAdapter` whenever the worker's provider mode is `fixture`, or the profile's credential is a fixture credential. The adapter reads `roles` and `fixture_provider_outputs` from `DESK_FIXTURES_DIR/<fixture>/session.json` and:
+
+- replaces the placeholders `<from score tool>`, `<from scenario tool>` and `<from size-preview tool>` in the recorded output with the actual tool result ids from the run;
+- reports the recorded `input_tokens`, `output_tokens` and cost, with finality `final`;
+- uses the recorded cost as the reservation upper bound, so reservations equal spend.
+
+A Market run has no fixture session. The fixture adapter raises an `outage` for it, and nothing is reserved. For fault drills, set `DESK_FIXTURE_FAULTS` to a comma list of `role=fault`, where the key is a role, a prefix of one such as `quant` or `news`, or `*`:
+
+| Fault | Effect |
+|---|---|
+| `schema_error_once` | first reply is unparseable JSON, the repair succeeds |
+| `schema_error` | every reply is unparseable |
+| `timeout` | first call times out (billed unknown, so usage settles `pending`) |
+| `timeout_unbilled` | first call times out and is known unbilled |
+| `timeout_always` | every call times out |
+| `outage` | provider outage on every route |
+| `hard_objection` | challenger replies with `severity` `hard` |
+
+### Real providers: two gates
+
+A network call to a real provider happens only when both hold:
+
+1. the worker runs with `--provider profile` (alias `live`; the alias means "each profile picks its own adapter", it has nothing to do with live trading), and
+2. `DESK_ALLOW_MODEL_EGRESS=1` is set in the worker's environment.
+
+Further, a key is sent only to the provider type's default host or to a local host (`localhost`, `127.0.0.1`, `::1` and the compose `ollama` service), only over https unless the target is local, and a malformed key is refused (`HttpAdapter.key_refusal`). Keys come from the desk through `GET /internal/v1/providers/{providerId}/credential` (method `session`, in the desk's memory) or from a mounted secret (`vault`): environment variable `DESK_MODEL_KEY_<PROVIDER>` or the file `/run/secrets/model_<provider>`.
+
+<Callout type="warn" title="Tested against recordings only">
+
+The provider adapters follow the providers' public API documentation and are tested only against hand-authored recordings. They have not been run against the real services in CI.
+
+</Callout>
+
+## Routing and fallbacks
+
+For each call the gateway builds an ordered route list (`Gateway._routes`): the profile's primary route, then each entry of `fallback_routes`. A fallback names its provider connection and model, and borrows endpoint and secret reference from a pinned profile of the same provider when it does not carry its own. **Reasoning settings do not transfer between providers**: a fallback route uses `reasoning = {kind: none, value: default}`.
+
+For each route, in order:
+
+1. `connect` resolves the provider's current connection and credential. A missing credential (`NO_CREDENTIAL` or `NOT_FOUND`) skips the route; a changed provider type is `invalid_request`.
+2. `adapter.validate(route)` must return no errors, otherwise the route is skipped as `invalid_route`.
+3. Up to `limits.max_attempts` tries are made. The remaining research deadline caps each timeout; a passed deadline raises an abstain with `DEADLINE`.
+4. A `ProviderError` (refused, unreachable, never sent) settles the attempt `failed_unbilled` and moves to the next route. A `ProviderTimeout` settles `pending`, or `failed_unbilled` when the adapter says it was not billed, and retries.
+
+Every skipped route leaves a note `<primary|fallback>:<reason>` which the graph records on the event as a `route.skipped` tool call. If no route works the call raises `PROVIDER_OUTAGE`.
+
+The database also stores routing presets (`balanced`, `frugal`, `deep`) and a model catalog with illustrative traits and costs (`db/migrations/0011_model_routing.sql`). A preset names a provider type and model per role; the API resolves it to the tenant's enabled provider when staged. They are reference data for the Agent Studio screen, not something the worker reads at run time. The public routes are `GET /v1/model-catalog`, `GET /v1/model-routing/presets`, `POST /v1/model-routing/presets/{presetKey}/stage`, `POST /v1/model-routing/publish` and `POST /v1/model-routing/discard`. See the [public API](/docs/api/public-v1).
+
+## Spend: reserve, attempt, settle
+
+Spend is controlled twice: by a hard reservation before the call, and by settlement after.
+
+```text
+reserve    POST /usage/reservations   worst case, idempotent per logical invocation
+start      POST /usage/attempts       per try; route, model, digests, included/excluded ids
+settle     POST /usage/attempts/{attemptId}/settle    final | pending | failed_unbilled
+reconcile  POST /usage/attempts/{attemptId}/reconcile  later billing record
+```
+
+- **Reservation.** Fixture: the recorded cost. Real provider: `min(profile.budget.max_call, mandate.per_call_model_cap)`, further reduced by the adapter's token-based upper bound when an operator-supplied price exists. The server admits the reservation only when settled plus reserved plus the maximum cost stays within both the run budget (the mandate's `per_run_model_cap`) and the day budget (`daily_model_budget`). Otherwise it answers 409 `BUDGET_EXHAUSTED` and the run abstains.
+- **Revoked profile.** A 409 `PROFILE_REVOKED` or a 403 `FORBIDDEN` becomes an abstain with `PROFILE_REVOKED`.
+- **Cost.** `gateway/usage.py` computes `cost` from mutually exclusive token buckets: uncached input, cached input, cache write and output, with reasoning added only when billed separately (`reasoning_billing = separate`; a "subset" is already inside output). Costs are Decimal, rounded **up** to at most 8 places on the wire (`wire`). Prices come only from an operator-supplied table, `DESK_PRICE_TABLE`, a JSON file of `{price_table_version, routes: [{provider, model, <bucket>_per_million...}]}`. No prices are built in. A route without a price reserves the per-call cap and settles `pending`.
+- **Unknown billing is pending, never zero.** If neither a reported cost nor an estimate exists, finality is `pending`. `reconcile.py` retries pending attempts every 10 minutes and leaves them pending if the cost still cannot be learned.
+
+All money is Decimal in Python and a decimal string in JSON. See [costs](/docs/economics/costs) for how spend reaches the receipt.
+
+## Validation and the one repair
+
+`Gateway._validate` accepts a reply only if all of these hold:
+
+1. The reply parsed as a JSON object.
+2. It validates as a `RoleOutput` with `schema_version` 1 (extra keys are forbidden by the pydantic model).
+3. `output.kind` equals the role.
+4. Every cited evidence id is pinned in the snapshot's `evidence_refs`.
+5. Tool-bound ids match: the selector's `ranking_id` equals the `score` result, the planner's `sizing_id` equals the `size_preview` result, and the challenger's `scenario_id` (if given) equals the scenario result.
+
+On failure, the gateway makes **one** repair: it appends the failed reply and a message listing up to five validation problems, and asks for the corrected JSON. The repair is not counted as a transport retry. A second failure abstains the run with `SCHEMA_FAILURE`. The response schema handed to models is built by `response_schema(role)` from the role's pydantic model, and the envelope fields are filled by the gateway, not the model.
+
+## Model checks
+
+`model.check` jobs (`checks.py`) belong to no run. They back the "test this provider" and "test this draft profile" buttons in Agent Studio.
+
+| Kind | Behaviour |
+|---|---|
+| `provider_probe` | lists the provider's models (`discover_models`) at no cost, returns up to 100 |
+| `profile_test` | one metered call with the draft profile against a fixed synthetic evidence packet (`E-901@1` onwards) |
+
+A `profile_test` refuses before spending if there is no price for the route (`no_price_for_route`, except Ollama, which is treated as zero) or if the worst-case bound exceeds the job's `spend_limit`. A `paid_call_started` marker is written to the job before the call so a retry after a crash never pays twice (`interrupted`). Unknown billing is charged at the upper bound. A worker started with `--provider fixture` answers every check with `fixture_worker`: nothing real can be verified offline.
+
+## Trust boundary
+
+- The worker holds a **service token** (`DESK_SERVICE_TOKEN_FILE`) for `/internal/v1`, and no broker token or cash access.
+- Provider keys never enter prompts, traces or the browser, and `secret_ref` is only resolved inside the gateway.
+- Evidence text is untrusted data in every prompt. See [memory and context](/docs/research/memory-and-context).
+- Agents and the research worker can never unlock live trading, change live limits or widen authority. Failing closed is the rule.

@@ -1,0 +1,13 @@
+{
+  "title": "API reference",
+  "icon": "Webhook",
+  "pages": [
+    "index",
+    "authentication",
+    "public-v1",
+    "internal-v1",
+    "events",
+    "contracts",
+    "errors"
+  ]
+}

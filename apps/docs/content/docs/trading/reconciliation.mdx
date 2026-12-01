@@ -1,0 +1,115 @@
+---
+title: "Reconciliation"
+description: "How the desk compares its books with the ledger and the venue, the eight break kinds, when a break blocks trading, and how an operator disposes of one."
+---
+
+Reconciliation answers one question: do the desk's books agree with the ledger, and with what the venue says? Code: `crates/storage/src/reconcile.rs` (the comparisons and the operator actions) and `services/account-worker/src/reconcile.rs` (the full worker sweep). A disagreement is recorded as a row in `desk.reconciliation_break`, never silently fixed.
+
+## What is compared
+
+| Comparison | Where | Break on mismatch |
+|---|---|---|
+| Account cash (`available_usd + reserved_usd`) against the ledger cash | `sweep_tx` | `cash_mismatch`, critical, ref `sweep` |
+| Open lots against open position episodes, per mandate and instrument | `sweep_tx` | `position_mismatch`, critical, ref `sweep:<mandate>:<instrument>` |
+| Orders in `submission_unknown` | counted in the report | `unknown_submission` (opened when the order goes unknown) |
+| One simulated session against what was booked for that run | `compare_venue` | `cash_mismatch` or `position_mismatch`, critical, ref `venue:<run>` |
+| A shared broker account (Alpaca paper or live) against the books | `compare_shared_venue` | `cash_mismatch` / `position_mismatch` and, for activity the desk did not send, `external_activity` |
+
+A mismatch that disappears resolves its own break automatically (disposition text such as "cash balances" or "positions and lots agree"). Cash and positions of a shared broker account are compared as changes from a baseline reading, because a real account need not match the desk's opening figures (migration `0016`, `desk.venue_comparison`).
+
+Everything money-valued is Decimal and exactly 2 dp in the report.
+
+## The worker sweep
+
+`reconcile::venue` runs every `DESK_RECONCILE_SECS` (default 30) for an account the worker holds the lease for:
+
+1. For Alpaca live: re-read the venue's status and no-shorting setting. If the keys reach a different Alpaca account than the bound one, bail and release the live lease.
+2. For a shared broker with a clear binding: `sync_shared` books executions and fee corrections the desk did not see (external activity), `check_working` looks up every order the books consider working, and the shared venue's cash, positions and open orders are compared.
+3. For each run served by this gateway: look up every unresolved order by client order id and apply the answer (`apply_lookup`). A resend is allowed only when the venue deduplicates the client order id, nothing shows it ever saw the order and nothing filled.
+4. For the simulator: each run is its own venue account starting at opening cash; compare its cash and positions, and once the run clock reaches the last bar record the result as the end-of-session statement.
+5. Record the broker read, then run the local `sweep` and return the report.
+
+A venue that cannot be read is logged and does not hold up recovery or the protection of open positions. An unreadable position listing opens a `schema_drift` break.
+
+## Break kinds
+
+The `kind` column is constrained (migration `0005`) to these eight values; severity is `info`, `warning` or `critical`.
+
+| Kind | Opened when | Typical severity |
+|---|---|---|
+| `conflicting_execution` | An execution id repeats with different qty, price or fee | critical |
+| `unknown_submission` | A write's outcome is unknown (timeout, lost ack) | critical |
+| `cash_mismatch` | Account cash differs from the ledger or from the venue's change | critical |
+| `position_mismatch` | Lots differ from episodes or from the venue; also a Market position still held after the close | critical |
+| `external_activity` | A fill, order or position at the venue the desk did not create | critical, or warning for activity that cannot hurt the books |
+| `uncovered_quantity` | Held shares without a venue-confirmed protective stop | critical while the `uncovered` guard is on, warning if switched off |
+| `writer_conflict` | Two workers claimed the same account (lease fencing) | warning |
+| `schema_drift` | A venue answer the adapter cannot read | critical |
+
+`open_break` is idempotent per kind and reference while a break is open. A critical break is logged with `page = "operator"`, which alerting watches. Open critical breaks block new entries at admission (T1) and at dispatch, and show in the account summary.
+
+Account guards (`crates/storage/src/guards.rs`) decide the uncovered-shares severity; see [risk and mandates](/docs/trading/risk-and-mandates#automatic-guards).
+
+## The report
+
+`POST /v1/admin/accounts/{accountId}/reconcile` runs a sweep now and returns `ReconcileReport`:
+
+| Field | Meaning |
+|---|---|
+| `balanced` | cash equals the ledger and no position mismatch |
+| `cash_ledger`, `cash_account` | Decimal strings, 2 dp |
+| `cash_broker` | Broker cash when a shared venue was read |
+| `unknown_submissions` | Count of `submission_unknown` orders |
+| `open_breaks` | Id, kind and severity of each open break |
+| `egress_enabled` | Whether orders may leave the desk |
+| `checked_at` | Report time |
+
+`deskctl reconcile` calls it; `deskctl reconcile --confirm` also asks to enable broker egress.
+
+## Egress
+
+`POST /v1/admin/accounts/{accountId}/egress` with `enable` and a `disposition` toggles broker egress, the operator's confirmation after a restore. Enabling is refused (409) unless a sweep run right now is balanced, no order is `submission_unknown`, the writer epoch has been bumped since provisioning and a running writer holds the account. The messages are `Reconciliation is not balanced.`, `Unresolved submissions remain.`, `The writer epoch has not been bumped.` and `No running writer holds this account.` See [backup and restore](/docs/operations/backup-and-restore).
+
+## Dispositions
+
+An operator resolves a break by hand:
+
+```http
+POST /v1/accounts/{accountId}/breaks/{breakId}/disposition
+Idempotency-Key: <key>
+
+{ "disposition": "venue_confirmed", "reason": "Statement from the broker matches the lot." }
+```
+
+| `disposition` | Intended use |
+|---|---|
+| `acknowledged` | Seen and accepted, nothing to correct |
+| `booked_correction` | A correcting entry was booked |
+| `venue_confirmed` | The venue confirms the desk's books |
+| `written_off` | A difference accepted as a loss; a venue session is compared again at the worker's next sweep |
+
+Rules (`dispose_break`, scope `admin:operate`): `reason` is 10 to 500 characters (422 otherwise); an already resolved break is 409; `unknown_submission` cannot be disposed (409 `Unknown submissions are resolved by a venue lookup.`) because only a lookup resolves it. The break stores `<disposition>: <reason>`, with `resolved_at` and `resolved_by`, plus one activity row and one `break.dispositioned` trace event. It **never re-enables egress and never unpauses anything**. Because an open critical break blocks new exposure, resolving one leaves the account paused: the books may still disagree, and only a deliberate resume lifts the pause.
+
+CLI:
+
+```bash
+deskctl breaks                 # open breaks of every paper account
+deskctl breaks --all           # include resolved
+deskctl breaks --account A dispose BREAK_ID \
+  --disposition venue_confirmed --reason "Statement from the broker matches."
+deskctl resume --account A --reason "Books agree after review"
+```
+
+Listing is `GET /v1/accounts/{accountId}/breaks?status=open|resolved|all`. See [deskctl](/docs/operations/deskctl) for the full command set.
+
+## Related
+
+- Booking, the exactly-once journal key and fee corrections: [booking](/docs/economics/booking) and [ledger](/docs/economics/ledger).
+- The writer lease and epoch that fence a stale worker: [account worker](/docs/architecture/account-worker).
+- The supervisor freezes on an unknown non-entry order until it resolves: [supervisor](/docs/trading/supervisor).
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

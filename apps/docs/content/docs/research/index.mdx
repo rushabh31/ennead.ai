@@ -1,0 +1,136 @@
+---
+title: "Research desk"
+description: "How the Python research worker turns a frozen snapshot into one typed proposal, and why it can never move money."
+---
+
+The research desk is the part of the system that reads, argues and explains. It is a Python 3.13 service, `services/research-worker`, built on LangGraph. Nine roles (the crew) examine a frozen market snapshot and end in exactly one of two outcomes: a typed **proposal** that the Rust desk then re-sizes, gates and (maybe) asks a human to approve, or an **abstention** with a reason code.
+
+Everything that decides a trade is deterministic Rust. The worker's models only explain what the Rust tools computed. See [invariants](/docs/concepts/invariants) for the full list; the ones that shape this section are:
+
+- **A model's text never advances a trade.** Agents propose. Deterministic Rust ranks, sizes, gates and executes.
+- **The research worker has no broker token and no cash access.** Every effect goes through `/internal/v1` with a service token, never through the public `/v1` API (a test, `services/research-worker/tests/test_no_public_api.py`, fails if `api_client.py` builds a `/v1` path).
+- **Money is Decimal.** Python `Decimal` in the worker, decimal strings on the wire, 2 dp half-even on proposals.
+
+## The shape of one run
+
+```text
+desk-api (Rust)                          research-worker (Python)
+-----------------                        ------------------------
+start run, pin snapshot, pin profiles
+enqueue desk.research_job  run.start --> lease job (SELECT/UPDATE only)
+                                         LangGraph thread = run_id
+                                         freeze -> plan -> collect x3 -> challenge
+                                                 -> select -> authority
+   <-- POST /internal/v1/runs/{r}/score, size-preview, scenarios/evaluate
+   <-- POST /internal/v1/usage/reservations, attempts, settle
+   <-- POST /internal/v1/runs/{r}/events          (one per role)
+   <-- POST /internal/v1/runs/{r}/proposals       (or /abstain)
+T1 gate: re-size, re-gate, decision + expiry
+approval (human) ----- run.resume job --> resume the thread -> watch -> review
+```
+
+## What is real and what is a fixture
+
+By default the worker runs with `--provider fixture`: every role is answered by a deterministic `FixtureAdapter` that replays `fixtures/<fixture>/session.json`. No network call is made and the spend is the fixture's recorded cost (0.72 USD across the nine roles of the earnings session). Real providers are reached only with `--provider profile` (alias `live`) **and** `DESK_ALLOW_MODEL_EGRESS=1`. See [model gateway](/docs/research/model-gateway).
+
+<Callout type="warn" title="Real providers have not been exercised">
+
+The six real provider adapters (OpenAI, Anthropic, Google, OpenRouter, Ollama, Groq) plus `custom` are tested only against hand-authored recordings. Alpaca live trading, and live Target 2 in particular, has never been exercised against the real service. Nothing in the research desk changes the live gate: live is off by default and needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and worker, the five live-access steps and typing GO LIVE, an unexpired and unrevoked live authority, and an active Alpaca live connection. See [live trading](/docs/live-trading).
+
+</Callout>
+
+## Run variants
+
+| Variant | Roles invoked | Source |
+|---|---|---|
+| `baseline` | none (the Rust baseline driver proposes; the graph ends with `BASELINE`) | `crates/storage/src/research.rs` `required_roles` |
+| `news_analyst` | `coordinator`, `news_analyst` | same |
+| `full_team` | all nine | same |
+
+A `market` run (run source `market`, as opposed to a `fixture` run) is decided by the server at start. The worker only adds News analyst commentary on vendor news and never proposes, sizes or abstains it. See [graph](/docs/research/graph#market-runs).
+
+## Pages in this section
+
+<Cards>
+
+<Card title="Agent crew" href="/docs/research/agent-crew">The nine roles in order, their inputs, tools and output schemas.</Card>
+
+<Card title="Graph" href="/docs/research/graph">LangGraph nodes, edges, interrupts and PostgreSQL checkpointing.</Card>
+
+<Card title="Model gateway" href="/docs/research/model-gateway">Providers, the fixture provider, routing, fallbacks, usage and cost.</Card>
+
+<Card title="Autonomy" href="/docs/research/autonomy">The opt-in autonomous team loop, its tools and hard limits.</Card>
+
+<Card title="Memory and context" href="/docs/research/memory-and-context">What each role sees and how the context is built and bounded.</Card>
+
+<Card title="Proposals" href="/docs/research/proposals">The proposal schema field by field and the rules that bind it.</Card>
+
+</Cards>
+
+## Where the code lives
+
+<Files>
+
+<Folder name="services/research-worker/src/research_worker" defaultOpen>
+
+<File name="cli.py" />
+
+<File name="api_client.py" />
+
+<File name="checkpoint.py" />
+
+<File name="config.py" />
+
+<File name="context.py" />
+
+<File name="jobs.py" />
+
+<File name="models.py" />
+
+<File name="checks.py" />
+
+<File name="reconcile.py" />
+
+<File name="market_news.py" />
+
+<Folder name="graph">
+
+<File name="build.py" />
+
+</Folder>
+
+<Folder name="gateway">
+
+<File name="registry.py" />
+
+<File name="providers.py" />
+
+<File name="fixture.py" />
+
+<File name="usage.py" />
+
+<File name="base.py" />
+
+</Folder>
+
+<Folder name="autonomy">
+
+<File name="team.py" />
+
+<File name="tools.py" />
+
+<File name="plan.py" />
+
+<File name="backend.py" />
+
+<File name="metered.py" />
+
+<File name="turns.py" />
+
+<File name="runner.py" />
+
+</Folder>
+
+</Folder>
+
+</Files>

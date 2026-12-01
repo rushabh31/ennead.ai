@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/broker-capabilities.v1.json",
+  "title": "Broker adapter capabilities v1 (spec ch. 8 adapter contract)",
+  "description": "Returned by brokers::BrokerAdapter::capabilities and by GET /v1/connections/{c}/capabilities. Unsupported operations produce typed rejections (UNSUPPORTED_CAPABILITY); a strategy requiring native protection is ineligible when brackets_oco=false and native_stop=false.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["broker", "environment", "support_status", "sides", "fractional_increment", "time_in_force", "order_types", "preview", "replace", "native_stop", "brackets_oco", "reduce_only", "idempotent_client_order_id", "fill_stream", "history_lookback_days", "rate_limit_per_minute", "polling_cadence_ms", "expected_reconciliation_delay_ms", "credential_expires_at", "tested_at", "degraded_flags"],
+  "properties": {
+    "broker": { "type": "string", "enum": ["simulator", "alpaca", "robinhood_mcp"] },
+    "environment": { "$ref": "defs.v1.json#/$defs/Environment" },
+    "support_status": { "type": "string", "enum": ["proposed", "paper_tested", "live_certified", "degraded", "withdrawn"] },
+    "sides": { "type": "array", "items": { "type": "string", "enum": ["buy", "sell"] } },
+    "fractional_increment": { "oneOf": [{ "type": "null" }, { "$ref": "defs.v1.json#/$defs/Decimal" }], "description": "null = whole shares only (this release always trades whole shares)." },
+    "time_in_force": { "type": "array", "items": { "type": "string", "enum": ["day", "gtc", "ioc", "fok"] } },
+    "order_types": { "type": "array", "items": { "type": "string", "enum": ["market", "limit", "stop", "stop_limit"] } },
+    "preview": { "type": "boolean" },
+    "replace": { "type": "boolean" },
+    "native_stop": { "type": "boolean" },
+    "brackets_oco": { "type": "boolean" },
+    "reduce_only": { "type": "boolean" },
+    "idempotent_client_order_id": { "type": "boolean", "description": "true only when resubmitting the same client_order_id is verified to be safe." },
+    "fill_stream": { "type": "boolean" },
+    "history_lookback_days": { "type": "integer", "minimum": 0 },
+    "rate_limit_per_minute": { "type": "integer", "minimum": 0 },
+    "polling_cadence_ms": { "type": ["integer", "null"] },
+    "expected_reconciliation_delay_ms": { "type": "integer", "minimum": 0 },
+    "credential_expires_at": { "oneOf": [{ "type": "null" }, { "$ref": "defs.v1.json#/$defs/Timestamp" }] },
+    "tested_at": { "oneOf": [{ "type": "null" }, { "$ref": "defs.v1.json#/$defs/Timestamp" }] },
+    "degraded_flags": { "type": "array", "items": { "type": "string" } },
+    "mcp": {
+      "type": ["object", "null"],
+      "description": "Robinhood MCP only: pinned server identity and tool schema fingerprints.",
+      "properties": {
+        "server_url": { "type": "string" },
+        "protocol_version": { "type": "string" },
+        "server_name": { "type": "string" },
+        "tools": { "type": "array", "items": { "type": "object", "required": ["name", "schema_sha256", "access"], "properties": { "name": { "type": "string" }, "schema_sha256": { "type": "string" }, "access": { "type": "string", "enum": ["read", "write"] } } } }
+      }
+    }
+  }
+}

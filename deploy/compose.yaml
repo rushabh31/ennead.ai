@@ -1,0 +1,131 @@
+name: research-desk
+# Local paper topology, derived from docs/requirements/appendix/compose.yaml.
+# `deskctl init` writes .env (image references from release.lock) and ./secrets.
+# Local images: add -f deploy/compose.build.yaml.
+x-desk: &desk
+  image: ${DESK_IMAGE:?run deskctl init}
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  restart: unless-stopped
+x-db: &db
+  DESK_DB_HOST: postgres
+  DESK_DB_NAME: desk
+  DESK_MODE: paper
+x-small: &small
+  resources:
+    limits: {cpus: "1", memory: 512M}
+x-large: &large
+  resources:
+    limits: {cpus: "1", memory: 1G}
+services:
+  postgres:
+    image: ${PG_IMAGE:?run deskctl init}
+    environment:
+      POSTGRES_DB: desk
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin
+    secrets: [db_admin]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [book]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    deploy: *large
+    healthcheck:
+      # Over TCP: the temporary server of a first initialisation listens on the socket only.
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d desk"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *desk
+    command:
+      - migrate
+      - --bootstrap-roles
+      - --load-reference
+      - --seed
+      - --setup-token-file
+      - /run/secrets/setup_token
+    restart: "no"
+    environment: *db
+    secrets: [db_admin, db_api, db_worker, db_research, setup_token]
+    networks: [book]
+    deploy: *small
+    depends_on: {postgres: {condition: service_healthy}}
+  api:
+    <<: *desk
+    command: [serve, --listen, "0.0.0.0:8080"]
+    environment:
+      <<: *db
+      DESK_SERVICE_TOKEN_FILE: /run/secrets/service_token
+      # Live access operator flag: only the exact value "enabled" turns it on. Unset (the
+      # default) keeps every live request refused (403 LIVE_DISABLED). See compose.live.yaml.
+      DESK_LIVE_TRADING: ${DESK_LIVE_TRADING:-}
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [book, front]
+    secrets: [db_api, service_token]
+    deploy: *small
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    healthcheck:
+      test: [CMD, deskctl, health, --local]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+      start_interval: 1s
+  account-worker:
+    <<: *desk
+    command: [worker, --gateway, simulator]
+    environment:
+      <<: *db
+      DESK_SIM_STATE_DIR: /var/lib/desk/simstate
+      # Same flag as the API. This worker never routes live orders (its gateway is not
+      # alpaca-live); the flag only matters to the live worker of compose.live.yaml.
+      DESK_LIVE_TRADING: ${DESK_LIVE_TRADING:-}
+    # Simulator state is the venue's truth: no other service may mount it.
+    volumes:
+      - evidence:/var/lib/desk/evidence
+      - simstate:/var/lib/desk/simstate
+    networks: [book]
+    secrets: [db_worker]
+    deploy: *small
+    depends_on: {migrate: {condition: service_completed_successfully}}
+  research:
+    <<: *desk
+    image: ${RESEARCH_IMAGE:?run deskctl init}
+    # Each role profile picks its adapter; no network call without compose.model-egress.yaml.
+    command: [research-worker, --provider, profile]
+    environment:
+      <<: *db
+      DESK_API_URL: http://api:8080
+      DESK_SERVICE_TOKEN_FILE: /run/secrets/service_token
+      DESK_FIXTURES_DIR: /usr/share/desk/fixtures
+    networks: [book]
+    secrets: [db_research, service_token]
+    deploy: *large
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      api: {condition: service_healthy}
+  # Optional local inference: `--profile ollama`. Third-party image, never started by default.
+  ollama:
+    image: ${OLLAMA_IMAGE:?run deskctl init}
+    profiles: [ollama]
+    volumes: [ollama:/root/.ollama]
+    networks: [book, front]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+networks:
+  book: {internal: true}
+  front: {}
+volumes:
+  pgdata: {}
+  evidence: {}
+  simstate: {}
+  ollama: {}
+secrets:
+  db_admin: {file: ./secrets/db_admin}
+  db_api: {file: ./secrets/db_api}
+  db_worker: {file: ./secrets/db_worker}
+  db_research: {file: ./secrets/db_research}
+  service_token: {file: ./secrets/service_token}
+  setup_token: {file: ./secrets/setup_token}

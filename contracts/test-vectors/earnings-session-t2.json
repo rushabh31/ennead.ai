@@ -1,0 +1,713 @@
+{
+  "$comment": "Ennead_8 Target 2 fixture (A-data-contracts.md revision 3, §5.4.1). fixtures/earnings-session-t2/session.json = earnings-session.json with these top-level overrides (same pattern as wide-spread-session.json). Bars, quotes, evidence, fill_schedule, sizing and candidate copy are identical to earnings-session; the strategy set names event-continuation@5 instead of @3 and the copy says v5 throughout (rulings §13). earnings-session.json (@3) is not edited and stays the golden for pinned @3 runs. Values marked PINNED_FROM_IMPL are recorded by the first green run of the implementation (slice A3) and then frozen; every other value is hand-derived.",
+  "extends": "earnings-session",
+  "override_keys": [
+    "exit_policy",
+    "expected_receipt",
+    "expected_snapshot_at_cutoff",
+    "expected_tape",
+    "fixture",
+    "fixture_provider_outputs",
+    "gateway_tape_templates",
+    "pairs",
+    "role_trace_info",
+    "session_id"
+  ],
+  "overrides": {
+    "session_id": "earnings-session-t2",
+    "fixture": "earnings-session-t2",
+    "pairs": {
+      "$comment": "Stage 2 calibration artifact (frozen). score_bp = (lower_bound - lambda*es95)/reserved_capital*10000. See scoring.json for expected outputs. earnings-session-t2: the event-continuation@3 rows are named event-continuation@5 with identical numbers (calibration not refit for Target 2), so KITE still scores 18 bp and ORLN@range-breakout@2 stays the 6 bp runner-up.",
+      "lambda": "0.10",
+      "reserved_capital": "2000.00",
+      "rows": [
+        {
+          "instrument_id": "SYN:KITE",
+          "strategy_version": "event-continuation@5",
+          "ev_net": "12.80",
+          "lower_bound": "7.20",
+          "es95": "36.00",
+          "sample_size": 412,
+          "effective_sample": 138,
+          "model_support": true,
+          "capacity_ok": true,
+          "stress_ok": true
+        },
+        {
+          "instrument_id": "SYN:ORLN",
+          "strategy_version": "range-breakout@2",
+          "ev_net": "9.10",
+          "lower_bound": "4.20",
+          "es95": "30.00",
+          "sample_size": 655,
+          "effective_sample": 201,
+          "model_support": true,
+          "capacity_ok": true,
+          "stress_ok": true
+        },
+        {
+          "instrument_id": "SYN:VLTA",
+          "strategy_version": "trend-following@4",
+          "ev_net": "8.60",
+          "lower_bound": "2.80",
+          "es95": "32.00",
+          "sample_size": 980,
+          "effective_sample": 244,
+          "model_support": true,
+          "capacity_ok": true,
+          "stress_ok": true
+        },
+        {
+          "instrument_id": "SYN:MRDN",
+          "strategy_version": "event-continuation@5",
+          "ev_net": null,
+          "lower_bound": null,
+          "es95": null,
+          "sample_size": 0,
+          "effective_sample": 0,
+          "model_support": true,
+          "capacity_ok": true,
+          "stress_ok": true
+        }
+      ]
+    },
+    "exit_policy": {
+      "protective_stop": {
+        "trigger": "49.50",
+        "order_type": "stop",
+        "native_required": true
+      },
+      "scale_out": {
+        "trigger_close_gte": "50.75",
+        "quantity": 25
+      },
+      "trailing_exit": {
+        "after_scale_out": true,
+        "trigger_close_lte": "50.60"
+      },
+      "review_after_entry_bars": 2,
+      "time_stop_bar": 23,
+      "final_target": {
+        "trigger_close_gte": "51.10"
+      }
+    },
+    "gateway_tape_templates": {
+      "$comment": "Rust-produced tape events (role -1 = Paper gateway, role 7 = Position monitor via account.supervisor). {price} renders like '$50.00'. Titles/details reproduce the prototype verbatim for this fixture. Keys are TEMPLATE names, not event types. Event type per template (event-envelope.v1 enum): order.acknowledged -> order.acknowledged; fill.partial / fill.entry_complete / fill.first_exit / fill.closed -> fill.booked; exit.scale_out / exit.trailing -> exit.triggered with payload.rule = 'scale_out' | 'trailing' (time stop: 'time_stop', no tape template); approval.declined -> approval.declined; run.abstained -> run.abstained. producer_key = '<template>:<execution_id or intent_id>'. earnings-session-t2 adds exit.final_target -> exit.triggered with payload.rule = 'final_target' (never fires here: closes after bar 19 stay <= 50.80 < 51.10).",
+      "order.acknowledged": {
+        "role": -1,
+        "kind": "Order",
+        "title": "Entry submitted",
+        "detail": "Paper gateway accepted a limit order for {qty} shares. Acknowledgement precedes any change in position."
+      },
+      "fill.partial": {
+        "role": -1,
+        "kind": "Buy",
+        "title": "Entry partially filled",
+        "detail": "{fill_qty} shares bought at {price}. The remaining {leaves_qty} shares are still working."
+      },
+      "fill.entry_complete": {
+        "role": -1,
+        "kind": "Buy",
+        "title": "Entry completed",
+        "detail": "{fill_qty} shares bought at {price}. Total position is {held_qty} shares."
+      },
+      "exit.scale_out": {
+        "role": 7,
+        "kind": "Decision",
+        "title": "Target 1 reached",
+        "detail": "The close reached the {trigger} scale-out threshold. Submitted a paper sell for {qty} shares."
+      },
+      "fill.first_exit": {
+        "role": -1,
+        "kind": "Sell",
+        "title": "Target 1 filled",
+        "detail": "{fill_qty} shares sold at {price}. The monitor continues supervising the remaining {held_qty} shares."
+      },
+      "exit.trailing": {
+        "role": 7,
+        "kind": "Decision",
+        "title": "Stop triggered",
+        "detail": "The close crossed {trigger} after the scale-out. Submitted an exit for the remaining position."
+      },
+      "fill.closed": {
+        "role": -1,
+        "kind": "Sell",
+        "title": "Position closed",
+        "detail": "{fill_qty} shares sold at {price}. The paper account is flat."
+      },
+      "approval.declined": {
+        "role": -1,
+        "kind": "Gate",
+        "title": "Proposal declined",
+        "detail": "No paper order was sent.",
+        "bar": 10
+      },
+      "run.abstained": {
+        "role": 2,
+        "kind": "Gate",
+        "title": "Entry blocked",
+        "detail": "{gate_message}",
+        "bar": 6
+      },
+      "exit.final_target": {
+        "role": 7,
+        "kind": "Decision",
+        "title": "Target 2 reached",
+        "detail": "The close of {close} reached {trigger}. Selling the last {qty} shares at market."
+      }
+    },
+    "expected_snapshot_at_cutoff": {
+      "snapshot_id": "snapshot:earnings-session-t2:20261120T151000Z",
+      "evidence_refs": [
+        "E-14@1",
+        "E-14S1@1",
+        "E-14S2@1",
+        "E-90@1"
+      ],
+      "resolved_events": [
+        {
+          "document_id": "KITE-PR-2026-11-20",
+          "evidence_ref": "E-14@1",
+          "syndicated_copies": [
+            "E-14S1@1",
+            "E-14S2@1"
+          ],
+          "confirmed": true
+        }
+      ],
+      "commentary_refs": [
+        "E-90@1"
+      ]
+    },
+    "fixture_provider_outputs": {
+      "$comment": "The research worker's fixture provider returns these RoleOutput objects (role-outputs.v1.json) with usage {input_tokens, output_tokens, reported_cost} from `roles`. display.bar/title/detail are the prototype tape texts verbatim. Only roles listed in a variant are invoked: baseline=[], news_analyst=[coordinator, news_analyst], full_team=all nine (position_monitor after entry fill, outcome_reviewer after close).",
+      "coordinator": {
+        "display": {
+          "bar": 2,
+          "kind": "Observe",
+          "title": "Snapshot pinned",
+          "detail": "Coordinator pinned the one-minute KITE tape and the run’s agent profile revisions."
+        },
+        "summary": "Pinned the market snapshot, mandate and strategy revisions.",
+        "output": {
+          "kind": "coordinator",
+          "work_plan": [
+            {
+              "role": "news_analyst",
+              "evidence_types": [
+                "issuer_release"
+              ],
+              "depends_on": []
+            },
+            {
+              "role": "technical_analyst",
+              "evidence_types": [
+                "quotes",
+                "features"
+              ],
+              "depends_on": []
+            },
+            {
+              "role": "quant_researcher",
+              "evidence_types": [
+                "scenario"
+              ],
+              "depends_on": []
+            }
+          ],
+          "required_roles": [
+            "news_analyst",
+            "technical_analyst",
+            "quant_researcher"
+          ],
+          "deadline_ms": 45000
+        }
+      },
+      "news_analyst": {
+        "display": {
+          "bar": 4,
+          "kind": "Observe",
+          "title": "Release verified",
+          "detail": "The two news headlines point to the same issuer release. Counted once."
+        },
+        "summary": "Two syndicated headlines resolve to one original issuer release.",
+        "output": {
+          "kind": "news_analyst",
+          "claim": "Kite Systems released quarterly results above the pre-release consensus vintage.",
+          "novelty": "new_information",
+          "evidence_ids": [
+            "E-14@1",
+            "E-14S1@1",
+            "E-14S2@1"
+          ],
+          "observed_at": "2026-11-20T15:09:41Z",
+          "contradiction_ids": [],
+          "missing_inputs": []
+        }
+      },
+      "technical_analyst": {
+        "display": {
+          "bar": 6,
+          "kind": "Observe",
+          "title": "Spread checked",
+          "detail": "The fixture spread is 8 bp, inside the 15 bp entry ceiling."
+        },
+        "summary": "Market spread and trailing volume meet the registered thresholds.",
+        "output": {
+          "kind": "technical_analyst",
+          "computation_ids": [
+            "features:SYN:KITE:spread_bp",
+            "features:SYN:KITE:dollar_volume"
+          ],
+          "horizon": "Intraday",
+          "invalidation_level": "49.50",
+          "spread_ok": true
+        }
+      },
+      "quant_researcher": {
+        "display": {
+          "bar": 7,
+          "kind": "Observe",
+          "title": "Downside estimated",
+          "detail": "Fixture research estimates a $36 tail loss and a $7.20 lower bound on mean payoff."
+        },
+        "summary": "Lower bound on mean payoff is $7.20. Tail-loss estimate is $36.00.",
+        "output": {
+          "kind": "quant_researcher",
+          "scenario_ids": [
+            "scenario:SYN:KITE:event-continuation@5"
+          ],
+          "sample_support": 138,
+          "calibration_ok": true,
+          "cost_sensitivity_note": "Edge survives doubling of modeled spread cost."
+        }
+      },
+      "strategy_selector": {
+        "display": {
+          "bar": 8,
+          "kind": "Decision",
+          "title": "Strategy selected",
+          "detail": "Event continuation v5 scored 18 bp. The next eligible strategy scored 6 bp."
+        },
+        "summary": "Selected event continuation v5 at 18 bp. Runner-up scored 6 bp.",
+        "output": {
+          "kind": "strategy_selector",
+          "ranking_id": "<from score tool>",
+          "selected": "event-continuation@5",
+          "exclusions": [
+            {
+              "instrument_id": "SYN:MRDN",
+              "strategy_version": "event-continuation@5",
+              "code": "SPREAD_LIMIT"
+            },
+            {
+              "instrument_id": "SYN:VLTA",
+              "strategy_version": "trend-following@4",
+              "code": "SCORE_NOT_POSITIVE"
+            }
+          ]
+        }
+      },
+      "challenger": {
+        "display": {
+          "bar": 9,
+          "kind": "Observe",
+          "title": "Gap risk challenged",
+          "detail": "A $48.90 exit would lose an estimated $46.60. The mandate’s gap limit is checked before submission."
+        },
+        "summary": "A stressed exit at $48.90 yields a modeled $46.60 loss within the $55 stress ceiling.",
+        "output": {
+          "kind": "challenger",
+          "objections": [
+            {
+              "type": "gap_risk",
+              "claim": "An adverse open could exit near $48.90.",
+              "evidence_ids": [
+                "E-14@1"
+              ]
+            }
+          ],
+          "severity": "minor",
+          "requests_evidence": false,
+          "scenario_id": "<from scenario tool>"
+        }
+      },
+      "portfolio_planner": {
+        "display": {
+          "bar": 10,
+          "kind": "Decision",
+          "title": "Plan v1 proposed",
+          "detail": "Buy up to 40 shares at a $50.05 limit. The simulator checks the mandate and reserves buying power."
+        },
+        "summary": "Sized 40 whole shares at a $50.05 entry limit and $2,003 reservation.",
+        "output": {
+          "kind": "portfolio_planner",
+          "sizing_id": "<from size-preview tool>",
+          "explanation": "Cash and planned-loss caps both bind at 40 shares.",
+          "citations": [
+            "E-14@1"
+          ]
+        }
+      },
+      "position_monitor": {
+        "display": {
+          "bar": 15,
+          "kind": "Observe",
+          "title": "Position under watch",
+          "detail": "Entry basis is $2,001.20. The monitor compares each new close with the scale-out and trailing exit rules."
+        },
+        "summary": "Monitors confirmed shares, protective coverage and outstanding orders.",
+        "output": {
+          "kind": "position_monitor",
+          "explanation": "40 confirmed shares, 40 protected by a native stop at $49.50.",
+          "requested_action": "none"
+        }
+      },
+      "outcome_reviewer": {
+        "display": {
+          "bar": 23,
+          "kind": "Review",
+          "title": "Receipt reconciled",
+          "detail": "Gross gain $27.80. Fees $0.40, model costs $0.84 and other costs $0.16 leave $26.40."
+        },
+        "summary": "Reconciles broker cash, model charges and final strategy contribution.",
+        "output": {
+          "kind": "outcome_reviewer",
+          "cause_hypotheses": [
+            "Event continuation persisted through the scale-out threshold."
+          ],
+          "forecast_error_note": "Realized net exceeded the conservative lower bound.",
+          "research_ticket": null
+        }
+      }
+    },
+    "role_trace_info": [
+      "Pinned the market snapshot, mandate and strategy revisions.",
+      "Two syndicated headlines resolve to one original issuer release.",
+      "Market spread and trailing volume meet the registered thresholds.",
+      "Lower bound on mean payoff is $7.20. Tail-loss estimate is $36.00.",
+      "Selected event continuation v5 at 18 bp. Runner-up scored 6 bp.",
+      "A stressed exit at $48.90 yields a modeled $46.60 loss within the $55 stress ceiling.",
+      "Sized 40 whole shares at a $50.05 entry limit and $2,003 reservation.",
+      "Monitors confirmed shares, protective coverage and outstanding orders.",
+      "Reconciles broker cash, model charges and final strategy contribution."
+    ],
+    "expected_tape": [
+      [
+        2,
+        0,
+        "Observe",
+        "Snapshot pinned",
+        "Coordinator pinned the one-minute KITE tape and the run’s agent profile revisions.",
+        0,
+        "0"
+      ],
+      [
+        4,
+        1,
+        "Observe",
+        "Release verified",
+        "The two news headlines point to the same issuer release. Counted once.",
+        0,
+        "0"
+      ],
+      [
+        6,
+        2,
+        "Observe",
+        "Spread checked",
+        "The fixture spread is 8 bp, inside the 15 bp entry ceiling.",
+        0,
+        "0"
+      ],
+      [
+        7,
+        3,
+        "Observe",
+        "Downside estimated",
+        "Fixture research estimates a $36 tail loss and a $7.20 lower bound on mean payoff.",
+        0,
+        "0"
+      ],
+      [
+        8,
+        4,
+        "Decision",
+        "Strategy selected",
+        "Event continuation v5 scored 18 bp. The next eligible strategy scored 6 bp.",
+        0,
+        "0"
+      ],
+      [
+        9,
+        5,
+        "Observe",
+        "Gap risk challenged",
+        "A $48.90 exit would lose an estimated $46.60. The mandate’s gap limit is checked before submission.",
+        0,
+        "0"
+      ],
+      [
+        10,
+        6,
+        "Decision",
+        "Plan v1 proposed",
+        "Buy up to 40 shares at a $50.05 limit. The simulator checks the mandate and reserves buying power.",
+        0,
+        "0"
+      ],
+      [
+        11,
+        -1,
+        "Order",
+        "Entry submitted",
+        "Paper gateway accepted a limit order for 40 shares. Acknowledgement precedes any change in position.",
+        0,
+        "0"
+      ],
+      [
+        12,
+        -1,
+        "Buy",
+        "Entry partially filled",
+        "16 shares bought at $50.00. The remaining 24 shares are still working.",
+        16,
+        "50.00"
+      ],
+      [
+        13,
+        -1,
+        "Buy",
+        "Entry completed",
+        "24 shares bought at $50.05. Total position is 40 shares.",
+        24,
+        "50.05"
+      ],
+      [
+        15,
+        7,
+        "Observe",
+        "Position under watch",
+        "Entry basis is $2,001.20. The monitor compares each new close with the scale-out and trailing exit rules.",
+        0,
+        "0"
+      ],
+      [
+        19,
+        7,
+        "Decision",
+        "Target 1 reached",
+        "The close reached the $50.75 scale-out threshold. Submitted a paper sell for 25 shares.",
+        0,
+        "0"
+      ],
+      [
+        20,
+        -1,
+        "Sell",
+        "Target 1 filled",
+        "25 shares sold at $50.80. The monitor continues supervising the remaining 15 shares.",
+        -25,
+        "50.80"
+      ],
+      [
+        22,
+        7,
+        "Decision",
+        "Stop triggered",
+        "The close crossed $50.60 after the scale-out. Submitted an exit for the remaining position.",
+        0,
+        "0"
+      ],
+      [
+        23,
+        -1,
+        "Sell",
+        "Position closed",
+        "15 shares sold at $50.60. The paper account is flat.",
+        -15,
+        "50.60"
+      ],
+      [
+        23,
+        8,
+        "Review",
+        "Receipt reconciled",
+        "Gross gain $27.80. Fees $0.40, model costs $0.84 and other costs $0.16 leave $26.40.",
+        0,
+        "0"
+      ]
+    ],
+    "expected_receipt": {
+      "$comment": "Equal to earnings-session expected_receipt except strategy_version: Target 2 (51.10) never fills on these bars, so the trade exits on the trailing rule exactly as @3 (gross 27.80, net 26.40).",
+      "environment": "paper",
+      "currency": "USD",
+      "strategy_version": "event-continuation@5",
+      "evidence_at_decision": [
+        "release-v1"
+      ],
+      "unique_executions": 4,
+      "open_quantity": 0,
+      "entry_reservation": "2003.00",
+      "entry_basis": "2001.20",
+      "exit_proceeds": "2029.00",
+      "gross_realized": "27.80",
+      "broker_fees": "0.40",
+      "broker_cash_after_fills": "2077.40",
+      "llm_total": "0.84",
+      "net_contribution": "26.40",
+      "opening_broker_cash": "2050.00",
+      "broker_cash_change": "27.40",
+      "llm_direct": "0.72",
+      "llm_allocated": "0.12",
+      "other_allocated": "0.16",
+      "average_entry_price": "50.03"
+    }
+  },
+  "expected": {
+    "$comment": "Asserted by the A3 storage test for an earnings-session-t2 run (seed 42, full_team, a mandate pinned to event-continuation@5, approved at bar 10 with no plan override).",
+    "fixture_versions": [
+      "event-continuation@5",
+      "range-breakout@2",
+      "trend-following@4"
+    ],
+    "snapshot_id": "snapshot:earnings-session-t2:20261120T151000Z",
+    "snapshot_digest": "sha256:20cf7b536db6132500239fa80fbc354c2d9024ca8d6b70a4ef1bec513e47c351",
+    "ranking_id": "sha256:f7bedbeea3c828d3d82b708775abd53257bc39dcdd5a6c04f0d1dc5281c7fb18",
+    "proposal_digest": "sha256:739a4852262ab545b95e67d8d7f700498099b11ca18e1dc8381a11fc56cd194c",
+    "selected": {
+      "instrument_id": "SYN:KITE",
+      "strategy_version": "event-continuation@5",
+      "score_bp": "18.00"
+    },
+    "runner_up": {
+      "instrument_id": "SYN:ORLN",
+      "strategy_version": "range-breakout@2",
+      "score_bp": "6.00"
+    },
+    "proposal": {
+      "strategy_version": "event-continuation@5",
+      "quantity": 40,
+      "limit_price": "50.05",
+      "stop_trigger": "49.50",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "cash_reservation": "2003.00",
+      "score_bp": "18.00",
+      "exit_policy": {
+        "protective_stop": {
+          "trigger": "49.50",
+          "order_type": "stop",
+          "native_required": true
+        },
+        "scale_out": {
+          "trigger_close_gte": "50.75",
+          "quantity": 25
+        },
+        "trailing_exit": {
+          "after_scale_out": true,
+          "trigger_close_lte": "50.60"
+        },
+        "review_after_entry_bars": 2,
+        "time_stop_bar": 23,
+        "final_target": {
+          "trigger_close_gte": "51.10"
+        }
+      }
+    },
+    "plan_levels_at_proposal": [
+      {
+        "kind": "target2",
+        "price": "51.10",
+        "qty": 15,
+        "pnl": "16.05",
+        "from_bar": 10,
+        "hit_bar": null
+      },
+      {
+        "kind": "target1",
+        "price": "50.75",
+        "qty": 25,
+        "pnl": "18.00"
+      },
+      {
+        "kind": "entry",
+        "price": "50.05",
+        "qty": 40,
+        "pnl": null
+      },
+      {
+        "kind": "stop",
+        "price": "49.50",
+        "qty": 40,
+        "pnl": "-24.80"
+      }
+    ],
+    "fills": [
+      [
+        12,
+        -1,
+        "Buy",
+        "Entry partially filled",
+        "16 shares bought at $50.00. The remaining 24 shares are still working.",
+        16,
+        "50.00"
+      ],
+      [
+        13,
+        -1,
+        "Buy",
+        "Entry completed",
+        "24 shares bought at $50.05. Total position is 40 shares.",
+        24,
+        "50.05"
+      ],
+      [
+        20,
+        -1,
+        "Sell",
+        "Target 1 filled",
+        "25 shares sold at $50.80. The monitor continues supervising the remaining 15 shares.",
+        -25,
+        "50.80"
+      ],
+      [
+        23,
+        -1,
+        "Sell",
+        "Position closed",
+        "15 shares sold at $50.60. The paper account is flat.",
+        -15,
+        "50.60"
+      ]
+    ],
+    "receipt": {
+      "$comment": "Equal to earnings-session expected_receipt except strategy_version: Target 2 (51.10) never fills on these bars, so the trade exits on the trailing rule exactly as @3 (gross 27.80, net 26.40).",
+      "environment": "paper",
+      "currency": "USD",
+      "strategy_version": "event-continuation@5",
+      "evidence_at_decision": [
+        "release-v1"
+      ],
+      "unique_executions": 4,
+      "open_quantity": 0,
+      "entry_reservation": "2003.00",
+      "entry_basis": "2001.20",
+      "exit_proceeds": "2029.00",
+      "gross_realized": "27.80",
+      "broker_fees": "0.40",
+      "broker_cash_after_fills": "2077.40",
+      "llm_total": "0.84",
+      "net_contribution": "26.40",
+      "opening_broker_cash": "2050.00",
+      "broker_cash_change": "27.40",
+      "llm_direct": "0.72",
+      "llm_allocated": "0.12",
+      "other_allocated": "0.16",
+      "average_entry_price": "50.03"
+    },
+    "economic_events": "Identical to the earnings-session (@3) run's economic events except strategy_version = event-continuation@5 in every economic line (strategy_version is an economic key). Hand-checked: the closes after the bar-19 scale-out are 50.80, 50.72, 50.59, 50.60, all below 51.10, so Target 2 never triggers.",
+    "economic_digest": "PINNED_FROM_IMPL"
+  }
+}

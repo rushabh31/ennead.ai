@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000e1",
+  "strategy_version_id": "event-continuation@3",
+  "name": "Event continuation",
+  "semver": "3.0.0",
+  "version": 3,
+  "implementation": "event_continuation",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "event_surprise"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "min_event_surprise": {
+      "value": "0.05",
+      "min": "0.00",
+      "max": "1.00",
+      "unit": "ratio"
+    }
+  },
+  "warmup_bars": 5,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "49.50",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "50.75",
+      "quantity": 25
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "50.60"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 23
+  },
+  "requires_native_protection": true,
+  "training_window": "synthetic-fixture",
+  "validation_window": "synthetic-fixture",
+  "calibration_artifact": "strategies/event-continuation/model.json",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "forward_paper",
+  "reviewer": "fixture-review",
+  "content_digest": "sha256:49970141dd0bcd4cbb53cfd4bbf0f5d152edfe92b742be56a50b3d80b9df3775",
+  "signature": "unsigned-local"
+}

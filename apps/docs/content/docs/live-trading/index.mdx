@@ -1,0 +1,75 @@
+---
+title: "Live trading"
+description: "What \"live\" means in the Agent Trading Desk, the four conditions that gate it, and why it is off by default."
+---
+
+<Callout type="error" title="Read this first">
+
+Live trading is **off by default** and gated at every layer. Nothing on this page is a recommendation to turn it on.
+
+- **Alpaca live has never been exercised against the real service.** Neither has live Target 2 (the final-target exit of `event-continuation@6`). Everything described here is covered by tests against mocks and loopback servers only.
+- **Robinhood live is refused.** Its tool names are placeholders and its connector only writes to a loopback mock.
+- **Agents and the research worker can never unlock live, change live limits or widen authority.** Only a signed-in human session can, and `/internal/v1` has no live-access route.
+- **Failing closed is the rule.** Any missing or unreadable condition is `LIVE_DISABLED`.
+
+If you do try it, treat the first session as a test with the smallest limits you can set.
+
+</Callout>
+
+## What "live" means here
+
+The desk has two books that share every screen: **paper** and **live**. A paper account routes to the local simulator or to Alpaca paper. A live account (`desk.account.environment = 'live'`) can route to exactly one real-money venue, **Alpaca live** (`https://api.alpaca.markets`), through the `alpaca_live` gateway.
+
+The project decided on 2026-11-30 to build real-money routing instead of banning it. The old hard lock became a gate. A live order is allowed only when all four conditions hold.
+
+| | Condition | Where it comes from |
+|---|---|---|
+| (a) | The operator flag `DESK_LIVE_TRADING=enabled` is set on the API **and** the worker (exactly the string `enabled`; default off). | Process environment |
+| (b) | A human completed all five live-access steps (broker, paper proof, limits, authority, unlock) and unlocked by typing `GO LIVE`. | `desk.live_access`, `POST /v1/live-access/unlock` |
+| (c) | The live authority is unexpired (wall clock) and not revoked. | `desk.live_access.authority_expires_at`, `revoked_at` |
+| (d) | The account's active connection is Alpaca live. | `desk.live_access.connection_id` |
+
+Entries have two more requirements that are not part of (a) to (d): the run must be a **Market** run (real quotes, wall-clock time; a fixture run is never live), and the strategy version must be approved for live (see [failure modes](/docs/live-trading/failure-modes#the-strategy-gate)). An automatic (mandate-authorised) entry additionally needs authority `auto`.
+
+## Where the conditions are enforced
+
+The same pure decision, `live_ready` and `live_gate` in `crates/domain/src/live.rs`, is asserted by every layer against the truth table in `contracts/test-vectors/live-access.json`.
+
+```text
+ API (403 LIVE_DISABLED)        services/desk-api/src/routes/live_access.rs
+   |                            + trading routes via crates/storage
+ T1 gate                        crates/storage/src/admission.rs, decisions.rs
+   |                            -> live_access::check_entry under the account lock
+ DB constraints                 db/migrations/0009_live_access.sql
+   |                            account_live_entry_check, account_live_entry_guard trigger
+ Worker gateway allowlist       services/account-worker/src/lib.rs
+   |                            alpaca-live gateway starts only with the flag
+ Send-time check (every cmd)    services/account-worker/src/dispatch.rs
+                                -> live_access::check_send_intent, never cached
+```
+
+The database sees only what it can: the CHECK on `desk.account` and the `live_entry_guard` trigger use the database clock. It cannot see the operator flag or time passing after unlock (nothing fires at expiry), so T1 and the worker re-check both against the wall clock on every order.
+
+## Entries versus exits
+
+The gate treats new risk and risk reduction differently, on purpose.
+
+| Action | Needs |
+|---|---|
+| **Entry** (entry, requote, auto-authorised run) | (a) to (d), an unrevoked and unexpired authority, `account.entry_enabled`, a Market run, and for automatic entries authority `auto` |
+| **Exit** (protective stop, exit, cancel, user flatten) | Only the operator flag and a live account |
+
+So revoking or expiring authority, re-choosing the step-1 connection, or a failed paper-proof read never strands an open position without its protection. With the flag **off**, the live worker does not run at all, and an open live position relies on the stop resting at the broker. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
+
+## What the UI shows
+
+The Go live screen (`apps/desk-web/src/screens/golive.tsx`, `screens/admin/Stepper.tsx`) renders the server's `GET /v1/live-access` state. The UI never decides readiness itself: `live_ready` is the only field it uses. When the live book is selected the page body gets the `is-live` class, which swaps the accent to amber. See [live mode in the UI](/docs/ui/live-mode).
+
+<Cards>
+  <Card title="Enabling live" href="/docs/live-trading/enabling">Operator steps: the flag, key files, the live worker profile.</Card>
+  <Card title="The five steps and GO LIVE" href="/docs/live-trading/live-access-steps">Each step as implemented, API calls and UI.</Card>
+  <Card title="Revocation and expiry" href="/docs/live-trading/revocation-and-expiry">Authority lifetime, revoke, and what happens to orders and positions.</Card>
+  <Card title="Failure modes" href="/docs/live-trading/failure-modes">Every place LIVE_DISABLED is raised, and how to diagnose it.</Card>
+</Cards>
+
+Related reading: [invariants](/docs/concepts/invariants), [brokers](/docs/trading/brokers), [risk and mandates](/docs/trading/risk-and-mandates).

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/proposal.v1.json",
+  "title": "Typed trade proposal v1 (portfolio planner output after Rust scoring + sizing)",
+  "description": "Submitted by the research worker (POST /internal/v1/runs/{r}/proposals) or by the Rust baseline driver. The account service recomputes sizing and gates; it never trusts these numbers. proposal_digest = domain::digest::canonical_digest(proposal) (see test-vectors/canonical-digest.json). All fields participate in the digest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "account_id", "environment", "mandate_id", "mandate_revision", "policy_digest", "instrument_id", "symbol", "side", "order_type", "quantity", "limit_price", "stop_trigger", "fee_reserve", "cash_reservation", "planned_loss", "stress_exit_price", "stress_loss", "expected_model_cost", "currency", "strategy_version", "strategy_digest", "snapshot_id", "snapshot_digest", "score_bp", "runner_up", "evidence_refs", "decided_at", "expires_at", "exit_policy", "variant"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "account_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "environment": { "$ref": "defs.v1.json#/$defs/Environment" },
+    "mandate_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "mandate_revision": { "type": "integer", "minimum": 1 },
+    "policy_digest": { "$ref": "defs.v1.json#/$defs/Digest" },
+    "instrument_id": { "type": "string", "examples": ["SYN:KITE"] },
+    "symbol": { "type": "string", "examples": ["KITE"] },
+    "side": { "const": "buy", "description": "Long-only in this release." },
+    "order_type": { "const": "limit" },
+    "quantity": { "type": "integer", "minimum": 1 },
+    "limit_price": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "stop_trigger": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "fee_reserve": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "cash_reservation": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "quantity * limit_price + fee_reserve" },
+    "planned_loss": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "quantity * (limit - stop + adverse_execution_per_share)" },
+    "stress_exit_price": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "stress_loss": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "Positive dollars. See test-vectors/sizing.json." },
+    "expected_model_cost": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "currency": { "$ref": "defs.v1.json#/$defs/Currency" },
+    "strategy_version": { "$ref": "defs.v1.json#/$defs/StrategyVersionId" },
+    "strategy_digest": { "$ref": "defs.v1.json#/$defs/Digest" },
+    "snapshot_id": { "type": "string" },
+    "snapshot_digest": { "$ref": "defs.v1.json#/$defs/Digest" },
+    "score_bp": { "$ref": "defs.v1.json#/$defs/Decimal" },
+    "runner_up": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "object", "required": ["strategy_version", "instrument_id", "score_bp"], "additionalProperties": false,
+          "properties": { "strategy_version": { "$ref": "defs.v1.json#/$defs/StrategyVersionId" }, "instrument_id": { "type": "string" }, "score_bp": { "$ref": "defs.v1.json#/$defs/Decimal" } } }
+      ]
+    },
+    "evidence_refs": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "decided_at": { "$ref": "defs.v1.json#/$defs/Timestamp" },
+    "expires_at": { "$ref": "defs.v1.json#/$defs/Timestamp", "description": "Run-clock time. Fixture default decided_at + 60 s." },
+    "exit_policy": { "$ref": "strategy-manifest.v1.json#/$defs/ExitPolicy" },
+    "variant": { "$ref": "defs.v1.json#/$defs/RunVariant" }
+  }
+}

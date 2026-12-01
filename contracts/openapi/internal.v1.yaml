@@ -1,0 +1,607 @@
+openapi: 3.1.0
+info:
+  title: Agent Trading Desk internal research API
+  version: 1.0.0
+  description: |
+    Narrow, versioned endpoints the Python research worker uses (spec ch. 2, 19.2, 19.4, 19.7).
+    Served by the same Rust API process under /internal/v1, reachable only on the Compose `book`
+    network and only with `Authorization: Bearer <service token>` (secret file DESK_SERVICE_TOKEN_FILE;
+    constant-time compare). The service identity can read snapshots/features, call the Rust scorer,
+    sizing preview and scenario evaluator, append role trace events, reserve/settle model spend and
+    submit typed proposals. It CANNOT dispatch intents, touch cash, approve, or read broker credentials.
+    It can read the model provider credential it needs for model egress (getProviderCredential).
+    Every request carries `X-Desk-Tenant` (uuid) and the path run id; the server verifies the run
+    belongs to that tenant and opens an RLS-scoped transaction for it.
+
+    DEVIATION (design doc C-12): the spec asks for Protobuf over gRPC between internal services.
+    This release uses JSON over HTTP with these versioned schemas; payloads are transport-neutral so a
+    gRPC binding can be added without changing semantics.
+servers:
+  - url: http://api:8080
+security:
+  - serviceToken: []
+
+paths:
+  /internal/v1/runs/{runId}/context:
+    get:
+      operationId: getRunContext
+      x-owner: A
+      summary: Pinned inputs for a run (mandate summary, snapshot, profiles, budgets, variant).
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RunContext' } } } }
+
+  /internal/v1/snapshots/{snapshotId}/evidence:
+    get:
+      operationId: getSnapshotEvidence
+      x-owner: A
+      description: Returns only evidence pinned in the snapshot manifest (knowledge-time filtered). Text fields are untrusted data; `trusted` is always false for evidence content.
+      parameters:
+        - { name: snapshotId, in: path, required: true, schema: { type: string } }
+        - { $ref: '#/components/parameters/Tenant' }
+        - { name: ids, in: query, required: false, schema: { type: string, description: 'Comma-separated evidence refs (E-14@1). Default all pinned.' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [snapshot_id, items], properties: { snapshot_id: { type: string }, items: { type: array, items: { $ref: '#/components/schemas/EvidenceItem' } } } } } } }
+
+  /internal/v1/snapshots/{snapshotId}/features:
+    get:
+      operationId: getSnapshotFeatures
+      x-owner: A
+      parameters:
+        - { name: snapshotId, in: path, required: true, schema: { type: string } }
+        - { $ref: '#/components/parameters/Tenant' }
+        - { name: instrument_id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/FeatureSet' } } } }
+
+  /internal/v1/runs/{runId}/score:
+    post:
+      operationId: scoreRun
+      x-owner: A
+      summary: Stage-2 ranking by the versioned Rust scorer (the agent never re-implements scoring).
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Ranking' } } } }
+        '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server scored, sized and gated it at start from its own snapshot, so this tool refuses with the reason; nothing is recomputed from newer data.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/size-preview:
+    post:
+      operationId: sizePreview
+      x-owner: A
+      summary: risk::size_long for the selected pair with current mandate + account state (read-only).
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [instrument_id, strategy_version], properties: { instrument_id: { type: string }, strategy_version: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SizingResult' } } } }
+        '422': { description: Sizing rejected (ZERO_SIZE, INVALID_STOP) or gate failure, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server scored, sized and gated it at start from its own snapshot, so this tool refuses with the reason; nothing is recomputed from newer data.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/scenarios/evaluate:
+    post:
+      operationId: evaluateScenario
+      x-owner: A
+      parameters: [ { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [run_id, instrument_id, strategy_version, quantity, exit_price], properties: { run_id: { type: string, format: uuid }, instrument_id: { type: string }, strategy_version: { type: string }, quantity: { type: integer }, exit_price: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [scenario_id, stress_loss, within_limit, stress_limit], properties: { scenario_id: { type: string }, stress_loss: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }, within_limit: { type: boolean }, stress_limit: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } } } } } }
+        '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server scored, sized and gated it at start from its own snapshot, so this tool refuses with the reason; nothing is recomputed from newer data.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/node-results/{logicalInvocation}:
+    get:
+      operationId: getNodeResult
+      x-owner: A
+      summary: Stored node result for a logical invocation, looked up before a paid model call.
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - { name: logicalInvocation, in: path, required: true, schema: { type: string } }
+        - { $ref: '#/components/parameters/Tenant' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/NodeResult' } } } }
+        '404': { description: No result stored, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/events:
+    post:
+      operationId: appendRoleEvent
+      x-owner: A
+      summary: Append one validated role output as a trace event (idempotent by role output logical_invocation).
+      description: |
+        Validates body.role_output against role-outputs.v1.json, verifies every evidence id is in the pinned manifest,
+        maps display -> trace display block (role index from RoleKey order, tape=display.tape ?? true), event type by
+        role: coordinator snapshot.pinned, news_analyst evidence.verified, technical_analyst features.checked,
+        quant_researcher payoff.estimated, strategy_selector strategy.selected, challenger stress.tested,
+        portfolio_planner proposal.created, position_monitor position.reviewed, outcome_reviewer receipt.published; producer
+        'research.<role>', producer_key = logical_invocation. Re-posting the same logical_invocation returns the
+        original seq (200). Also records node_result. Activity: '<display_id> · <title>' is NOT written for research
+        events (prototype only logs paper-trace bars and status changes).
+        FIX3-NEWS, Market run (run_source = market): only the news_analyst role is accepted (any other role is refused
+        422 POLICY_REJECTED: its inputs are fixture-only or decided by the server at start); evidence ids must be pinned
+        in the run's own snapshot (its run.created payload); occurred_at is bounded by the server to [run created_at,
+        wall now] and display.bar is replaced by the run clock's bar. The event is commentary only: it never changes the
+        run's proposal, decision or abstention.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role_output, node_id, attempt, lease_epoch, input_hash, occurred_at]
+              properties:
+                role_output: { $ref: '../schemas/role-outputs.v1.json' }
+                node_id: { type: string, enum: [freeze, plan, collect, challenge, select, authority, watch, review] }
+                attempt: { type: integer, minimum: 1 }
+                lease_epoch: { type: integer }
+                input_hash: { type: string }
+                occurred_at: { type: string, format: date-time, description: 'Run-clock time; for fixture runs session_start + display.bar minutes (+ seconds offset within the bar for ordering).' }
+                usage_attempt_ids: { type: array, items: { type: string, format: uuid } }
+                tool_calls: { type: array, items: { $ref: '../schemas/role-outputs.v1.json#/$defs/ToolCall' } }
+                reasoning_tokens: { type: [integer, 'null'], minimum: 0 }
+                evidence: { type: array, items: { $ref: '../schemas/role-outputs.v1.json#/$defs/EvidenceCitation' } }
+                parent_event_ids: { type: array, items: { type: string } }
+                causation_id: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Uuid' } ] }
+      responses:
+        '200': { description: Appended or replayed, content: { application/json: { schema: { type: object, required: [seq, event_id, replayed], properties: { seq: { type: integer }, event_id: { type: string, format: uuid }, replayed: { type: boolean } } } } } }
+        '409': { description: Lease epoch is stale (FENCED), content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: Schema or evidence validation failed, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/usage/reservations:
+    post:
+      operationId: reserveUsage
+      x-owner: G
+      summary: Reserve worst-case billable cost before a model call (locks run then day budget rows in that order).
+      description: Admits only when settled + reserved + max_cost <= limit for BOTH the run budget (mandate policy per_run_model_cap) and the day budget (mandate daily_model_budget). Same logical_invocation returns the existing reservation. 409 BUDGET_EXHAUSTED otherwise (the graph abstains with reason 'budget exhausted').
+      parameters: [ { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [run_id, role, logical_invocation, max_cost], properties: { run_id: { type: string, format: uuid }, role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, logical_invocation: { type: string }, max_cost: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } } } } } }
+      responses:
+        '200': { description: Reserved, content: { application/json: { schema: { type: object, required: [reservation_id, state], properties: { reservation_id: { type: string, format: uuid }, state: { type: string } } } } } }
+        '409': { description: 'BUDGET_EXHAUSTED, or PROFILE_REVOKED (the pinned profile revision is revoked or its provider is disabled)', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/usage/attempts:
+    get:
+      operationId: listPendingUsageAttempts
+      x-owner: G
+      summary: Attempts whose usage is still pending, for reconciliation.
+      parameters:
+        - { $ref: '#/components/parameters/Tenant' }
+        - { name: finality, in: query, required: true, schema: { type: string, enum: [pending] } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/PendingUsageAttempt' } } } } } } }
+    post:
+      operationId: startUsageAttempt
+      x-owner: G
+      summary: Persist an attempt id BEFORE sending the provider request (finality in_flight).
+      parameters: [ { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UsageAttemptStart' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, required: [attempt_id], properties: { attempt_id: { type: string, format: uuid } } } } } }
+
+  /internal/v1/usage/attempts/{attemptId}/settle:
+    post:
+      operationId: settleUsageAttempt
+      x-owner: G
+      summary: Record raw + normalized usage and settle the reservation; finality pending keeps the reservation (never zero).
+      parameters: [ { name: attemptId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UsageSettle' } } } }
+      responses:
+        '200': { description: Settled, content: { application/json: { schema: { $ref: '#/components/schemas/SettledAttempt' } } } }
+
+  /internal/v1/usage/attempts/{attemptId}/reconcile:
+    post:
+      operationId: reconcileUsageAttempt
+      x-owner: G
+      summary: Settle a pending attempt from the provider's later usage record; publishes a new receipt revision.
+      parameters: [ { name: attemptId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UsageReconcile' } } } }
+      responses:
+        '200': { description: Settled, content: { application/json: { schema: { $ref: '#/components/schemas/SettledAttempt' } } } }
+        '404': { description: Unknown attempt, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: Attempt is not pending, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/providers/{providerId}/credential:
+    get:
+      operationId: getProviderCredential
+      x-owner: D
+      summary: Model provider route and, for session credentials, the key held in API memory (service token only).
+      description: Responses carry Cache-Control no-store. Vault credentials return method vault without a key; the worker reads the mounted secret file.
+      parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
+      responses:
+        '200':
+          description: OK
+          headers: { Cache-Control: { schema: { const: no-store } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/ProviderCredential' } } }
+        '404': { description: Unknown provider, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: NO_CREDENTIAL (method session and no key in API memory), content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/model-checks/{checkId}:
+    get:
+      operationId: getModelCheckJobDetail
+      x-owner: D
+      summary: Provider route, draft profile and spend limit of a model.check job (service token only).
+      parameters: [ { name: checkId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ModelCheckJobDetail' } } } }
+        '404': { description: Unknown check, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: The draft changed since the check was queued, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/model-checks/{checkId}/result:
+    post:
+      operationId: submitModelCheckResult
+      x-owner: D
+      summary: Result of a model.check job. A passing provider_probe verifies the provider; a passing profile_test stores tested_digest.
+      parameters: [ { name: checkId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ModelCheckResult' } } } }
+      responses:
+        '200': { description: Stored, content: { application/json: { schema: { type: object, required: [check_id, status], properties: { check_id: { type: string, format: uuid }, status: { type: string, enum: [passed, failed] } } } } } }
+        '404': { description: Unknown check, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: Check already finished with a different result, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/proposals:
+    post:
+      operationId: submitProposal
+      x-owner: B
+      summary: Submit the typed proposal; the account service recomputes terms, creates the decision and applies authority.
+      description: |
+        Server recomputes sizing (risk::size_long) and gates; if the submitted terms differ from the recomputation the
+        request is rejected 422 TERMS_MISMATCH (the graph abstains). Creates desk.decision with digest and expiry,
+        trace event approval.requested (non-tape; the planner's tape event 'Plan v1 proposed' with type
+        proposal.created is appended separately via /events) and:
+        * authority review       -> status pending_approval, run 'Review ready', clock awaiting 'approval',
+                                    activity 'KITE proposal ready for review' (kind Research, time = decided_at).
+        * authority auto_paper   -> immediately runs T1 with mandate authority (approval row disposition
+                                    mandate_authorized), run 'Accepted', clock continues.
+        * research_only or gate  -> decision rejected; response authority research_only / gate; run Abstained.
+
+        The status 'Review ready' is applied by the session driver when the run clock reaches the decision bar, not
+        by this request (a mandate-authorised run, 'Accepted' by T1, also shows it at that bar).
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [proposal, sizing_id, ranking_id], properties: { proposal: { $ref: '../schemas/proposal.v1.json' }, sizing_id: { type: string }, ranking_id: { type: string } } } } } }
+      responses:
+        '201': { description: Decision created, content: { application/json: { schema: { $ref: '#/components/schemas/ProposalOutcome' } } } }
+        '422': { description: TERMS_MISMATCH / POLICY_REJECTED, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server builds its proposal at start; the research worker never proposes on one. Refused before the body is read.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/abstain:
+    post:
+      operationId: abstainRun
+      x-owner: B
+      summary: Terminal no-trade decision from the graph (budget exhausted, hard objection, stale snapshot, schema failure, deadline).
+      description: Run -> Abstained with reason; tape event 'Entry blocked' at display_bar (default 6, role technical_analyst) unless display given; releases held usage reservations; receipt kind abstained; spend remains overhead.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason_code, message], properties: { reason_code: { type: string, enum: [BUDGET_EXHAUSTED, HARD_OBJECTION, STALE_SNAPSHOT, SCHEMA_FAILURE, DEADLINE, NO_ELIGIBLE_SCORE, PROFILE_REVOKED, PROVIDER_OUTAGE, POLICY_REJECTED, TERMS_INVALID] }, message: { type: string }, display: { type: object, properties: { bar: { type: integer }, role: { type: integer } } } } } } } }
+      responses:
+        '200': { description: Abstained, content: { application/json: { schema: { type: object, required: [run_status], properties: { run_status: { const: Abstained } } } } } }
+        '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server decided it at start; the research worker never abstains one.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/no-model-call:
+    post:
+      operationId: recordNoModelCall
+      x-owner: FIX3-NEWS
+      summary: Record, by code, why a Market run's role made no model call; the desk writes that lane's "No model call - <reason>" line.
+      description: |
+        Market runs only (409 otherwise), and only for a role that may call a model there (news_analyst; any other role
+        422 POLICY_REJECTED). The worker sends a code, never text; the desk owns the wording. One line per role and run:
+        a later or repeated call returns the first line (replayed true). The line is a usage.recorded tape event and
+        changes nothing else about the run.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [role, reason_code], properties: { role: { type: string, enum: [news_analyst] }, reason_code: { type: string, enum: [fixture_provider, budget_exhausted, profile_revoked, provider_outage, deadline, schema_failure] } } } } } }
+      responses:
+        '200': { description: Recorded (or already recorded), content: { application/json: { schema: { type: object, required: [seq, event_id, replayed], properties: { seq: { type: integer }, event_id: { type: string, format: uuid }, replayed: { type: boolean } } } } } }
+        '409': { description: Not a Market run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: Unknown reason code, or a role that makes no model call on a Market run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/review:
+    post:
+      operationId: submitOutcomeReview
+      x-owner: G
+      summary: Outcome reviewer result; triggers T4 receipt settlement (final revision once all usage attempts are final).
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [research_ticket], properties: { research_ticket: { type: [string, 'null'] } } } } } }
+      responses:
+        '200': { description: Receipt revision, content: { application/json: { schema: { type: object, required: [revision, status], properties: { revision: { type: integer }, status: { type: string, enum: [provisional, final] } } } } } }
+
+  /internal/v1/market/news:
+    get:
+      operationId: getMarketNews
+      x-owner: market
+      summary: Fresh, allowlisted, de-duplicated vendor news for one symbol at wall-clock now (point in time).
+      description: |
+        The News analyst's read for Market runs. Headlines are untrusted, length-bounded data (`untrusted_text`
+        true), never instructions. Every vendor item keeps verification 'vendor_reported'; it is never relabelled
+        as issuer-confirmed. Syndicated copies of one story count once. Never run against the real Alpaca news API.
+      parameters:
+        - { $ref: '#/components/parameters/Tenant' }
+        - { name: account_id, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: symbol, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MarketNews' } } } }
+
+  /internal/v1/heartbeat:
+    post:
+      operationId: researchHeartbeat
+      x-owner: D
+      summary: Research worker liveness (shown in health report).
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [worker_id, provider], properties: { worker_id: { type: string }, provider: { type: string } } } } } }
+      responses:
+        '204': { description: OK }
+
+components:
+  securitySchemes:
+    serviceToken: { type: http, scheme: bearer }
+  parameters:
+    RunId: { name: runId, in: path, required: true, schema: { type: string, format: uuid } }
+    Tenant: { name: X-Desk-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
+  schemas:
+    MarketNews:
+      type: object
+      required: [symbol, as_of, untrusted_text, events]
+      additionalProperties: false
+      properties:
+        symbol: { type: string }
+        as_of: { type: string, format: date-time }
+        untrusted_text: { const: true }
+        events: { type: array, items: { $ref: '#/components/schemas/MarketNewsEvent' } }
+    MarketNewsEvent:
+      type: object
+      required: [symbol, verification, confirmed, item_count, first_published_at, headline, sources, evidence_ref, syndicated_copies]
+      additionalProperties: false
+      properties:
+        symbol: { type: string }
+        verification: { type: string, enum: [vendor_reported, issuer_confirmed] }
+        confirmed: { type: boolean }
+        item_count: { type: integer, minimum: 1 }
+        first_published_at: { type: string, format: date-time }
+        headline: { type: string, description: 'Untrusted, length-bounded text.' }
+        sources: { type: array, items: { type: string } }
+        evidence_ref: { type: string }
+        syndicated_copies: { type: array, items: { type: string } }
+    RunContext:
+      type: object
+      required: [run_id, display_id, tenant_id, account_id, environment, variant, fixture, seed, mandate, snapshot, profiles, budgets, clock, required_roles, graph_revision]
+      properties:
+        run_id: { type: string, format: uuid }
+        display_id: { type: string }
+        tenant_id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        variant: { $ref: '../schemas/defs.v1.json#/$defs/RunVariant' }
+        fixture: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/FixtureId' } ], description: 'null for a Market run (run_source = market).' }
+        seed: { type: integer }
+        graph_revision: { type: string }
+        required_roles: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, description: 'full_team: all 9; news_analyst: coordinator, news_analyst; baseline: [] (never sent to Python).' }
+        mandate:
+          type: object
+          required: [mandate_id, revision, name, authority, policy_digest, capital, planned_loss, stress_limit, daily_model_budget, strategy_version_ids, max_spread_bp, per_run_model_cap, per_call_model_cap]
+          properties:
+            mandate_id: { type: string, format: uuid }
+            revision: { type: integer }
+            name: { type: string }
+            authority: { $ref: '../schemas/defs.v1.json#/$defs/Authority' }
+            policy_digest: { type: string }
+            capital: { type: string }
+            planned_loss: { type: string }
+            stress_limit: { type: string }
+            daily_model_budget: { type: string }
+            strategy_version_ids: { type: array, items: { type: string } }
+            max_spread_bp: { type: string }
+            per_run_model_cap: { type: string }
+            per_call_model_cap: { type: string }
+        snapshot: { $ref: '#/components/schemas/SnapshotManifest' }
+        profiles: { type: array, minItems: 9, maxItems: 9, items: { $ref: '../schemas/model-profile.v1.json' } }
+        budgets: { type: object, required: [run_limit, run_settled, run_reserved, day_limit, day_settled, day_reserved], additionalProperties: { type: string } }
+        clock: { type: object, required: [session_start, bar, clock_kind], properties: { session_start: { type: string, format: date-time }, bar: { type: integer }, clock_kind: { type: string } } }
+        decision: { type: [object, 'null'], description: 'Present on resume: {decision_id, status, proposal_digest, expires_at}' }
+        position: { type: [object, 'null'], description: 'Present on watch/review: {episode_id, held_qty, state, entry_basis}' }
+        exit_policy: { $ref: '../schemas/strategy-manifest.v1.json#/$defs/ExitPolicy', description: 'Exit policy of the strategy release the run pins.' }
+        decision_ttl_s: { type: integer, minimum: 1, description: 'Seconds from decided_at to proposal expiry.' }
+        run_source: { type: string, enum: [fixture, market], description: 'FIX-MKT2: absent for fixture runs. On a Market run the News analyst reads GET /internal/v1/market/news.' }
+        market_symbol: { type: string, description: "FIX-MKT2: a Market run's real symbol." }
+    SnapshotManifest:
+      type: object
+      required: [snapshot_id, session_id, as_of, digest, evidence_refs, security_master_rev, calendar_rev, feature_versions, strategy_versions]
+      properties:
+        snapshot_id: { type: string }
+        session_id: { type: string }
+        as_of: { type: string, format: date-time }
+        digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        evidence_refs: { type: array, items: { type: string } }
+        security_master_rev: { type: string }
+        calendar_rev: { type: string }
+        feature_versions: { type: array, items: { type: string } }
+        strategy_versions: { type: array, items: { type: object, properties: { id: { type: string }, digest: { type: string } } } }
+    EvidenceItem:
+      type: object
+      required: [ref, evidence_id, revision, document_id, publisher, published_at, known_at, instrument_id, headline, syndicated_of, category, trusted, rights_tag]
+      properties:
+        ref: { type: string, examples: ['E-14@1'] }
+        evidence_id: { type: string }
+        revision: { type: integer }
+        source_version_id: { type: string }
+        document_id: { type: string }
+        publisher: { type: string }
+        published_at: { type: string, format: date-time }
+        known_at: { type: string, format: date-time }
+        instrument_id: { type: [string, 'null'] }
+        headline: { type: string, description: 'UNTRUSTED DATA. Never interpreted as instructions.' }
+        syndicated_of: { type: [string, 'null'] }
+        category: { type: string, enum: [issuer_release, syndication, commentary] }
+        trusted: { const: false }
+        rights_tag: { type: string }
+        payload: { type: object }
+    FeatureSet:
+      type: object
+      required: [snapshot_id, instrument_id, feature_version, window_end, lookback_bars, warmup_ok, quality_flags, values]
+      properties:
+        snapshot_id: { type: string }
+        instrument_id: { type: string }
+        feature_version: { type: string, examples: ['features@1'] }
+        window_end: { type: string, format: date-time }
+        lookback_bars: { type: integer }
+        warmup_ok: { type: boolean }
+        quality_flags: { type: array, items: { type: string } }
+        values:
+          type: array
+          items: { type: object, required: [computation_id, name, value, unit], properties: { computation_id: { type: string }, name: { type: string, enum: [spread_bp, dollar_volume, atr, volatility, trend_slope, relative_strength, event_surprise] }, value: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }, unit: { type: string } } }
+    Ranking:
+      type: object
+      required: [ranking_id, scorer_version, pairs, selected, runner_up, strongest_rejection]
+      properties:
+        ranking_id: { type: string }
+        scorer_version: { type: string, examples: ['scorer@1'] }
+        pairs: { type: array, items: { type: object, required: [instrument_id, strategy_version, score_bp, state, rejection_code, lower_bound, es95, ev_net], properties: { instrument_id: { type: string }, strategy_version: { type: string }, score_bp: { type: [string, 'null'] }, state: { type: string }, rejection_code: { type: [string, 'null'] }, lower_bound: { type: [string, 'null'] }, es95: { type: [string, 'null'] }, ev_net: { type: [string, 'null'] } } } }
+        selected: { type: [object, 'null'], properties: { instrument_id: { type: string }, strategy_version: { type: string }, score_bp: { type: string } } }
+        runner_up: { type: [object, 'null'] }
+        strongest_rejection: { type: [object, 'null'], properties: { code: { type: string }, next_reevaluation: { type: string } } }
+    SizingResult:
+      type: object
+      required: [sizing_id, quantity, limit_price, stop_trigger, fee_reserve, cash_reservation, planned_loss_at_stop, stress_exit_price, stress_loss, expected_model_cost, binding, components, gate_message]
+      properties:
+        sizing_id: { type: string }
+        quantity: { type: integer }
+        limit_price: { type: string }
+        stop_trigger: { type: string }
+        fee_reserve: { type: string }
+        cash_reservation: { type: string }
+        planned_loss_at_stop: { type: string }
+        stress_exit_price: { type: string }
+        stress_loss: { type: string }
+        expected_model_cost: { type: string }
+        binding: { type: string, enum: [cash, planned_loss, liquidity, exposure, ceiling] }
+        components: { type: object, properties: { cash_max: { type: integer }, loss_max: { type: integer }, liquidity_max: { type: integer }, exposure_max: { type: integer } } }
+        gate_message: { type: [string, 'null'] }
+    NodeResult:
+      type: object
+      required: [node_id, logical_invocation, attempt, status, result_ref, actual_cost_usd]
+      properties:
+        node_id: { type: string }
+        logical_invocation: { type: string }
+        attempt: { type: integer, minimum: 1 }
+        status: { type: string, enum: [accepted, rejected, expired] }
+        result_ref: { type: object }
+        actual_cost_usd: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+    ProviderCredential:
+      type: object
+      required: [provider_type, endpoint, method]
+      properties:
+        provider_type: { type: string }
+        endpoint: { type: string }
+        method: { type: string, enum: [session, vault, fixture, none] }
+        key: { type: string, description: 'Only for method=session. Never present for vault, fixture or none. Never logged or persisted.' }
+    PendingUsageAttempt:
+      type: object
+      required: [attempt_id, run_id, provider_type, provider_request_id, reserved_usd]
+      properties:
+        attempt_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        provider_type: { type: string }
+        provider_request_id: { type: [string, 'null'] }
+        reserved_usd: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+    UsageReconcile:
+      type: object
+      required: [finality, cost_usd, provider_request_id]
+      additionalProperties: false
+      properties:
+        finality: { type: string, enum: [final, failed] }
+        cost_usd: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        provider_request_id: { type: [string, 'null'] }
+    SettledAttempt:
+      type: object
+      required: [attempt_id, finality, cost]
+      properties:
+        attempt_id: { type: string }
+        finality: { type: string }
+        cost: { type: [string, 'null'] }
+    ModelCheckJob:
+      type: object
+      description: "Payload of a research_job of kind 'model.check'."
+      required: [check_id]
+      additionalProperties: false
+      properties:
+        check_id: { type: string, format: uuid }
+    ModelCheckJobDetail:
+      type: object
+      description: What the research worker needs to run a queued model check. Never carries a key (getProviderCredential).
+      required: [check_id, kind, status, provider, model, profile, spend_limit]
+      additionalProperties: false
+      properties:
+        check_id: { type: string, format: uuid }
+        kind: { type: string, enum: [provider_probe, profile_test] }
+        status: { type: string, enum: [queued, passed, failed], description: 'The worker runs only queued checks.' }
+        provider:
+          type: object
+          required: [id, type, endpoint]
+          additionalProperties: false
+          properties:
+            id: { type: string, format: uuid }
+            type: { $ref: '../schemas/model-profile.v1.json#/properties/provider' }
+            endpoint: { type: string }
+        model: { type: [string, 'null'], description: 'Draft model for profile_test; null for provider_probe.' }
+        profile:
+          description: 'The draft under test in the pinned-profile shape; null for provider_probe. secret_ref is a reference or null, never a secret value.'
+          oneOf: [ { type: 'null' }, { $ref: '../schemas/model-profile.v1.json' } ]
+        spend_limit: { $ref: '../schemas/defs.v1.json#/$defs/Decimal', description: 'USD ceiling for the whole check.' }
+      if: { properties: { kind: { const: profile_test } } }
+      then: { properties: { model: { type: string }, profile: { type: object } } }
+      else: { properties: { profile: { type: 'null' } } }
+    ModelCheckResult:
+      type: object
+      required: [passed, detail, cost_usd, usage_attempt_ids]
+      additionalProperties: false
+      properties:
+        passed: { type: boolean }
+        detail: { type: object }
+        cost_usd: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        usage_attempt_ids: { type: array, items: { type: string, format: uuid } }
+    UsageAttemptStart:
+      type: object
+      required: [reservation_id, run_id, role, logical_invocation, attempt_no, provider_type, route, requested_model, profile_id, profile_revision, prompt_digest, context_digest, included_source_ids, excluded_source_ids, requested_at, is_fixture]
+      properties:
+        reservation_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }
+        logical_invocation: { type: string }
+        attempt_no: { type: integer, minimum: 1 }
+        provider_type: { type: string }
+        route: { type: string, description: "'primary' | 'fallback:<provider_id>'" }
+        requested_model: { type: string }
+        profile_id: { type: string }
+        profile_revision: { type: integer }
+        prompt_digest: { type: string }
+        context_digest: { type: string }
+        included_source_ids: { type: array, items: { type: string } }
+        excluded_source_ids: { type: array, items: { type: string } }
+        requested_at: { type: string, format: date-time }
+        is_fixture: { type: boolean }
+    UsageSettle:
+      type: object
+      required: [finality, raw_usage]
+      properties:
+        finality: { type: string, enum: [final, pending, failed_unbilled] }
+        provider_request_id: { type: [string, 'null'] }
+        resolved_model: { type: [string, 'null'] }
+        raw_usage: { type: [object, 'null'], description: 'Original provider usage object, persisted before normalization.' }
+        normalized:
+          type: [object, 'null']
+          properties:
+            uncached_input: { type: integer }
+            cached_input: { type: integer }
+            cache_write: { type: integer }
+            output: { type: integer }
+            reasoning: { type: integer }
+            reasoning_billing: { type: string, enum: [subset, separate, none] }
+        tool_charges: { type: string }
+        estimated_cost: { type: [string, 'null'] }
+        reported_cost: { type: [string, 'null'], description: 'Provider-reported cost when available (fixture provider always reports).' }
+        price_table_version: { type: [string, 'null'] }
+        pricing_sku: { type: [string, 'null'] }
+        observed_latency_ms: { type: integer }
+    ProposalOutcome:
+      type: object
+      required: [decision_id, proposal_digest, authority, status, expires_at, run_status]
+      properties:
+        decision_id: { type: string, format: uuid }
+        proposal_digest: { type: string }
+        authority: { type: string, enum: [approval_required, mandate_authorized, research_only] }
+        status: { type: string }
+        expires_at: { type: string, format: date-time }
+        run_status: { $ref: '../schemas/defs.v1.json#/$defs/RunStatus' }
+        gate_message: { type: [string, 'null'] }

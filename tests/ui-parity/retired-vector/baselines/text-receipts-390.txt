@@ -1,0 +1,7 @@
+Trade receipts
+
+Reconciled fills, retained decisions and attributed costs.
+
+Receipt archive
+A receipt appears when a paper position closes or a proposal is declined.
+Open Agent Room

@@ -1,0 +1,136 @@
+/*
+ * Departures design tokens. FROZEN: screens use these custom properties and the primitives in
+ * primitives.tsx; they never hard-code colours, sizes or radii.
+ *
+ * Colour jobs (never decorative):
+ *   --plan   amber: planned, scheduled, needs attention (route, next waypoint, questions)
+ *   --live   cyan: actual and live (price track, in-flight agents)
+ *   --gain / --loss: money up / down, always paired with a sign or arrow, never colour alone
+ */
+:root,
+[data-theme='night'] {
+  --ground: #0b1b33;
+  --panel: #11264a;
+  --panel-2: #163058;
+  --hairline: #24406e;
+  --ink: #f4f6fa;
+  --ink-2: #9fb0cc;
+  --ink-3: #6f84a8;
+  --plan: #f2b33d;
+  --plan-soft: rgba(242, 179, 61, 0.14);
+  --live: #49b6e5;
+  --live-soft: rgba(73, 182, 229, 0.14);
+  --gain: #3ccb8c;
+  --gain-soft: rgba(60, 203, 140, 0.14);
+  --loss: #e5484d;
+  --loss-soft: rgba(229, 72, 77, 0.14);
+  --focus: #f2b33d;
+  --scrim: rgba(4, 10, 22, 0.66);
+  color-scheme: dark;
+}
+
+/* Day board: the light theme. Derived after the dark build; same jobs, same names. */
+[data-theme='day'] {
+  --ground: #eef2f8;
+  --panel: #ffffff;
+  --panel-2: #f5f7fb;
+  --hairline: #d5ddea;
+  --ink: #0b1b33;
+  --ink-2: #4a5d7e;
+  --ink-3: #7487a6;
+  --plan: #b7770a;
+  --plan-soft: rgba(183, 119, 10, 0.12);
+  --live: #0f7fb3;
+  --live-soft: rgba(15, 127, 179, 0.1);
+  --gain: #13804f;
+  --gain-soft: rgba(19, 128, 79, 0.1);
+  --loss: #c4262c;
+  --loss-soft: rgba(196, 38, 44, 0.1);
+  --focus: #b7770a;
+  --scrim: rgba(11, 27, 51, 0.4);
+  color-scheme: light;
+}
+
+:root {
+  /* Barlow for reading; Barlow Condensed only for board labels and statuses. */
+  --font: 'Barlow', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-board: 'Barlow Condensed', 'Barlow', ui-sans-serif, system-ui, sans-serif;
+
+  /* Type scale (rem, ratio ~1.18). */
+  --t-xs: 0.75rem; /* 12 board labels */
+  --t-sm: 0.8125rem; /* 13 secondary */
+  --t-md: 0.9375rem; /* 15 body */
+  --t-lg: 1.125rem; /* 18 card titles */
+  --t-xl: 1.375rem; /* 22 stat values */
+  --t-2xl: 1.75rem; /* 28 page titles */
+
+  /* Spacing (4px grid). */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 12px;
+  --r-pill: 999px;
+
+  --dur: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  --topbar-h: 60px;
+  --bottombar-h: 64px;
+  --content-max: 1440px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 var(--t-md) / 1.45 var(--font);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
+}

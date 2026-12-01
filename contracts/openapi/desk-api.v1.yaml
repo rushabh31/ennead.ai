@@ -1,0 +1,2722 @@
+openapi: 3.1.0
+info:
+  title: Agent Trading Desk public API
+  version: 1.0.0
+  description: |
+    External REST + SSE API used by apps/desk-web and apps/deskctl (spec ch. 13, 19.8).
+
+    Conventions (binding for every operation):
+    * Authentication: HttpOnly cookie `desk_session` (browser) or `Authorization: Bearer <token>` (deskctl).
+      Tenant and user are derived from the session only; any tenant id in a body is ignored.
+      Ownership of every path id is verified server-side (404 when not visible to the tenant).
+    * Money/prices are Decimal strings (defs.v1.json#/$defs/Decimal) with a sibling `currency`
+      where ambiguous. Timestamps are RFC 3339 UTC.
+    * Errors: `application/json` body = defs.v1.json#/$defs/Error, `X-Correlation-Id` header on every response.
+    * Mutations that create effects accept `Idempotency-Key` (8..200 chars). Same key + same canonical
+      body returns the original status/body; same key + different body returns 409 IDEMPOTENCY_CONFLICT.
+    * Mutable resources return `ETag: "<revision>"`; PATCH/activate require `If-Match` (412 PRECONDITION_FAILED on stale).
+    * Lists use opaque `cursor` + `limit` (default 50, max 200) and return `next_cursor` (null at end).
+    * `x-owner` names the Wave 1 task that implements the handler (see docs/superpowers/plans/ownership.md).
+    * Live orders are gated, not banned (decision 2026-11-30). An order for an environment=live account is
+      allowed only when ALL of these hold, each checked where the old lock was (DB CHECK on desk.account, T1 gate
+      LIVE_DISABLED, API 403, worker gateway allowlist):
+        (a) the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker (default off; without
+            it every live mutation returns 403 LIVE_DISABLED exactly as before);
+        (b) the user completed all five live-access steps (broker, paper_proof, limits, authority, unlock) and
+            unlocked by typing `GO LIVE` (POST /v1/live-access/unlock, user session only, scope live:unlock);
+        (c) the live authority is unexpired (`authority_expires_at` > wall-clock now; a third, wall-clock expiry,
+            never compared with a run's sim clock) and not revoked;
+        (d) the account's active connection is Alpaca live (gateway alpaca_live). Robinhood live stays refused.
+      Runs derived from a fixture session (synthetic prices, simulated clock) can never enter live: a live entry
+      whose run source is a fixture is LIVE_DISABLED whatever (a)-(d) say, and an automatic (mandate-authorized)
+      live entry also needs live authority 'auto'. Risk-reducing orders (protective stops,
+      exits, cancels and user flatten of an existing live position) still route after revoke or authority expiry
+      while the operator flag is on and the connection is Alpaca live; entries and new risk never do.
+      Failing closed is the rule: any missing or unreadable condition means 403 LIVE_DISABLED. Agents, service
+      tokens and the research worker can never unlock live, change live limits or widen authority; /internal/v1
+      has no live-access route. Any change to broker, limits or authority after unlock re-locks (a new GO LIVE is
+      needed). Alpaca live has never been exercised against the real service.
+    * Two books, one API: both the paper and the live account are readable through the same process. Run reads take
+      `environment=paper|live` (default: the process DESK_MODE) and answer 404 when the run belongs to the other book.
+servers:
+  - url: http://127.0.0.1:8080
+tags:
+  - { name: identity, description: "x-owner D" }
+  - { name: workspace, description: "x-owner D" }
+  - { name: mandates, description: "x-owner D" }
+  - { name: research, description: "x-owner A" }
+  - { name: trace, description: "x-owner D" }
+  - { name: trading, description: "x-owner B" }
+  - { name: economics, description: "x-owner G" }
+  - { name: models, description: "x-owner D" }
+  - { name: brokers, description: "x-owner D (capabilities computed by crates/brokers, task C)" }
+  - { name: admin, description: "x-owner D (reconcile/egress delegate to task B functions)" }
+  - { name: live, description: "x-owner liveaccess (Ennead wave B2). User session only; never on /internal/v1." }
+  - { name: guards, description: "x-owner guards (Ennead wave B3)" }
+  - { name: routing, description: "x-owner routing (Ennead wave B4)" }
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+
+paths:
+  /v1/health:
+    get:
+      tags: [admin]
+      operationId: getHealth
+      x-owner: D
+      security: []
+      summary: Liveness (process up) plus readiness flags.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } } }
+
+  /v1/auth/setup:
+    post:
+      tags: [identity]
+      operationId: completeSetup
+      x-owner: D
+      security: []
+      summary: Exchange the one-use setup token printed by `deskctl init` for a session cookie.
+      description: The browser opens `/setup?token=...`; the SPA posts the token here. Sets `desk_session` (HttpOnly, SameSite=Strict, Path=/, Max-Age 12h). deskctl uses `?mode=bearer` to receive a bearer token instead of a cookie.
+      parameters:
+        - { name: mode, in: query, required: false, schema: { type: string, enum: [cookie, bearer], default: cookie } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [token], additionalProperties: false, properties: { token: { type: string, minLength: 32 } } } } }
+      responses:
+        '200': { description: Session established, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { const: true }, bearer_token: { type: string } } } } } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/auth/logout:
+    post:
+      tags: [identity]
+      operationId: logout
+      x-owner: D
+      responses:
+        '204': { description: Session revoked }
+
+  /v1/me:
+    get:
+      tags: [identity]
+      operationId: getMe
+      x-owner: D
+      responses:
+        '200': { description: Principal and visible accounts, content: { application/json: { schema: { $ref: '#/components/schemas/Me' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/workspace/preferences:
+    get:
+      tags: [workspace]
+      operationId: getPreferences
+      x-owner: D
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Preferences' } } } }
+    put:
+      tags: [workspace]
+      operationId: putPreferences
+      x-owner: D
+      description: Writes activity 'Workspace preferences updated' (kind Workspace). Watchlist changes do not write activity.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Preferences' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Preferences' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/activity:
+    get:
+      tags: [workspace]
+      operationId: listActivity
+      x-owner: D
+      description: Newest first (prototype Activity log).
+      parameters: [ { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ActivityPage' } } } }
+
+  /v1/activity/export:
+    get:
+      tags: [workspace]
+      operationId: exportActivity
+      x-owner: D
+      description: Full activity array (prototype 'vector-activity.json' shape {message,time,kind}). Content-Disposition attachment.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ActivityItem' } } } } }
+
+  /v1/accounts/{accountId}/summary:
+    get:
+      tags: [economics]
+      operationId: getAccountSummary
+      x-owner: G
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: Desk KPIs, content: { application/json: { schema: { $ref: '#/components/schemas/AccountSummary' } } } }
+
+  /v1/accounts/{accountId}/attention:
+    get:
+      tags: [economics]
+      operationId: getAttention
+      x-owner: ennead8-A
+      summary: "What needs the user now: the single source for the Desk queue and Ask 'What needs me' (Ennead_8)."
+      description: |
+        Items in this order: decisions (soonest expiry first), unprotected positions, entries paused (the account
+        is paused), paused mandates, staged models. `models_staged.staged` is ModelRoutingSummary.staged for this
+        account's book only. Read-only; the server computes every count (the browser never derives them).
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Attention' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/equity-history:
+    get:
+      tags: [economics]
+      operationId: getEquityHistory
+      x-owner: G
+      description: |
+        Daily account equity from the ledger journals and marks (test-vectors/numeric.json#equity_history).
+        The response always carries `anchor {index, date, change, change_pct, changes, change_pcts}` for the point
+        named by `anchor` (index 0 without it): `end` and every point versus that point, so the UI never subtracts
+        money (test-vectors/numeric.json#equity_history.traded_anchor). 422 for an index outside the series.
+      parameters:
+        - { $ref: '#/components/parameters/AccountId' }
+        - { name: range, in: query, required: true, schema: { type: string, enum: ['1W', '1M', '3M'] } }
+        - { name: anchor, in: query, required: false, description: 'Index into points (0-based). 422 when outside 0..n-1.', schema: { type: integer, minimum: 0 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/EquityHistory' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/mandates:
+    get:
+      tags: [mandates]
+      operationId: listMandates
+      x-owner: D
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Mandate' } } } } } } }
+    post:
+      tags: [mandates]
+      operationId: createMandate
+      x-owner: D
+      summary: Create a draft mandate (revision 1). The UI immediately calls activateMandate with the returned ETag.
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MandateInput' } } } }
+      responses:
+        '201': { description: Draft created, headers: { ETag: { schema: { type: string } } }, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/mandates/{mandateId}:
+    get:
+      tags: [mandates]
+      operationId: getMandate
+      x-owner: D
+      parameters: [ { $ref: '#/components/parameters/MandateId' } ]
+      responses:
+        '200': { description: OK, headers: { ETag: { schema: { type: string } } }, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [mandates]
+      operationId: patchMandate
+      x-owner: D
+      description: Inserts a new draft revision. Already-issued approvals stay bound to old terms; pending decisions of this mandate become ineligible when the new revision is activated (approve returns 409 REQUOTE_REQUIRED).
+      parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IfMatch' } ]
+      requestBody: { required: true, content: { application/json: { schema: { unevaluatedProperties: false, allOf: [ { $ref: '#/components/schemas/MandateFields' }, { type: object, properties: { reason: { type: string } } } ] } } } }
+      responses:
+        '200': { description: New draft revision, headers: { ETag: { schema: { type: string } } }, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '412': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/mandates/{mandateId}/activate:
+    post:
+      tags: [mandates]
+      operationId: activateMandate
+      x-owner: D
+      description: Separately authorized transition (scope mandate:activate). Activates the current draft revision, supersedes the previous active revision, creates/updates desk.mandate_allocation (available = capital - reserved). Writes activity '<name> · Mandate saved' (kind Risk).
+      parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IfMatch' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [policy_digest], additionalProperties: false, properties: { policy_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' } } } } } }
+      responses:
+        '200': { description: Active, headers: { ETag: { schema: { type: string } } }, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '412': { $ref: '#/components/responses/Error' }
+
+  /v1/mandates/{mandateId}/pause:
+    post:
+      tags: [mandates]
+      operationId: setMandatePaused
+      x-owner: D
+      description: Prototype 'Pause entries' / 'Resume'. Pausing blocks new entries for this mandate (T1 gate MANDATE_PAUSED) and keeps protection. Writes activity '<name> · Paused new entries' | '<name> · Resumed entries' (kind Risk) and a pause_event (scope mandate).
+      parameters: [ { $ref: '#/components/parameters/MandateId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [paused], additionalProperties: false, properties: { paused: { type: boolean }, reason: { type: string, default: 'User request' } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+
+  /v1/mandates/{mandateId}/reset-loss-limits:
+    post:
+      tags: [mandates]
+      operationId: resetLossLimits
+      x-owner: D
+      description: |
+        Authorised reset of loss circuit breaker latches (scope mandate:activate). A latched daily loss, drawdown or
+        consecutive-loss cooldown blocks new entries until this call; neither midnight nor a recovery clears it.
+        Only the named breakers are cleared and then evaluated again at the mandate's latest run clock (wall time for
+        wall-clock runs); one that still breaches stays latched and is listed in `latched`. The high-water mark is not
+        rebased. Writes activity '<name> · Loss limits reset: …' (kind Risk). Same Idempotency-Key + payload returns
+        the original response and changes nothing. Protective and risk-reducing orders never depend on the latches.
+      parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LossResetRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LossReset' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/mandates/{mandateId}/runs:
+    post:
+      tags: [research]
+      operationId: startRun
+      x-owner: A
+      summary: Start a research run (202). Synchronously freezes the snapshot, runs the numeric screen and mandate gates.
+      description: |
+        Returns 202 with status 'Researching' (research job enqueued unless variant=baseline, which the Rust
+        baseline driver completes) or 'Abstained' with `reason` = exact gate message (no research job, no model call).
+        Writes activity '<display_id> · <status>' (kind Research). Same Idempotency-Key + payload returns the original run.
+        409 PROFILE_REVOKED, with no run created, when a role the variant needs has only a revoked profile revision
+        or its published profile routes to a disabled provider.
+      parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/StartRunRequest' } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/Run' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/runs:
+    get:
+      tags: [trace]
+      operationId: listRuns
+      x-owner: D
+      description: Newest first (prototype run selector order).
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/Cursor' }, { $ref: '#/components/parameters/Limit' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items, next_cursor], properties: { items: { type: array, items: { $ref: '#/components/schemas/Run' } }, next_cursor: { type: [string, 'null'] } } } } } }
+
+  /v1/accounts/{accountId}/opportunities/latest:
+    get:
+      tags: [research]
+      operationId: getLatestOpportunities
+      x-owner: A
+      description: Candidates of the newest run that has candidate scores (Desk 'Opportunity radar' and Opportunities screen).
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Opportunities' } } } }
+
+  /v1/runs/{runId}:
+    get:
+      tags: [trace]
+      operationId: getRun
+      x-owner: D
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/BookEnvironment' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Run' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/snapshot:
+    get:
+      tags: [trace]
+      operationId: getRunSnapshot
+      x-owner: D
+      summary: One consistent projection of the run (spec 19.8 'Load a timeline'); subscribe to /events after `last_seq`.
+      description: |
+        Includes the Agent Room projection (crew, lanes, phases, votes, dissents, plan, quote, market_pnl,
+        pnl_by_bar, spend_by_bar) computed on the server at clock.bar; golden values for the earnings fixture are in
+        contracts/test-vectors/room.json. 404 when the run's environment differs from `environment`.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/BookEnvironment' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RunSnapshot' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/evidence:
+    get:
+      tags: [trace]
+      operationId: getRunEvidence
+      x-owner: ennead8-A
+      summary: The run's evidence dossier (Ennead_8 Evidence view), cards with bar <= `bar`.
+      description: |
+        News cards come only from evidence pinned in the run's snapshot (a correction published after the
+        decision, e.g. E-14@2, is never shown). Card numbers are assigned over the whole run in citation order and
+        then filtered by bar, so a card's number never shifts as the clock moves. On a Market run every News card is
+        `vendor_reported`; no value means primary-source or issuer-confirmed. `untrusted` content is plain text only.
+        404 when the run's environment differs from `environment`.
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - { $ref: '#/components/parameters/BookEnvironment' }
+        - { name: bar, in: query, required: false, description: 'Default: the run clock bar (runs_read::visible_bar).', schema: { type: integer, minimum: 0 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RunEvidence' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/events:
+    get:
+      tags: [trace]
+      operationId: streamRunEvents
+      x-owner: D
+      summary: SSE stream of canonical events (or JSON page when `format=json`).
+      description: |
+        SSE: `id: <seq>`, `event: trace` (data = EventEnvelope JSON), `event: clock` (data = RunClock JSON, sent on every bar change),
+        `event: run` (data = Run JSON on status change), keep-alive comment every 15 s. Resume with `Last-Event-ID` or `after`.
+        For fixture runs an event is delivered only when display.bar <= clock.bar (events without display are delivered immediately).
+        A cursor older than retained history returns 410 with `{snapshot_url}`. Only strictly increasing seq are ever sent.
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - { $ref: '#/components/parameters/BookEnvironment' }
+        - { name: Last-Event-ID, in: header, required: false, schema: { type: string } }
+        - { name: after, in: query, required: false, schema: { type: integer, minimum: 0 } }
+        - { name: format, in: query, required: false, schema: { type: string, enum: [sse, json], default: sse } }
+      responses:
+        '200':
+          description: Stream or page
+          content:
+            text/event-stream: { schema: { type: string } }
+            application/json: { schema: { type: object, required: [items, last_seq], properties: { items: { type: array, items: { $ref: '../schemas/event-envelope.v1.json' } }, last_seq: { type: integer } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/opportunities:
+    get:
+      tags: [research]
+      operationId: getRunOpportunities
+      x-owner: A
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - { $ref: '#/components/parameters/BookEnvironment' }
+        - { name: filter, in: query, required: false, schema: { type: string, enum: [all, eligible, skipped], default: all } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Opportunities' } } } }
+
+  /v1/runs/{runId}/clock:
+    post:
+      tags: [trading]
+      operationId: controlRunClock
+      x-owner: B
+      summary: Simulated-session clock control (fixture runs only; 409 for wall-clock runs).
+      description: pause/resume = prototype tape Pause/Start stream for a live (non-terminal) run; speed = 1x/2x/4x button. `advance` (developer/test only, requires scope dev:clock) moves the clock forward n bars to test expiry.
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [action], additionalProperties: false, properties: { action: { type: string, enum: [pause, resume, speed, advance] }, speed: { type: integer, enum: [1, 2, 4] }, bars: { type: integer, minimum: 1, maximum: 23 } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RunClock' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/receipt:
+    get:
+      tags: [economics]
+      operationId: getRunReceipt
+      x-owner: G
+      description: Latest receipt revision for a terminal run (trade, declined or abstained). 404 until terminal.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/BookEnvironment' }, { name: revision, in: query, required: false, schema: { type: integer, minimum: 1 } } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '../schemas/receipt.v1.json' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/receipt/export:
+    get:
+      tags: [economics]
+      operationId: exportRunReceipt
+      x-owner: G
+      description: |
+        Download '<display_id>-receipt.json'. Body = latest receipt.v1 object merged with the prototype export fields
+        {run_id, mode, status, traces[{minute_et, actor, event, summary, shares, price}], strategy, quantity?, fills?, profile_revisions[{role, revision, model}]}.
+        Receipt keys win on collision except `run_id`, which is the display id (prototype) — the UUID is under `run_uuid`.
+        Must pass `python3 check_receipt.py fixture.json <file>` for the earnings-session full_team run.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/BookEnvironment' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object } } } }
+
+  /v1/decisions/{decisionId}:
+    get:
+      tags: [trading]
+      operationId: getDecision
+      x-owner: B
+      parameters: [ { $ref: '#/components/parameters/DecisionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
+
+  /v1/decisions/{decisionId}/approve:
+    post:
+      tags: [trading]
+      operationId: approveDecision
+      x-owner: B
+      summary: Approve exact terms (T1). Replays return the prior disposition.
+      description: |
+        Binds the authenticated actor to digest, account, environment and expiry, then runs T1 (design doc §7.1).
+        200 → disposition approved (run status Accepted; clock moves to approval_resume_bar and resumes).
+        409 REQUOTE_REQUIRED when mandate revision/policy/quote changed (body.current = new decision preview),
+        410 EXPIRED when run clock >= expires_at, 422 POLICY_REJECTED with the exact gate message,
+        409 CONFLICT when digest/account/environment mismatch, 403 LIVE_DISABLED for a live account unless its live
+        access is ready (info.description conditions (a)-(d), and the run is not fixture-derived).
+        Writes activity '<display_id> · 10:11 ET · Entry submitted' (kind Paper trace) via the trace pipeline.
+        Ennead_8 `plan_override` (user session only): 422 VALIDATION when the decision is not approval_required or
+        the point is off the grid (violations[].field = plan_override.stop_trigger | plan_override.target2; never
+        clamped); 412 PRECONDITION_FAILED when the recomputed terms_digest differs (body.current = the fresh
+        PlanPoint); 422 POLICY_REJECTED gate LOSS_LIMIT for a blocking loss issue (issue texts in violations[]).
+        Every live gate still runs, on the effective terms. The amendment is stored beside the digest-bound
+        proposal (desk.decision_amendment) only on the accept path; the decision expiry is unchanged.
+        409 CONFLICT "already approved with other plan terms" when the decision was approved with other plan terms than
+        the request carries (a different override, or crew terms after an amended approval); same terms replay.
+      parameters: [ { $ref: '#/components/parameters/DecisionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ApproveRequest' } } } }
+      responses:
+        '200': { description: Disposition, content: { application/json: { schema: { $ref: '#/components/schemas/Disposition' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+        '412': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/decisions/{decisionId}/plan-options:
+    get:
+      tags: [trading]
+      operationId: getPlanOptions
+      x-owner: ennead8-A
+      summary: The whole grid of stop / Target 2 values the user may approve (Ennead_8 plan negotiation). Read-only.
+      description: |
+        Scope trade:approve; a signed-in user session only (the /internal/v1 service token is 401). Rust computes
+        every point (crates/risk negotiate); the browser snaps a drag or arrow key to a grid index and reads that
+        PlanPoint, with no per-frame request. Moving a level never resizes (`quantity` is fixed). A decision that
+        cannot be edited still answers 200 with `editable: false` and `points: [crew]`. Golden values:
+        contracts/test-vectors/plan-negotiation.json.
+      parameters: [ { $ref: '#/components/parameters/DecisionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PlanOptions' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/decisions/{decisionId}/decline:
+    post:
+      tags: [trading]
+      operationId: declineDecision
+      x-owner: B
+      description: Run status → Declined; tape event 'Proposal declined' (bar 10); receipt kind declined; activity '<display_id> · Declined' (kind Execution). Idempotent.
+      parameters: [ { $ref: '#/components/parameters/DecisionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: false, content: { application/json: { schema: { type: object, additionalProperties: false, properties: { reason: { type: string } } } } } }
+      responses:
+        '200': { description: Disposition, content: { application/json: { schema: { $ref: '#/components/schemas/Disposition' } } } }
+
+  /v1/decisions/{decisionId}/requote:
+    post:
+      tags: [trading]
+      operationId: requoteDecision
+      x-owner: B
+      description: Freeze the original decision (status superseded), re-run checks on a fresh snapshot at the current run clock and return a NEW decision (new digest, new expiry) for the user to inspect.
+      parameters: [ { $ref: '#/components/parameters/DecisionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      responses:
+        '201': { description: New decision, content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/requote:
+    post:
+      tags: [research]
+      operationId: requoteMarketRun
+      x-owner: FIX-MKT2
+      description: "Requotes a Market run whose decision expired unapproved (scopes research:run and trade:approve, signed-in person). Starts a NEW Market run on the same mandate and symbol from the newest ingested market data, through every gate, with a new decision that always needs a person's approval (never the old quote, never auto authority). Returns that new decision (201). 409 when the run is not a Market run, its decision has not expired, it already sent an entry, or it was already requoted, and when the new run abstained (the reason is in the message)."
+      parameters: [ { name: runId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      responses:
+        '201': { description: "The new decision (on the new Market run, decision.run_id), approval-required.", content: { application/json: { schema: { $ref: '#/components/schemas/Decision' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/pause:
+    post:
+      tags: [trading]
+      operationId: pauseAccount
+      x-owner: B
+      summary: Account-level pause (kill switch for new exposure). Protection keeps running.
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], additionalProperties: false, properties: { reason: { type: string, minLength: 1 } } } } } }
+      responses:
+        '200': { description: Paused, content: { application/json: { schema: { $ref: '#/components/schemas/PauseResult' } } } }
+
+  /v1/accounts/{accountId}/resume:
+    post:
+      tags: [trading]
+      operationId: resumeAccount
+      x-owner: B
+      description: Refused (409) while open reconciliation breaks of severity critical exist or egress is disabled.
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], additionalProperties: false, properties: { reason: { type: string, minLength: 1 } } } } } }
+      responses:
+        '200': { description: Resumed, content: { application/json: { schema: { $ref: '#/components/schemas/PauseResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/orders:
+    get:
+      tags: [trading]
+      operationId: listOrders
+      x-owner: B
+      description: Order journal grouped by run (prototype Positions & orders), plus protection/reservation detail for the additive panel.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderJournal' } } } }
+
+  /v1/orders/{intentId}/cancel:
+    post:
+      tags: [trading]
+      operationId: cancelOrder
+      x-owner: B
+      description: Targets one working order; state → cancel_pending; waits for broker acknowledgement (202). A fill racing the cancel is booked and only the unfilled remainder is canceled.
+      parameters: [ { name: intentId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      responses:
+        '202': { description: Cancel requested, content: { application/json: { schema: { $ref: '#/components/schemas/OrderSummary' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/orders/cancel-working:
+    post:
+      tags: [trading]
+      operationId: cancelWorkingOrders
+      x-owner: guards
+      summary: Cancel every working entry order of the account (Guard 'Cancel working orders').
+      description: |
+        Bulk form of cancelOrder (scope risk:cancel): every intent of the account with `cancelable=true` and kind
+        entry moves to cancel_pending and waits for broker acknowledgement (202). Protective stops and exits are never
+        canceled by this call. A fill racing a cancel is booked and only the unfilled remainder is canceled. Cancels are
+        risk-reducing: in the live book they route while the operator flag is on and the connection is Alpaca live,
+        even after revoke or authority expiry. Same Idempotency-Key + body returns the original response.
+        Writes activity 'Canceled N working orders' (kind Execution, or Live in the live book).
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: false, content: { application/json: { schema: { type: object, additionalProperties: false, properties: { reason: { type: string, minLength: 1, maxLength: 500, description: "Default 'User request'." } } } } } }
+      responses:
+        '202': { description: Cancels requested, content: { application/json: { schema: { $ref: '#/components/schemas/CancelWorkingResult' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/guards:
+    get:
+      tags: [guards]
+      operationId: getAccountGuards
+      x-owner: guards
+      description: Automatic guards of the account (Guard screen, five switches). Defaults are all on.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AccountGuards' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [guards]
+      operationId: putAccountGuards
+      x-owner: guards
+      description: |
+        Full body (scope risk:pause). In the live book `daily_loss`, `stale_data`, `uncovered` and `authority_expiry`
+        cannot be switched off: a body with any of them false returns 422 VALIDATION (violations name the field) and changes
+        nothing (test-vectors/live-access.json#guards; DB CHECK account_guard_live_locked). Unknown or missing members
+        are 422. Turning a guard on never needs extra authority; turning one off never widens live authority. Writes
+        activity '<guard> guard switched on|off' (kind Risk, or Live in the live book).
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AccountGuards' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AccountGuards' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/flatten/preview:
+    post:
+      tags: [trading]
+      operationId: previewFlatten
+      x-owner: B
+      description: Reconciles current quantities and returns a risk-reducing liquidation plan with a digest. No effect.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      requestBody: { required: false, content: { application/json: { schema: { type: object, additionalProperties: false, properties: { mandate_id: { type: string, format: uuid } } } } } }
+      responses:
+        '200': { description: Plan, content: { application/json: { schema: { $ref: '#/components/schemas/FlattenPlan' } } } }
+
+  /v1/accounts/{accountId}/flatten:
+    post:
+      tags: [trading]
+      operationId: executeFlatten
+      x-owner: B
+      description: Separately authorized (scope risk:flatten). Requires the plan digest from preview; 409 when quantities changed since preview.
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [plan_digest, reason], additionalProperties: false, properties: { plan_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }, reason: { type: string } } } } } }
+      responses:
+        '202': { description: Flatten submitted, content: { application/json: { schema: { $ref: '#/components/schemas/FlattenPlan' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/receipts:
+    get:
+      tags: [economics]
+      operationId: listReceipts
+      x-owner: G
+      description: Terminal runs (Closed, Declined, Abstained), newest first (prototype Receipt archive).
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/ReceiptRow' } } } } } } }
+
+  /v1/trades/{tradeId}/receipt:
+    get:
+      tags: [economics]
+      operationId: getTradeReceipt
+      x-owner: G
+      parameters: [ { name: tradeId, in: path, required: true, schema: { type: string, format: uuid } }, { name: revision, in: query, required: false, schema: { type: integer, minimum: 1 } } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '../schemas/receipt.v1.json' } } } }
+
+  /v1/accounts/{accountId}/performance:
+    get:
+      tags: [economics]
+      operationId: getPerformance
+      x-owner: G
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Performance' } } } }
+
+  /v1/strategy-versions:
+    get:
+      tags: [research]
+      operationId: listStrategyVersions
+      x-owner: A
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/StrategyVersion' } } } } } } }
+
+  /v1/strategy-versions/{strategyVersionId}:
+    get:
+      tags: [research]
+      operationId: getStrategyVersion
+      x-owner: A
+      parameters: [ { $ref: '#/components/parameters/StrategyVersionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyVersion' } } } }
+
+  /v1/strategy-versions/{strategyVersionId}/evaluations:
+    post:
+      tags: [research]
+      operationId: startEvaluation
+      x-owner: A
+      description: Creates an isolated evaluation account and three runs (baseline, news_analyst, full_team) with instant pace and auto paper authority. Writes activity 'Completed fixture comparison · <dataset>' (kind Research) when complete.
+      parameters: [ { $ref: '#/components/parameters/StrategyVersionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [dataset, capital], additionalProperties: false, properties: { dataset: { type: string, enum: ['Earnings session', 'Wide-spread session'] }, capital: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } } } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/Evaluation' } } } }
+
+  /v1/strategy-approvals:
+    get:
+      tags: [live]
+      operationId: listStrategyApprovals
+      x-owner: FIX-APPROVE
+      description: |
+        Every strategy version with this workspace's approval state for live entries (scope research:read, user
+        session only). A live entry passes the strategy check (R3-6) when its version's manifest is approved and
+        reviewed (manifest_approved), or when this workspace's latest approval event for it is 'approve' and was
+        recorded at the version's current content_digest (approval.current); a changed manifest digest voids the
+        approval. live_eligible is that check. It is one live condition only: the operator flag, the five live-access
+        steps and GO LIVE, unexpired authority and the Alpaca live connection still apply.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyApprovalList' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/strategy-versions/{strategyVersionId}/approve:
+    post:
+      tags: [live]
+      operationId: approveStrategyVersion
+      x-owner: FIX-APPROVE
+      description: |
+        A person approves the version for this workspace's live entries (scope live:unlock, user session only: the
+        service token is 401, and nothing approval-related exists under /internal). confirm must be exactly
+        'APPROVE <strategyVersionId>' (422 VALIDATION otherwise). Records the version's content_digest at this moment
+        (append-only). 422 VALIDATION without content_digest. 404 NOT_FOUND for an unknown version; 409 CONFLICT for a
+        quarantined version or when content_digest is not the version's digest now (review it again). Approving an approved,
+        unchanged version records nothing new. Same Idempotency-Key + body returns the original response; another body
+        is 409 IDEMPOTENCY_CONFLICT. Works with the operator flag on or off. Never unlocks live and never sends an
+        order. Activity 'Strategy <id> approved for live entries' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/StrategyVersionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyApproveInput' } } } }
+      responses:
+        '200': { description: Approved, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyApproval' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/strategy-versions/{strategyVersionId}/withdraw:
+    post:
+      tags: [live]
+      operationId: withdrawStrategyVersion
+      x-owner: FIX-APPROVE
+      description: |
+        Withdraws this workspace's approval (scope live:unlock or risk:pause, user session only). New live entries of
+        the version are refused again, also at send time, and its unsent and working live entries are cancelled as a
+        revoke cancels them (unsent: cancelled locally, reservation released; working: cancel sent to the venue).
+        Exits, protective stops, flatten and positions are not touched. A changed manifest digest voids an approval the
+        same way (the account worker cancels that version's live entries). Withdrawing a version that is not approved
+        here records nothing. A manifest-approved version stays eligible and its entries stay. Same Idempotency-Key +
+        body returns the original response. Not held back by the rate limit (it only narrows). Activity
+        'Strategy <id> withdrawn from live entries' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/StrategyVersionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } } }
+      responses:
+        '200': { description: Withdrawn, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyApproval' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/evaluations:
+    get:
+      tags: [research]
+      operationId: listEvaluations
+      x-owner: A
+      description: Newest first.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Evaluation' } } } } } } }
+
+  /v1/evaluations/{evaluationId}:
+    get:
+      tags: [research]
+      operationId: getEvaluation
+      x-owner: A
+      parameters: [ { name: evaluationId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Evaluation' } } } }
+
+  /v1/providers:
+    get:
+      tags: [models]
+      operationId: listProviders
+      x-owner: D
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Provider' } } } } } } }
+    post:
+      tags: [models]
+      operationId: createProvider
+      x-owner: D
+      description: Validation identical to the prototype providerForm (URL http(s) without credentials/query/hash; at least one model; method none only for custom/ollama). Session keys are held in API process memory only (never persisted, lost on restart). verified=false until probe. Activity '<name> · Connection saved' (Provider).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProviderInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/providers/{providerId}:
+    put:
+      tags: [models]
+      operationId: updateProvider
+      x-owner: D
+      description: 422 'Retain models assigned to published agent profiles.' when removing a model used by a published profile.
+      parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProviderInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/providers/{providerId}/probe:
+    post:
+      tags: [models]
+      operationId: probeProvider
+      x-owner: D
+      description: |
+        Fixture-credential providers: synchronous offline configuration check; sets verified=true; activity
+        '<name> · Passed offline configuration check' (Provider). 409 'Re-enter a session demo key first.' when
+        method=session and no key in memory. All other providers: queues a model check (kind provider_probe) that
+        the research worker runs against the provider; the response carries it in last_check (status queued) and
+        verified becomes true only when the worker reports a pass. Poll getModelCheck.
+      parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/providers/{providerId}/disable:
+    post:
+      tags: [models]
+      operationId: disableProvider
+      x-owner: D
+      description: Emergency disable. New usage reservations for routes on this provider are refused with 409 PROFILE_REVOKED.
+      parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } } }
+      responses:
+        '200': { description: Disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/providers/{providerId}/enable:
+    post:
+      tags: [models]
+      operationId: enableProvider
+      x-owner: D
+      parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      responses:
+        '200': { description: Enabled, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/model-checks/{checkId}:
+    get:
+      tags: [models]
+      operationId: getModelCheck
+      x-owner: D
+      parameters: [ { name: checkId, in: path, required: true, schema: { type: string, format: uuid } } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ModelCheck' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/model-profiles/{profileId}/revoke:
+    post:
+      tags: [models]
+      operationId: revokeModelProfile
+      x-owner: D
+      description: Revokes the published revision. New usage reservations for it are refused with 409 PROFILE_REVOKED.
+      parameters: [ { $ref: '#/components/parameters/ProfileId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } } }
+      responses:
+        '200': { description: Revoked, content: { application/json: { schema: { $ref: '#/components/schemas/RoleProfile' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/providers/{providerId}/models/{model}/capabilities:
+    get:
+      tags: [models]
+      operationId: getModelCapabilities
+      x-owner: D
+      parameters:
+        - { name: providerId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: model, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ModelCapabilities' } } } }
+
+  /v1/model-profiles:
+    get:
+      tags: [models]
+      operationId: listModelProfiles
+      x-owner: D
+      parameters: [ { name: environment, in: query, required: false, schema: { $ref: '../schemas/defs.v1.json#/$defs/Environment', default: paper } } ]
+      responses:
+        '200': { description: Nine roles in prototype order, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, minItems: 9, maxItems: 9, items: { $ref: '#/components/schemas/RoleProfile' } } } } } } }
+
+  /v1/model-profiles/{profileId}/draft:
+    put:
+      tags: [models]
+      operationId: saveProfileDraft
+      x-owner: D
+      description: Upserts the single draft (revision = published.revision + 1). Validation as prototype profileForm ('Add instructions and a tool. Daily budget must cover one call.'). Clears tested_digest when content changes. Activity '<Role> · Saved draft' (Harness).
+      parameters: [ { $ref: '#/components/parameters/ProfileId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProfileInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RoleProfile' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [routing]
+      operationId: discardProfileDraft
+      x-owner: routing
+      description: "Removes one role's staged draft (scope models:write). Idempotent; with no draft it returns the profile unchanged. The published revision is untouched. 404 for an unknown profile."
+      parameters: [ { $ref: '#/components/parameters/ProfileId' } ]
+      responses:
+        '200': { description: OK (draft is null), content: { application/json: { schema: { $ref: '#/components/schemas/RoleProfile' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/model-profiles/{profileId}/test:
+    post:
+      tags: [models]
+      operationId: testProfileDraft
+      x-owner: D
+      description: Saves the draft (if body given) and runs schema/permission/route/budget checks against the standard fixture evidence packet with the fixture provider (no broker tools, test-spend limit). 409 'Check the selected provider and fallback fixture first.' when provider/fallback not ready. On pass stores tested_digest; activity '<Role> · Fixture validation passed' (Harness). Fixture profiles stay offline and synchronous. Other profiles queue a metered model check (kind profile_test, bounded by test_spend_limit) returned in `check` with passed=false while queued; tested_digest is stored only when the research worker reports a pass.
+      parameters: [ { $ref: '#/components/parameters/ProfileId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { unevaluatedProperties: false, allOf: [ { $ref: '#/components/schemas/ProfileFields' }, { type: object, properties: { test_spend_limit: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } } } ] } } } }
+      responses:
+        '200': { description: Test result, content: { application/json: { schema: { $ref: '#/components/schemas/ProfileTestResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/model-profiles/{profileId}/publish:
+    post:
+      tags: [models]
+      operationId: publishProfile
+      x-owner: D
+      description: Requires draft_digest == tested_digest and a verified provider containing the model, else 409 'Test this draft with a verified provider before publishing.' Publishes revision+1 immutably; active runs keep their pins. Activity '<Role> · Published profile v<rev>' (Harness).
+      parameters: [ { $ref: '#/components/parameters/ProfileId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [draft_digest], additionalProperties: false, properties: { draft_digest: { type: string } } } } } }
+      responses:
+        '200': { description: Published, content: { application/json: { schema: { $ref: '#/components/schemas/RoleProfile' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/model-catalog:
+    get:
+      tags: [routing]
+      operationId: listModelCatalog
+      x-owner: routing
+      description: Model traits for the Models screen (tier, depth, speed, cost per call). Reference data (desk.model_catalog). `illustrative=true` marks traits and prices that are not measured.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/ModelCatalogEntry' } } } } } } }
+
+  /v1/model-routing/summary:
+    get:
+      tags: [routing]
+      operationId: getModelRoutingSummary
+      x-owner: routing
+      description: Server-computed routing summary of the nine role profiles of one book, using each role's draft when staged, else its published revision. Cost is money and is never computed in the UI.
+      parameters: [ { $ref: '#/components/parameters/ProfileEnvironment' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ModelRoutingSummary' } } } }
+
+  /v1/model-routing/presets:
+    get:
+      tags: [routing]
+      operationId: listModelRoutingPresets
+      x-owner: routing
+      description: Routing presets (keys balanced, frugal, deep). Each assignment names a provider type and model; provider_id is the tenant's enabled provider listing that model, or null (staging then skips that role). The list is the same for both books.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/RoutingPreset' } } } } } } }
+
+  /v1/model-routing/presets/{presetKey}/stage:
+    post:
+      tags: [routing]
+      operationId: stageModelRoutingPreset
+      x-owner: routing
+      description: Saves a draft for every role whose assignment differs from its current draft or published revision (same validation as saveProfileDraft; other fields copied from the current draft or published revision). Assignments whose provider type has no matching tenant provider listing the model are skipped with a message. Publishes nothing. Activity 'Staged routing preset <label>' (Harness).
+      parameters:
+        - { name: presetKey, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' } }
+        - { $ref: '#/components/parameters/ProfileEnvironment' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200': { description: Staged, content: { application/json: { schema: { $ref: '#/components/schemas/StagePresetResult' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/model-routing/discard:
+    post:
+      tags: [routing]
+      operationId: discardModelRouting
+      x-owner: routing
+      description: Deletes every staged draft of the book (Discard all staged). Published revisions are untouched. Activity 'Discarded staged routing' (Harness).
+      parameters: [ { $ref: '#/components/parameters/ProfileEnvironment' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { description: Discarded, content: { application/json: { schema: { $ref: '#/components/schemas/DiscardRoutingResult' } } } }
+
+  /v1/model-routing/publish:
+    post:
+      tags: [routing]
+      operationId: publishModelRouting
+      x-owner: routing
+      description: |
+        Test & publish routing. Tests every staged draft (as testProfileDraft) and then publishes all of them in one
+        transaction, or none: when any test fails, `published` is empty, `failed` lists every failing role and no
+        revision changes. A queued metered check counts as failed with message 'A metered check is queued. Publish
+        after it passes.'. Nothing staged returns both lists empty. Active runs keep their pins. Activity
+        '<Role> · Published profile v<rev>' (Harness) per role. Scopes models:test and models:write.
+      parameters: [ { $ref: '#/components/parameters/ProfileEnvironment' }, { $ref: '#/components/parameters/IdempotencyKey' } ]
+      responses:
+        '200': { description: Result (all published or none), content: { application/json: { schema: { $ref: '#/components/schemas/RoutingPublishResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/connections:
+    get:
+      tags: [brokers]
+      operationId: listConnections
+      x-owner: D
+      description: |
+        One tile per broker of the requested book, in prototype order (simulator, Alpaca, Robinhood MCP), each with its
+        `environment`. Paper book (the default when `environment` is omitted and DESK_MODE is paper): exactly three tiles,
+        Local simulator and Alpaca from the paper account, plus the seeded Robinhood MCP design preview (environment live).
+        Live book (`environment=live`): only the live account's own connections, e.g. the live Alpaca connection that
+        putLiveAccessBroker (step 1) creates and the Robinhood MCP preview; never a paper connection. No credential material
+        is returned. The market universe of any listed connection is read and written through its own connection_id.
+      parameters: [ { $ref: '#/components/parameters/BookEnvironment' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/Connection' } } } } } } }
+
+  /v1/connections/{connectionId}:
+    put:
+      tags: [brokers]
+      operationId: saveConnectionDraft
+      x-owner: D
+      description: Saves an integration draft (environment, alias, credential reference, endpoint) of a paper connection. A live connection is written only by putLiveAccessBroker (step 1), so this returns 403 FORBIDDEN for it. Activity '<name> · Setup draft saved' (Broker).
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConnectionDraft' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Connection' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/capabilities:
+    get:
+      tags: [brokers]
+      operationId: getConnectionCapabilities
+      x-owner: D
+      parameters:
+        - { $ref: '#/components/parameters/ConnectionId' }
+        - { name: instrument_id, in: query, required: false, schema: { type: string, default: 'SYN:KITE' } }
+        - { name: session, in: query, required: false, schema: { type: string, enum: [regular], default: regular } }
+      description: For an Alpaca paper connection the result comes from a read-only account probe; 409 NO_CREDENTIAL when its credential cannot be resolved.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '../schemas/broker-capabilities.v1.json' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/test:
+    post:
+      tags: [brokers]
+      operationId: testConnection
+      x-owner: D
+      description: Read-only probe (read_account + capabilities; MCP adds tool-list + schema fingerprint verification). Alpaca performs a read-only account probe against its paper endpoint; 409 NO_CREDENTIAL when its credential cannot be resolved. Never submits orders.
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ConnectionTestResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/activate:
+    post:
+      tags: [brokers]
+      operationId: activateConnection
+      x-owner: D
+      description: Routes the connection's paper account to its venue - the local simulator or a set-up Alpaca paper connection - and back. Needs the trade:approve and connection:write scopes. Alpaca must be readable (a read-only account probe, or the account worker's read within the last two minutes). 403 LIVE_DISABLED for anything live. 409 while the account has open positions, working or unsent orders, open reservations, open critical breaks or a written-off venue difference still to be compared. 409 CONFLICT for a switch to Alpaca paper while another desk account (in any workspace) routes to it (the install's Alpaca paper keys reach one broker account, which serves one desk account); nothing about the other account is shown. Never enables live. Activity 'Order routing switched to <venue>' (Broker), with the user and the reason. Account workers follow the writer lease; see deploy/compose.paper-broker.yaml.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectionId' }
+        - { $ref: '#/components/parameters/IdempotencyKeyRequired' }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ConnectionActivation' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/RoutingSwitch' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/market-universe:
+    get:
+      tags: [market]
+      operationId: getMarketUniverse
+      x-owner: market
+      description: The connection's allowlist of real venue symbols that Market runs may trade (scope connection:read). Empty until set. Never run against the real Alpaca data API (mock servers only).
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MarketUniverse' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [market]
+      operationId: putMarketUniverse
+      x-owner: market
+      description: Replaces the allowlist (scope connection:write). 422 for a fixture id (SYN:*), anything that is not an upper-case venue symbol, or a max_quote_age_ms outside 1000-60000. Symbols come back sorted.
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MarketUniverseInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MarketUniverse' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/market-feed:
+    get:
+      tags: [market]
+      operationId: getMarketFeed
+      x-owner: market
+      description: Poll diagnostics per feed of the connection's market-data ingest (scope connection:read); an empty array before the first poll. Diagnostic only; an entry checks freshness from venue timestamps itself and is held with local:stale_market_data without fresh data.
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/MarketFeedStatus' } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access:
+    get:
+      tags: [live]
+      operationId: getLiveAccess
+      x-owner: liveaccess
+      description: |
+        Server-evaluated live-access state of the tenant's live account (Go live stepper, locked banner). `live_ready`
+        is the conjunction of info.description conditions (a)-(d) at wall-clock now and is the only field the UI uses
+        to show live as ready. Readable with the flag off (operator_enabled=false). User session only: service and
+        research principals get 401/403. Gate truth table: contracts/test-vectors/live-access.json.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access/broker:
+    put:
+      tags: [live]
+      operationId: putLiveAccessBroker
+      x-owner: liveaccess
+      description: |
+        Step 1. Creates or updates the live broker_connection draft (scope live:unlock). 'Robinhood MCP' is saved but
+        live_ready stays false with blocked_reason 'Robinhood live is not supported.'. 409 CONFLICT when the broker or
+        credential reference would change while the live account holds positions, working orders or reservations. After unlock, any change
+        re-locks (unlocked=false; a new GO LIVE is needed). Activity 'Live broker saved' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LiveBrokerInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access/limits:
+    put:
+      tags: [live]
+      operationId: putLiveAccessLimits
+      x-owner: liveaccess
+      description: |
+        Step 3. Saves the live limits (desk.live_access; the live mandate is held to them) (scope live:unlock), same cross-field rule and 422 message as
+        MandateInput. 409 CONFLICT until step 1 is done. Re-locks after unlock. Activity 'Live limits saved' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LiveLimitsInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access/authority:
+    put:
+      tags: [live]
+      operationId: putLiveAccessAuthority
+      x-owner: liveaccess
+      description: |
+        Step 4 (scope live:unlock). `expires_at` is computed on the server in wall time: session = 16:00
+        America/New_York of the current trading day (the next one after 16:00), 7d / 30d = now + 7 / 30 days.
+        409 CONFLICT until steps 1-3 are done. Re-locks after unlock. Activity 'Live authority set' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAuthorityInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access/unlock:
+    post:
+      tags: [live]
+      operationId: unlockLiveAccess
+      x-owner: liveaccess
+      description: |
+        Step 5: typed GO LIVE (scope live:unlock, user session only). 403 LIVE_DISABLED when the operator flag is off.
+        409 CONFLICT unless steps 1-4 are done and the authority is unexpired. 422 VALIDATION unless confirm is exactly
+        'GO LIVE'. On success sets entry_enabled=true on the live account and clears live_disabled_reason (the only
+        writer of both). Opening cash comes from a broker read, never from the request. Same Idempotency-Key + body
+        returns the original response. Activity 'Live trading unlocked' (kind Live).
+        409 CONFLICT when the live broker account cannot be read, is not an ACTIVE USD account, or its
+        GET /v2/account/configurations does not report no_shorting=true (R1-11: message 'Turn off shorting on the
+        Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens
+        a short.'); a failed or unreadable configuration read refuses too.
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LiveUnlockInput' } } } }
+      responses:
+        '200': { description: Unlocked, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/live-access/revoke:
+    post:
+      tags: [live]
+      operationId: revokeLiveAccess
+      x-owner: liveaccess
+      description: |
+        Revoke live authority (Guard 'Revoke live authority'). Works with the flag on or off. User session only, with
+        scope live:unlock or risk:pause (never a service or research principal; 403 FORBIDDEN without either scope).
+        Sets revoked_at, entry_enabled=false and
+        re-locks, and queues the cancel of every live entry order not yet filled (unsent ones are withdrawn
+        locally, working ones are cancelled at the venue). Positions are not sold; risk-reducing orders still route
+        while the flag is on, whatever step 1 says now. Idempotent: revoking a locked account returns 200 with the current state. Activity 'Live authority
+        revoked' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/IdempotencyKey' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ReasonInput' } } } }
+      responses:
+        '200': { description: Revoked, content: { application/json: { schema: { $ref: '#/components/schemas/LiveAccess' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/admin/health-report:
+    get:
+      tags: [admin]
+      operationId: getHealthReport
+      x-owner: D
+      description: Used by `deskctl doctor` (spec 19.9 bootstrap runbook).
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/HealthReport' } } } }
+
+  /v1/admin/accounts/{accountId}/reconcile:
+    post:
+      tags: [admin]
+      operationId: reconcileAccount
+      x-owner: D
+      description: Runs a full reconciliation sweep now (delegates to account_worker::reconcile::sweep). Returns open breaks.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ReconcileReport' } } } }
+
+  /v1/accounts/{accountId}/breaks:
+    get:
+      tags: [admin]
+      operationId: listAccountBreaks
+      x-owner: D
+      parameters:
+        - { $ref: '#/components/parameters/AccountId' }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [open, resolved, all], default: open } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/ReconciliationBreak' } } } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/breaks/{breakId}/disposition:
+    post:
+      tags: [admin]
+      operationId: setBreakDisposition
+      x-owner: D
+      description: |
+        Operator action (scope admin:operate). Marks the break resolved with disposition '<disposition>: <reason>'
+        and records resolved_at and resolved_by. Allowed for every kind except unknown_submission (409 CONFLICT
+        'Unknown submissions are resolved by a venue lookup.'); an already resolved break is 409. Appends one
+        activity row and one break.dispositioned trace event. Never re-enables egress and never unpauses anything.
+      parameters:
+        - { $ref: '#/components/parameters/AccountId' }
+        - { name: breakId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/IdempotencyKeyRequired' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [disposition, reason]
+              additionalProperties: false
+              properties:
+                disposition: { type: string, enum: [acknowledged, booked_correction, venue_confirmed, written_off] }
+                reason: { type: string, minLength: 10, maxLength: 500 }
+      responses:
+        '200': { description: Resolved, content: { application/json: { schema: { $ref: '#/components/schemas/ReconciliationBreak' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/admin/accounts/{accountId}/egress:
+    post:
+      tags: [admin]
+      operationId: setAccountEgress
+      x-owner: D
+      description: Operator confirmation after restore. enable=true is refused (409) unless the last reconcile report is balanced, no submission_unknown intents remain and the writer epoch has been bumped.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [enable, disposition], additionalProperties: false, properties: { enable: { type: boolean }, disposition: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ReconcileReport' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    cookieAuth: { type: apiKey, in: cookie, name: desk_session }
+    bearerAuth: { type: http, scheme: bearer }
+  parameters:
+    AccountId: { name: accountId, in: path, required: true, schema: { type: string, format: uuid } }
+    MandateId: { name: mandateId, in: path, required: true, schema: { type: string, format: uuid } }
+    RunId: { name: runId, in: path, required: true, schema: { type: string, format: uuid } }
+    DecisionId: { name: decisionId, in: path, required: true, schema: { type: string, format: uuid } }
+    StrategyVersionId: { name: strategyVersionId, in: path, required: true, schema: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' } }
+    ProfileId: { name: profileId, in: path, required: true, schema: { type: string, pattern: '^(paper|live)\.[a-z_]+$' } }
+    ConnectionId: { name: connectionId, in: path, required: true, schema: { type: string, format: uuid } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string, minLength: 8, maxLength: 200 } }
+    IdempotencyKeyRequired: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 200 } }
+    IfMatch: { name: If-Match, in: header, required: true, schema: { type: string } }
+    Cursor: { name: cursor, in: query, required: false, schema: { type: string } }
+    Limit: { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    BookEnvironment: { name: environment, in: query, required: false, description: 'Book of the request; when omitted, the API process mode (DESK_MODE, paper by default). 404 NOT_FOUND when the run belongs to the other book (no cross-mode leakage).', schema: { $ref: '../schemas/defs.v1.json#/$defs/Environment' } }
+    ProfileEnvironment: { name: environment, in: query, required: false, description: 'Model profiles stay per environment (ProfileId ^(paper|live)\.).', schema: { $ref: '../schemas/defs.v1.json#/$defs/Environment', default: paper } }
+  responses:
+    Error:
+      description: Error
+      headers: { X-Correlation-Id: { schema: { type: string, format: uuid } } }
+      content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } }
+
+  schemas:
+    Decimal: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+    Health:
+      type: object
+      required: [status, ready, schema_version]
+      properties:
+        status: { const: ok }
+        ready: { type: boolean, description: 'Migrations applied and DB reachable.' }
+        schema_version: { type: integer }
+    Me:
+      type: object
+      required: [user, workspace_name, scopes, accounts]
+      properties:
+        user: { type: object, required: [user_id, display_name, initials, role], properties: { user_id: { type: string, format: uuid }, display_name: { type: string }, initials: { type: string }, role: { type: string } } }
+        tenant_id: { type: string, format: uuid }
+        workspace_name: { type: string }
+        scopes: { type: array, items: { type: string, enum: ['mandate:write', 'mandate:activate', 'research:run', 'research:read', 'trace:read', 'trade:approve', 'risk:pause', 'risk:cancel', 'risk:flatten', 'performance:read', 'models:write', 'models:test', 'strategy:evaluate', 'connection:read', 'connection:write', 'workspace:write', 'admin:operate', 'dev:clock', 'live:unlock'] } }
+        accounts:
+          type: array
+          items:
+            type: object
+            required: [account_id, environment, display_name, enabled]
+            properties:
+              account_id: { type: string, format: uuid }
+              environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+              display_name: { type: string }
+              enabled: { type: boolean, description: 'Live-entry flag (desk.account.entry_enabled). Paper accounts are always true; a live account is true only after unlock and while live access is ready. Never a readability flag.' }
+              readable: { type: boolean, description: 'True for every account the user can see, including a locked live account. The UI reads summary, orders, receipts, runs, mandates and performance of any readable account.' }
+              disabled_reason: { type: [string, 'null'] }
+    Preferences:
+      type: object
+      required: [workspace_name, timezone, density, show_exposure_alerts, watchlist]
+      additionalProperties: false
+      properties:
+        workspace_name: { type: string, minLength: 1, maxLength: 50 }
+        timezone: { type: string, enum: ['UTC', 'America/New_York', 'Europe/London', 'Asia/Kolkata'] }
+        density: { type: string, enum: [Comfortable, Compact] }
+        show_exposure_alerts: { type: boolean }
+        watchlist: { type: array, items: { type: string, description: 'Symbol, e.g. KITE' } }
+        theme: { type: string, enum: [light, dark], description: "Ennead theme, default 'light'. Always present in responses; a PUT body without it keeps the stored value (desk.workspace_preferences.theme). No schema default on purpose, so generated types keep it optional in the PUT body." }
+    ActivityItem:
+      type: object
+      required: [time, kind, message]
+      properties:
+        time: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        kind: { type: string, enum: [Workspace, Research, Execution, 'Paper trace', Risk, Harness, Provider, Broker, Live, 'Live trace'], description: "'Live' = live-access and live risk actions (unlock, revoke, limits, guards); 'Live trace' = live-book trade trace lines (the live counterpart of 'Paper trace')." }
+        message: { type: string }
+    ActivityPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ActivityItem' } }
+        next_cursor: { type: [string, 'null'] }
+        total: { type: integer, minimum: 0, description: 'Count of every activity row of the tenant (Settings "Workspace events").' }
+    AccountSummary:
+      type: object
+      required: [account_id, environment, currency, equity, cash, reserved, available, net_trade_contribution, closed_trades, open_shares, active_mandates, configured_mandates, session_label, market_session, data_age_ms, pending_approvals, connection_health, partial_fill_unprotected, watermark]
+      properties:
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        currency: { $ref: '../schemas/defs.v1.json#/$defs/Currency' }
+        equity: { $ref: '#/components/schemas/Decimal', description: 'cash + sum(open shares * mark close at run clock bar)' }
+        cash: { $ref: '#/components/schemas/Decimal', description: 'Ledger cash:broker:trade_date (= available + reserved).' }
+        reserved: { $ref: '#/components/schemas/Decimal' }
+        available: { $ref: '#/components/schemas/Decimal' }
+        net_trade_contribution: { $ref: '#/components/schemas/Decimal' }
+        closed_trades: { type: integer }
+        open_shares: { type: integer }
+        active_mandates: { type: integer }
+        configured_mandates: { type: integer }
+        session_label: { type: string, examples: ['Friday, November 20, 2026 · Synthetic market session'] }
+        market_session: { type: string, enum: [regular, closed, synthetic] }
+        data_age_ms: { type: integer }
+        pending_approvals: { type: integer }
+        connection_health: { type: string, enum: [ok, degraded, disconnected] }
+        partial_fill_unprotected: { type: boolean, description: 'True when any run is in Partial fill (prototype desk notice).' }
+        watermark: { type: integer, description: 'Projection watermark (max trace seq folded into this view).' }
+        daily_loss:
+          type: [object, 'null']
+          description: Daily-loss headroom summed over active mandates; null when there is none.
+          required: [used, limit, headroom, latched]
+          additionalProperties: false
+          properties:
+            used: { $ref: '#/components/schemas/Decimal' }
+            limit: { $ref: '#/components/schemas/Decimal' }
+            headroom: { $ref: '#/components/schemas/Decimal' }
+            latched: { type: boolean }
+            reset_label: { type: [string, 'null'], examples: ['00:00 ET'], description: 'When the loss day turns over, in desk time (midnight New York time).' }
+        clock_now: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: "Clock chip time: the newest run's clock.now (sim time for fixture runs), else wall-clock now; null when the account has no clock to show." }
+        market_valuation:
+          type: object
+          description: "FIX-MKT2. Present only when the account holds or held positions from Market runs. Open Market lots in `equity` are valued at the newest fresh market mark (quote bid, closed bar close or trade within the connection's max quote age) or, with none, at cost; `net_trade_contribution` counts final trade receipts only."
+          required: [open_lots, marked_lots, at_cost_lots, trades_without_final_receipt]
+          additionalProperties: false
+          properties:
+            open_lots: { type: integer, minimum: 0 }
+            marked_lots: { type: integer, minimum: 0, description: 'Open Market lots valued at a fresh market mark.' }
+            at_cost_lots: { type: integer, minimum: 0, description: 'Open Market lots carried at cost because no fresh mark exists.' }
+            trades_without_final_receipt: { type: integer, minimum: 0, description: 'Market trades not yet in net_trade_contribution.' }
+    EquityHistory:
+      type: object
+      required: [range, currency, illustrative, points, axis_labels, end, anchor]
+      properties:
+        range: { type: string, enum: ['1W', '1M', '3M'] }
+        currency: { $ref: '../schemas/defs.v1.json#/$defs/Currency' }
+        illustrative: { type: boolean, description: 'False for a series computed from the ledger. True only for a made-up demonstration series (web mocks).' }
+        end: { $ref: '#/components/schemas/Decimal' }
+        points: { type: array, items: { $ref: '#/components/schemas/Decimal' } }
+        axis_labels: { type: array, minItems: 3, maxItems: 3, items: { type: string } }
+        dates: { type: array, items: { type: string, format: date }, description: 'Calendar date (YYYY-MM-DD) of each point; same length as points.' }
+        changes: { type: array, items: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$' }, description: 'Per-day change, 2 dp half-even: points[i] - points[i-1]; changes[0] = points[0] - opening cash.' }
+        anchor:
+          type: object
+          description: The change from the pinned point (the anchor query; index 0 without it) to `end`, and from it to every point (the UI shows these and never subtracts money).
+          required: [index, date, change, change_pct, changes, change_pcts]
+          additionalProperties: false
+          properties:
+            index: { type: integer, minimum: 0 }
+            date: { type: string, format: date }
+            change: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'end - points[index], 2 dp half-even.' }
+            change_pct: { type: string, pattern: '^-?(0|[1-9][0-9]*)\.[0-9]{2}$', description: 'change / points[index] * 100, 2 dp half-even.' }
+            changes: { type: array, items: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$' }, description: 'Per point: points[i] - points[index], 2 dp half-even (same length as points).' }
+            change_pcts: { type: array, items: { type: string, pattern: '^-?(0|[1-9][0-9]*)\.[0-9]{2}$' }, description: 'Per point: changes[i] / points[index] * 100, 2 dp half-even.' }
+    MandatePolicy:
+      type: object
+      description: Chapter-7 controls beyond the prototype's eight fields. Defaults apply when omitted. Rendered in the additive 'Advanced risk controls' details section.
+      additionalProperties: false
+      properties:
+        settlement_currency: { $ref: '../schemas/defs.v1.json#/$defs/Currency', default: USD }
+        fee_buffer: { $ref: '#/components/schemas/Decimal', default: '1.00' }
+        max_active_positions: { type: integer, minimum: 1, default: 1 }
+        allowed_symbols: { type: array, items: { type: string }, default: [KITE, ORLN, VLTA, MRDN] }
+        stop_type: { type: string, enum: [native_stop, native_bracket], default: native_stop }
+        trigger_reference: { type: string, enum: [last_trade, bid], default: last_trade }
+        protective_limit_offset: { $ref: '#/components/schemas/Decimal', default: '0.00' }
+        trailing_distance: { $ref: '#/components/schemas/Decimal', default: '0.00' }
+        max_gross_exposure: { $ref: '#/components/schemas/Decimal', default: '2050.00' }
+        max_issuer_concentration_pct: { $ref: '#/components/schemas/Decimal', default: '100' }
+        overnight_exposure: { type: boolean, default: false }
+        leverage_cap: { $ref: '#/components/schemas/Decimal', default: '1' }
+        drawdown_limit: { $ref: '#/components/schemas/Decimal', default: '200.00' }
+        consecutive_loss_cooldown: { type: integer, default: 3 }
+        max_spread_bp: { $ref: '#/components/schemas/Decimal', default: '15' }
+        max_participation_pct: { $ref: '#/components/schemas/Decimal', default: '5' }
+        max_slippage_bp: { $ref: '#/components/schemas/Decimal', default: '20' }
+        max_quote_age_ms: { type: integer, default: 5000 }
+        trading_window: { type: object, properties: { start_et: { type: string, default: '09:35' }, end_et: { type: string, default: '15:45' } } }
+        allowed_order_types: { type: array, items: { type: string }, default: [limit, stop, market] }
+        max_orders_per_day: { type: integer, default: 10 }
+        per_call_model_cap: { $ref: '#/components/schemas/Decimal', default: '0.40' }
+        per_run_model_cap: { $ref: '#/components/schemas/Decimal', default: '1.00' }
+        authority_expires_at: { type: [string, 'null'], format: date-time, default: null }
+        loss_reset: { type: string, enum: [session], default: session }
+    MandateInput:
+      description: "Prototype form fields. Cross-field rule (422, message 'Check name and limits. Planned loss must fit stress and daily ceilings, and stress must fit capital.'): planned_loss <= stress_limit, planned_loss <= daily_loss, stress_limit <= capital, all > 0, name 1..72 chars."
+      unevaluatedProperties: false
+      allOf:
+        - { $ref: '#/components/schemas/MandateFields' }
+    MandateFields:
+      type: object
+      description: Members shared by MandateInput, the patch body and Mandate. Open on purpose; each user closes its own composite.
+      required: [name, capital, planned_loss, stress_limit, daily_loss, daily_model_budget, strategy, authority]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 72 }
+        capital: { $ref: '#/components/schemas/Decimal' }
+        planned_loss: { $ref: '#/components/schemas/Decimal' }
+        stress_limit: { $ref: '#/components/schemas/Decimal' }
+        daily_loss: { $ref: '#/components/schemas/Decimal' }
+        daily_model_budget: { $ref: '#/components/schemas/Decimal' }
+        strategy: { type: string, enum: ['Event continuation', 'Range breakout', 'Trend following'], description: 'Maps to event-continuation@3 | range-breakout@2 | trend-following@4.' }
+        authority: { $ref: '../schemas/defs.v1.json#/$defs/Authority' }
+        policy: { $ref: '#/components/schemas/MandatePolicy' }
+    Mandate:
+      unevaluatedProperties: false
+      allOf:
+        - { $ref: '#/components/schemas/MandateFields' }
+        - type: object
+          required: [mandate_id, account_id, environment, revision, active_revision, status, paused, policy, policy_digest, strategy_version_ids, preview]
+          properties:
+            mandate_id: { type: string, format: uuid }
+            account_id: { type: string, format: uuid }
+            environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+            revision: { type: integer }
+            active_revision: { type: [integer, 'null'] }
+            status: { type: string, enum: [draft, active] }
+            paused: { type: boolean }
+            policy_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+            strategy_version_ids: { type: array, items: { type: string } }
+            runnable_fixtures: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/FixtureId' }, description: "Ennead_8. Fixtures whose primary pair this mandate's pinned strategies may run (domain::policy::fixture_strategies_for: a pinned version may run an older version of the same strategy, never a newer one). A @3 mandate lists earnings-session and wide-spread-session; a @5 mandate lists all three. Optional (absent on older servers)." }
+            allocation: { type: object, properties: { available: { $ref: '#/components/schemas/Decimal' }, reserved: { $ref: '#/components/schemas/Decimal' } } }
+            preview:
+              type: object
+              description: Spec ch.7 preview text (additive notice in the mandate dialog).
+              required: [freeze_event, reset, can_exceed_planned_loss]
+              properties:
+                freeze_event: { type: string, examples: ['New entries freeze when realized plus marked loss for the session reaches $100.00 or the account is paused.'] }
+                reset: { type: string, examples: ['Loss limits reset at the next regular session open (09:30 ET).'] }
+                can_exceed_planned_loss: { type: string, examples: ['A gap through the $49.50 stop can fill below it; the modeled gap scenario loses $46.60.'] }
+    LossBreaker: { type: string, enum: [daily_loss, drawdown, consecutive_losses] }
+    LossResetRequest:
+      type: object
+      required: [breakers]
+      additionalProperties: false
+      properties:
+        breakers: { type: array, minItems: 1, items: { $ref: '#/components/schemas/LossBreaker' } }
+        reason: { type: string, minLength: 1, maxLength: 200, default: 'User request' }
+    LossReset:
+      type: object
+      required: [mandate_id, breakers, latched, reset_at, reset_by]
+      additionalProperties: false
+      properties:
+        mandate_id: { type: string, format: uuid }
+        breakers: { type: array, items: { $ref: '#/components/schemas/LossBreaker' }, description: The breakers this reset named. }
+        latched: { type: array, items: { $ref: '#/components/schemas/LossBreaker' }, description: Every breaker latched after the reset. }
+        reset_at: { type: string, format: date-time }
+        reset_by: { type: string, format: uuid }
+    StartRunRequest:
+      type: object
+      description: "A fixture run (run_source absent or fixture) needs `fixture`; a market run needs `symbol` and has no fixture."
+      additionalProperties: false
+      if: { properties: { run_source: { const: market } }, required: [run_source] }
+      then: { required: [symbol] }
+      else: { required: [fixture] }
+      properties:
+        run_source: { type: string, enum: [fixture, market], description: "Default fixture. fixture = a recorded session (simulated clock); market = real quotes for `symbol` from the account's market-data ingest (wall clock). Only market runs can ever route live." }
+        symbol: { type: string, pattern: '^[A-Z][A-Z0-9.]{0,9}$', description: "Market runs: a symbol in the connection's market universe." }
+        fixture: { $ref: '../schemas/defs.v1.json#/$defs/FixtureId', description: "Fixture runs (required): UI 'Market snapshot' select: Earnings session -> earnings-session-t2 when the selected mandate's runnable_fixtures lists it, else earnings-session; Wide-spread session -> wide-spread-session. The server never substitutes a fixture: a fixture whose strategy set the mandate cannot run is refused by the gates (STRATEGY_NOT_APPROVED). Ignored by a market run." }
+        variant: { $ref: '../schemas/defs.v1.json#/$defs/RunVariant', default: full_team }
+        pace_mode: { type: string, enum: [stream, instant, seed], default: stream }
+        trigger: { type: string, default: manual }
+        seed: { type: integer, default: 42 }
+    Run:
+      type: object
+      required: [run_id, display_id, account_id, environment, mandate_id, mandate_revision, status, variant, fixture, created_at, decision_id, reason, profile_pins]
+      properties:
+        run_id: { type: string, format: uuid }
+        display_id: { type: string, examples: [R-1042] }
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        mandate_id: { type: string, format: uuid }
+        mandate_revision: { type: integer }
+        mandate_name: { type: string }
+        mandate_authority: { $ref: '../schemas/defs.v1.json#/$defs/Authority' }
+        status: { $ref: '../schemas/defs.v1.json#/$defs/RunStatus' }
+        variant: { $ref: '../schemas/defs.v1.json#/$defs/RunVariant' }
+        fixture:
+          description: "Null for a market run (0015): it has no fixture session."
+          anyOf:
+            - { $ref: '../schemas/defs.v1.json#/$defs/FixtureId' }
+            - { type: 'null' }
+        run_source: { type: string, enum: [fixture, market], description: "Present for a market run (getRun, listRuns and the startRun response); absent means fixture." }
+        market_symbol: { type: string, description: "Market runs: the real symbol traded." }
+        created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        decision_id: { type: [string, 'null'], format: uuid }
+        reason: { type: [string, 'null'] }
+        shares_held: { type: integer }
+        profile_pins: { type: array, items: { $ref: '#/components/schemas/ProfilePin' } }
+    ProfilePin:
+      type: object
+      required: [role, profile_id, revision, provider_type, model]
+      properties:
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }
+        profile_id: { type: string }
+        revision: { type: integer }
+        provider_type: { type: string }
+        model: { type: string }
+        tools: { type: array, items: { type: string } }
+    RunClock:
+      type: object
+      required: [clock_kind, bar, last_bar, session_start, pace_mode, pace_ms, speed, paused, awaiting, terminal, now]
+      properties:
+        clock_kind: { type: string, enum: [simulated, wall] }
+        bar: { type: integer, minimum: 0, maximum: 389, description: '0..23 on simulated clocks; 0..389 (minute of the regular session) on wall clocks.' }
+        last_bar: { type: integer }
+        session_start: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        now: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp', description: 'session_start + bar minutes for simulated clocks.' }
+        pace_mode: { type: string, enum: [stream, instant, seed] }
+        pace_ms: { type: integer }
+        speed: { type: integer, enum: [1, 2, 4] }
+        paused: { type: boolean }
+        awaiting: { type: [string, 'null'], enum: [decision, approval, null] }
+        terminal: { type: boolean }
+    Bar:
+      type: object
+      required: [bar, open, high, low, close]
+      properties:
+        bar: { type: integer }
+        open: { $ref: '#/components/schemas/Decimal' }
+        high: { $ref: '#/components/schemas/Decimal' }
+        low: { $ref: '#/components/schemas/Decimal' }
+        close: { $ref: '#/components/schemas/Decimal' }
+    RoleState:
+      type: object
+      description: Evidence-inspector row data for one role (prototype agentAudit).
+      required: [index, role, name, duty, phase, swimlane_state, one_line, source, profile_revision, model, tool_count, tools, input_tokens, output_tokens, cost, usage_source]
+      properties:
+        index: { type: integer, minimum: 0, maximum: 8 }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }
+        name: { type: string }
+        duty: { type: string }
+        phase: { type: string, enum: [Complete, Monitoring, Waiting, Skipped], description: 'Prototype phase pill.' }
+        swimlane_state: { type: string, enum: [queued, reading, evaluating, waiting, complete, blocked, expired] }
+        one_line: { type: string, description: 'Prototype traceInfo[i] when Complete.' }
+        source: { type: string, examples: ['Fixture E-14'] }
+        profile_revision: { type: integer }
+        model: { type: string }
+        tool_count: { type: integer }
+        tools: { type: array, items: { type: string } }
+        input_tokens: { type: [integer, 'null'], description: 'null => UI shows Pending' }
+        output_tokens: { type: [integer, 'null'] }
+        cost: { type: [string, 'null'], description: 'Decimal; null => Pending (never $0.00 for missing usage)' }
+        usage_source: { type: string, examples: ['Illustrative fixture'] }
+        wall_ms: { type: [integer, 'null'] }
+        model_latency_ms: { type: [integer, 'null'] }
+    RunSnapshot:
+      type: object
+      required: [run, clock, session_label, instrument, bars, events, role_states, last_seq, decision, spend, waiting_for, live_authority]
+      properties:
+        run: { $ref: '#/components/schemas/Run' }
+        clock: { $ref: '#/components/schemas/RunClock' }
+        session_label: { type: string }
+        instrument: { type: object, required: [instrument_id, symbol, name, horizon], properties: { instrument_id: { type: string }, symbol: { type: string }, name: { type: string }, horizon: { type: string } } }
+        bars: { type: array, description: 'All 24 bars of the session (the UI reveals bars <= clock.bar).', items: { $ref: '#/components/schemas/Bar' } }
+        events: { type: array, description: 'Every event visible at clock.bar, seq ascending (tape and non-tape).', items: { $ref: '../schemas/event-envelope.v1.json' } }
+        role_states: { type: array, minItems: 9, maxItems: 9, items: { $ref: '#/components/schemas/RoleState' } }
+        last_seq: { type: integer }
+        decision: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decision' } ] }
+        spend: { type: object, required: [settled, pending_attempts, currency], properties: { settled: { $ref: '#/components/schemas/Decimal' }, pending_attempts: { type: integer }, currency: { $ref: '../schemas/defs.v1.json#/$defs/Currency' } } }
+        waiting_for: { type: [string, 'null'], examples: ['Your approval', 'Entry fill', null] }
+        run_source: { type: string, enum: [fixture, market], description: 'Where the run takes its prices from, as persisted at run start.' }
+        live_authority: { type: boolean, description: 'True only for a live run whose account live access is ready (GET /v1/live-access live_ready) at read time. Always false for paper runs and for fixture-derived runs.' }
+        position: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/RunPosition' } ] }
+        crew: { type: array, maxItems: 9, items: { $ref: '#/components/schemas/CrewMember' }, description: 'Per-role state at clock.bar, roles 0..8 in order.' }
+        lanes: { type: array, items: { $ref: '#/components/schemas/RoomLane' }, description: "'Who is doing what': roles 0..8, then -1 (gateway), then -2 (You). Empty when the run has no bar-aligned role timings." }
+        phases: { type: array, items: { $ref: '#/components/schemas/RoomPhase' }, description: 'Phases in order: started ones (started=true, with bars) then the planned ones the run state still implies (started=false). Once the proposal exists a planned phase carries the bars the plan gives it (Decide ends at the decision expiry; Enter = the expiry bar + 1 + exit_policy.review_after_entry_bars; Manage until exit_policy.time_stop_bar; Exit = the time stop bar), each starting no earlier than the end of the phase before it (clock.bar + 1 for an open one), at least one bar long and ending by the last session bar + 1. Before the proposal planned phases have null bars. Golden values: test-vectors/room.json phases_planned.' }
+        plan_by_bar: { type: array, items: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/TradePlan' } ] }, description: '`plan` as it stood at every session bar (length = bars length): the projection of the events and fills up to that bar with the clock at that bar. null before the proposal bar and after clock.bar (never future values). plan_by_bar[clock.bar] = plan. For scrub/replay: the plan in force at bar k is plan_by_bar[k].' }
+        proposal_extras: { $ref: '#/components/schemas/ProposalExtras' }
+        votes: { type: array, items: { $ref: '#/components/schemas/RoomVote' }, description: 'Stances on the proposal; empty before the proposal exists.' }
+        dissents: { type: array, items: { $ref: '#/components/schemas/RoomDissent' }, description: 'In trace order (oldest first).' }
+        plan: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/TradePlan' } ] }
+        quote: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/RunQuote' } ] }
+        quote_by_bar: { type: array, items: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/RunQuote' } ] }, description: '`quote` at every session bar (length = bars length); null after clock.bar (never future values). For scrub/replay.' }
+        position_by_bar: { type: array, items: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/PositionAtBar' } ] }, description: 'Shares held and their average entry at every session bar; null after clock.bar.' }
+        trade: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/TradeEntry' } ], description: "The run's entry (average price and bought quantity), kept once the position is flat; null before the first entry fill." }
+        market_pnl: { type: [string, 'null'], pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Mark-to-market of the run at clock.bar, 2 dp half-even: sum over unique fills of (sell proceeds - buy cost - broker fee) + held_qty * close(clock.bar). Fees in. null before the first fill. Equals receipt broker_cash_change once flat.' }
+        pnl_by_bar: { type: array, items: { type: [string, 'null'], pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$' }, description: 'market_pnl at every session bar (length = bars length, 24 for fixtures); null before the first fill and after clock.bar (never future values). pnl_by_bar[clock.bar] = market_pnl. For scrub/replay.' }
+        spend_by_bar: { type: array, items: { type: [string, 'null'], pattern: '^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$' }, description: 'Settled model spend (spend.settled convention: direct role usage, no allocations) at every session bar; null after clock.bar. spend_by_bar[clock.bar] = spend.settled.' }
+        transcript: { type: array, items: { $ref: '#/components/schemas/TranscriptRow' }, description: "Room transcript in the Ennead vocabulary (TapeKind Plan/Dissent/Asked/Answered, role -2 = You), seq ascending, rows visible at clock.bar. Projected from the trace events." }
+        market: { $ref: '#/components/schemas/MarketRunView' }
+        rationale_seqs: { type: array, items: { type: integer, minimum: 0 }, description: "Ennead_8. The trace events behind the proposal, seq ascending: fixture runs list the research events of roles 1-4 up to the proposal; Market runs list the News analyst event and the strategy.selected event. Empty before the proposal." }
+        thoughts: { type: array, items: { $ref: '#/components/schemas/RoomThought' }, description: 'Ennead_8. One per research role event (its summary), plus no_model_call reasons on Market runs; visible at clock.bar, after the path cuts (declined, flattened, cancelled, abstained, auto).' }
+        handoffs: { type: array, items: { $ref: '#/components/schemas/RoomHandoff' }, description: 'Ennead_8. Who handed what to whom: research causes (parent_event_ids), coordinator work plan, challenger->planner tension, and server events (approval, fills, exits, close) with roles -1/-2; visible at clock.bar, after the path cuts.' }
+        risk_now: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/RiskNow' } ], description: 'Ennead_8. Worst case for the open position on effective terms; null when flat.' }
+    RoomThought:
+      type: object
+      required: [seq, bar, role, text, origin, untrusted]
+      additionalProperties: false
+      properties:
+        seq: { type: integer, minimum: 0 }
+        bar: { type: integer, minimum: 0 }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        text: { type: string }
+        origin: { type: string, enum: [model, fixture, no_model_call, server] }
+        untrusted: { type: boolean, description: 'Model text: render as plain text only.' }
+    RoomHandoff:
+      type: object
+      required: [seq, bar, from, to, label, detail, tension, event_id]
+      additionalProperties: false
+      properties:
+        seq: { type: integer, minimum: 0 }
+        bar: { type: integer, minimum: 0 }
+        from: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        to: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        label: { type: string, examples: ['Sell the rest at target 2'] }
+        detail: { type: [string, 'null'] }
+        tension: { type: boolean, description: 'true for a challenger -> planner objection edge.' }
+        event_id: { type: string, format: uuid }
+    RiskNow:
+      type: object
+      required: [held_qty, avg_entry_price, protective_stop, gap_offset, gap_price, loss_at_stop, loss_at_gap, trailing_exit_close, final_target]
+      additionalProperties: false
+      properties:
+        held_qty: { type: integer, minimum: 1 }
+        avg_entry_price: { $ref: '#/components/schemas/Decimal' }
+        protective_stop: { $ref: '#/components/schemas/Decimal', description: 'Effective terms (the amended stop when the user changed the plan).' }
+        gap_offset: { $ref: '#/components/schemas/Decimal', description: "crew stop - proposal.stress_exit_price (fixture '0.60'), so a client can print '60 cents' without arithmetic." }
+        gap_price: { $ref: '#/components/schemas/Decimal', description: 'protective_stop - gap_offset.' }
+        loss_at_stop: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Signed: held_qty * (protective_stop - avg_entry_price).' }
+        loss_at_gap: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Signed: held_qty * (gap_price - avg_entry_price).' }
+        trailing_exit_close: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+        final_target: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'Effective Target 2; null when the policy has none.' }
+    MarketRunView:
+      type: object
+      description: "FIX-MKT2. Present only on a Market run's snapshot (run_source = market); a fixture run's snapshot never carries it. For a Market run `bars` holds bars 0..clock.bar only (one per minute since the open, a minute without a stored venue bar repeating the previous close) and every per-bar series has that length; `role_states[].one_line` comes from the run's own events and `usage_source` is 'No model call' for a role that made none; `live_authority` is live access readiness at read time for a live Market run."
+      required: [symbol, connection_id, session_date, open_at, close_at, last_bar, bars_from_venue, quote, mark, decision_expires_at, decision_seconds_left, scoring_source, data_label]
+      additionalProperties: false
+      properties:
+        symbol: { type: string }
+        connection_id: { type: [string, 'null'], format: uuid }
+        session_date: { type: string, format: date }
+        open_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        close_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        last_bar: { type: integer, minimum: 0, description: 'Bar index of the final minute of the session (389 on a full day).' }
+        bars_from_venue: { type: integer, minimum: 0, description: 'How many of `bars` are stored closed venue bars.' }
+        quote:
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [bid, ask, venue_ts, feed, freshness, age_ms, blocks_entry, indicative]
+              additionalProperties: false
+              properties:
+                bid: { $ref: '#/components/schemas/Decimal' }
+                ask: { $ref: '#/components/schemas/Decimal' }
+                venue_ts: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+                feed: { type: string, enum: [iex, sip, otc] }
+                freshness: { type: string, enum: [fresh, stale_data, no_market_data, clock_skew, symbol_not_allowed] }
+                age_ms: { type: [integer, 'null'] }
+                blocks_entry: { type: boolean, description: 'True when a new entry would be refused on this data (stale, or the newest quote is one-sided or crossed).' }
+                indicative: { type: boolean, description: 'True for an IEX quote (one exchange, not the national best bid and offer): an entry needs it at most the mandate max_quote_age_ms old.' }
+        mark:
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [price, source, observed_at]
+              additionalProperties: false
+              properties:
+                price: { $ref: '#/components/schemas/Decimal' }
+                source: { type: string, enum: [quote_bid, bar_close, trade] }
+                observed_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        decision_expires_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: "Wall-clock expiry of the run's decision." }
+        decision_seconds_left: { type: [integer, 'null'], minimum: 0 }
+        scoring_source: { type: [string, 'null'] }
+        data_label: { type: string }
+    PositionAtBar:
+      type: object
+      required: [shares, avg_entry_price]
+      additionalProperties: false
+      properties:
+        shares: { type: integer, minimum: 0 }
+        avg_entry_price: { type: [string, 'null'], pattern: '^(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Average price of the shares bought up to the bar, 2 dp half-even; null before a buy.' }
+    TradeEntry:
+      type: object
+      required: [entry_avg_price, entry_qty]
+      additionalProperties: false
+      properties:
+        entry_avg_price: { type: string, pattern: '^(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Weighted average price of the entry fills, 2 dp half-even.' }
+        entry_qty: { type: integer, minimum: 0, description: 'Shares bought.' }
+    RunPosition:
+      type: object
+      required: [held_qty, confirmed_protective_qty, desired_protective_qty, uncovered_qty]
+      properties:
+        held_qty: { type: integer }
+        confirmed_protective_qty: { type: integer }
+        desired_protective_qty: { type: integer }
+        uncovered_qty: { type: integer }
+        avg_entry_price: { type: [string, 'null'], pattern: '^(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: "Weighted average price of the run's unique entry fills, 2 dp half-even (receipt average_entry_price convention; unchanged by exits). null before the first entry fill." }
+    CrewMember:
+      type: object
+      required: [role, state]
+      additionalProperties: false
+      properties:
+        role: { type: integer, minimum: 0, maximum: 8 }
+        state: { type: string, enum: [queued, idle, think, tool, wait, answer, done], description: 'queued = not started; idle = started, nothing to do now; think/tool = inside a lane segment; wait = waiting for the user; answer = the user is answering; done = finished for this run.' }
+    RoomLane:
+      type: object
+      required: [role, name, segs, done_bar]
+      additionalProperties: false
+      properties:
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        name: { type: string, examples: [Coordinator, Gateway, You] }
+        segs: { type: array, items: { type: object, required: [start_bar, end_bar, kind], additionalProperties: false, properties: { start_bar: { type: integer, minimum: 0 }, end_bar: { type: [integer, 'null'], description: 'Exclusive; null while open.' }, kind: { type: string, enum: [think, tool, wait, answer] } } } }
+        done_bar: { type: [integer, 'null'], description: 'Bar from which the lane is done; null while active.' }
+    RoomPhase:
+      type: object
+      required: [name, start_bar, end_bar]
+      additionalProperties: false
+      properties:
+        name: { type: string, enum: [Research, Decide, Enter, Manage, Exit, Blocked] }
+        start_bar: { type: [integer, 'null'], minimum: 0, description: 'Planned start for a phase that has not started; null for a planned phase before the proposal.' }
+        end_bar: { type: [integer, 'null'], description: 'Exclusive; null while the phase is current; the planned end of a phase that has not started (null before the proposal).' }
+        started: { type: boolean, description: 'False for the planned phases the run state still implies (rendered as disabled buttons); the server always sends it (absent means true).' }
+    RoomVote:
+      type: object
+      required: [role, stance]
+      additionalProperties: false
+      properties:
+        role: { type: integer, minimum: 0, maximum: 8 }
+        stance: { type: string, enum: [support, dissent, standby] }
+    RoomDissent:
+      type: object
+      required: [role, severity, bar, on_plan, claim, answer]
+      additionalProperties: false
+      properties:
+        role: { type: integer, minimum: 0, maximum: 8 }
+        severity: { type: string, enum: [Low, Medium, High], description: 'From ChallengeOutput.severity: minor -> Low, material -> Medium, hard -> High (none, or no objections, is not a dissent).' }
+        bar: { type: integer, minimum: 0, maximum: 23 }
+        on_plan: { type: [string, 'null'], examples: [v1], description: "'v<revision>' of the plan in force at the objection's bar (v1 when raised before the first plan)." }
+        claim: { type: string, description: 'The objection claims, joined with a space.' }
+        topic: { type: [string, 'null'], examples: ['gap risk'], description: "Short lower-case topic from the first objection's type (gap_risk -> 'gap risk'); null when there is none." }
+        answer: { type: [string, 'null'], description: "Explanation of the next portfolio planner output after the objection; null when there is none." }
+        summary: { type: string, minLength: 1, description: "The challenger role output's own summary (the event envelope summary), for the vote line. Absent when the output has none." }
+    ProposalExtras:
+      type: object
+      additionalProperties: false
+      description: "Strategy card text the proposal itself does not carry (the proposal is digest-bound). Absent before the proposal and when no source exists."
+      properties:
+        rationale: { type: string, minLength: 1, description: "Why the chosen pair won: the session fixture's candidate copy (candidate_copy) of proposal.instrument_id. Absent when there is none." }
+        runner_up_note: { type: string, minLength: 1, description: "Why the runner-up lost: the session fixture's candidate copy of proposal.runner_up.instrument_id. Absent when there is none. Kept for compatibility; equals runner_up.note." }
+        chosen:
+          type: object
+          description: Ennead_8. The selected strategy, named from its manifest label (no client joins).
+          required: [name, strategy_version, score_bp]
+          additionalProperties: false
+          properties:
+            name: { type: string, examples: ['Event continuation v5'] }
+            strategy_version: { type: string }
+            score_bp: { $ref: '#/components/schemas/Decimal' }
+        runner_up:
+          description: Ennead_8. The runner-up pair; null when there is none.
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [name, symbol, strategy_version, score_bp, note]
+              additionalProperties: false
+              properties:
+                name: { type: string, examples: ['Range breakout v2'] }
+                symbol: { type: string, examples: [ORLN] }
+                strategy_version: { type: string }
+                score_bp: { $ref: '#/components/schemas/Decimal' }
+                note: { type: [string, 'null'], description: "Why it lost: the strategy-selector output's explanation when recorded (untrusted model text), else the session fixture's candidate_copy for its instrument, else null." }
+    TranscriptRow:
+      type: object
+      required: [seq, event_id, bar, role, kind, title, detail, qty, price]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        event_id: { type: string }
+        bar: { type: integer, minimum: 0, maximum: 23 }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        kind: { $ref: '../schemas/defs.v1.json#/$defs/TapeKind' }
+        title: { type: string }
+        detail: { type: string }
+        qty: { type: integer, description: 'Signed share delta for Buy/Sell rows, else 0.' }
+        price: { $ref: '#/components/schemas/Decimal' }
+    TradePlan:
+      type: object
+      required: [revision, levels, revisions, invalidations]
+      additionalProperties: false
+      properties:
+        revision: { type: integer, minimum: 1 }
+        time_limit_bar: { type: integer, minimum: 0, description: "The exit policy's time stop: the position is closed at this bar's close." }
+        time_limit_label: { type: string, examples: ['10:23 ET'], description: 'time_limit_bar in desk time.' }
+        levels: { type: array, items: { $ref: '#/components/schemas/PlanLevel' }, description: 'Price descending.' }
+        revisions: { type: array, items: { type: object, required: [revision, bar, text], additionalProperties: false, properties: { revision: { type: integer, minimum: 1 }, bar: { type: integer, minimum: 0, maximum: 23 }, text: { type: string } } } }
+        invalidations: { type: array, items: { type: string }, description: 'The thesis ends if ...' }
+    PlanLevel:
+      type: object
+      required: [kind, price, qty, pnl]
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [target2, target1, entry, stop, stop_raised, old_stop] }
+        price: { $ref: '#/components/schemas/Decimal', description: 'entry: proposal limit before any fill, else avg_entry_price.' }
+        qty: { type: integer, minimum: 0, description: 'entry: proposal quantity before any fill, else bought quantity.' }
+        from_bar: { type: integer, minimum: 0, description: 'First bar the level is on the plan: the proposal bar; for stop_raised and old_stop of revision 2 the bar of that revision.' }
+        pnl: { type: [string, 'null'], pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'Server money, 2 dp half-even, gross of fees. target1/target2/stop_raised: qty * (price - reference entry), reference = avg_entry_price once any entry fill exists, else the sizing expected entry (fixture instrument) or the limit. stop: -proposal.planned_loss. entry/old_stop: null. Golden values: test-vectors/room.json.' }
+        hit_bar: { type: [integer, 'null'], minimum: 0, description: 'Ennead_8. Emitted on target2 levels only (never on target1 or any other level): the bar of the close that triggered the final target; null until then.' }
+    RunQuote:
+      type: object
+      required: [last, change, change_pct]
+      additionalProperties: false
+      properties:
+        last: { $ref: '#/components/schemas/Decimal', description: 'Close of clock.bar.' }
+        change: { type: string, pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'last - open of bar 0 (session open), 2 dp.' }
+        change_pct: { type: string, pattern: '^-?(0|[1-9][0-9]*)\.[0-9]{2}$', description: 'change / open of bar 0 * 100, half-even to 2 dp.' }
+    Candidate:
+      type: object
+      required: [instrument_id, sym, name, strategy, strategy_version, v, score, edge, tail, state, why, candidate_rank, pairs]
+      description: Field names sym/name/strategy/v/score/edge/tail/state/why mirror the prototype candidate objects exactly.
+      properties:
+        instrument_id: { type: string }
+        sym: { type: string }
+        name: { type: string }
+        strategy: { type: string, description: 'Display name of the best pair strategy.' }
+        strategy_version: { type: string }
+        v: { type: integer }
+        score: { type: [string, 'null'], description: 'Decimal bp of best pair; null when excluded. UI renders Number(score).' }
+        edge: { type: [string, 'null'], description: 'Lower bound L (USD).' }
+        tail: { type: [string, 'null'], description: 'ES95 (USD).' }
+        ev_net: { type: [string, 'null'] }
+        state: { type: string, enum: [Eligible, Skipped] }
+        why: { type: string }
+        rejection_code: { type: [string, 'null'] }
+        candidate_rank: { type: integer }
+        valid_until: { type: [string, 'null'], examples: ['Until 10:15 ET'], description: 'Validity label computed on the server from the decision expiry (sim time for fixture runs) in the workspace timezone; null when the candidate has no decision.' }
+        horizon: { type: string, examples: ['Intraday fixture'] }
+        inputs: { type: object, description: 'Score inputs: lambda, reserved_capital, spread_bp, quote_age_ms, sample_size, effective_sample, as_of, units.' }
+        pairs: { type: array, description: 'All strategies evaluated for this instrument, pair_rank order.', items: { type: object, required: [strategy_version, strategy, score, state, rejection_code], properties: { strategy_version: { type: string }, strategy: { type: string }, score: { type: [string, 'null'] }, state: { type: string }, rejection_code: { type: [string, 'null'] }, edge: { type: [string, 'null'] }, tail: { type: [string, 'null'] }, note: { type: [string, 'null'], description: "Per-pair reason line ('Other strategies' rows); the gate message for a rejected pair, else null when there is no copy." } } } }
+    Opportunities:
+      type: object
+      required: [run_id, display_id, as_of, items, last_evaluation_at, next_trigger]
+      properties:
+        run_id: { type: [string, 'null'], format: uuid }
+        display_id: { type: [string, 'null'] }
+        as_of: { type: [string, 'null'] }
+        items: { type: array, items: { $ref: '#/components/schemas/Candidate' } }
+        last_evaluation_at: { type: [string, 'null'] }
+        next_trigger: { type: [string, 'null'], examples: ['Next scheduled bar close or a new issuer release'] }
+    Decision:
+      type: object
+      required: [decision_id, run_id, status, authority, proposal, proposal_digest, expires_at, gate_message, review]
+      properties:
+        decision_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending_approval, approved, auto_authorized, declined, expired, superseded, rejected] }
+        authority: { type: string, enum: [approval_required, mandate_authorized, research_only] }
+        proposal: { $ref: '../schemas/proposal.v1.json' }
+        proposal_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        expires_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        gate_message: { type: [string, 'null'], description: 'Current gate failure (re-evaluated at GET time) shown as a notice; when non-null the UI hides the approve button.' }
+        review:
+          type: object
+          description: Exact rows of the prototype 'Review paper proposal' dialog.
+          required: [headline, mandate_name, cash_reservation, planned_loss_allowance, stop_trigger, modeled_gap_loss, expected_model_cost]
+          properties:
+            headline: { type: string, examples: ['Buy 40 KITE · Limit $50.05'] }
+            mandate_name: { type: string }
+            cash_reservation: { $ref: '#/components/schemas/Decimal' }
+            planned_loss_allowance: { $ref: '#/components/schemas/Decimal', description: 'mandate planned_loss (prototype money(mandate.loss))' }
+            stop_trigger: { $ref: '#/components/schemas/Decimal' }
+            modeled_gap_loss: { $ref: '#/components/schemas/Decimal', description: 'Positive; UI renders −$46.60' }
+            expected_model_cost: { $ref: '#/components/schemas/Decimal' }
+        amendment:
+          description: Ennead_8. The user's plan change stored on approval (desk.decision_amendment); omitted when there is none.
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              required: [stop_trigger, target2, planned_loss, stress_exit_price, stress_loss, terms_digest, amended_at]
+              additionalProperties: false
+              properties:
+                stop_trigger: { $ref: '#/components/schemas/Decimal' }
+                target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+                planned_loss: { $ref: '#/components/schemas/Decimal' }
+                stress_exit_price: { $ref: '#/components/schemas/Decimal' }
+                stress_loss: { $ref: '#/components/schemas/Decimal' }
+                terms_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+                amended_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        effective:
+          type: object
+          description: Ennead_8. The terms in force; equal to the proposal unless there is an amendment. After approval review.stop_trigger / modeled_gap_loss follow these.
+          required: [stop_trigger, target2, planned_loss, stress_exit_price, stress_loss]
+          additionalProperties: false
+          properties:
+            stop_trigger: { $ref: '#/components/schemas/Decimal' }
+            target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+            planned_loss: { $ref: '#/components/schemas/Decimal' }
+            stress_exit_price: { $ref: '#/components/schemas/Decimal' }
+            stress_loss: { $ref: '#/components/schemas/Decimal' }
+    PlanBounds:
+      type: object
+      required: [min, max, step]
+      additionalProperties: false
+      properties:
+        min: { $ref: '#/components/schemas/Decimal' }
+        max: { $ref: '#/components/schemas/Decimal' }
+        step: { $ref: '#/components/schemas/Decimal' }
+    PlanIssue:
+      type: object
+      required: [code, role, blocking, gate, text]
+      additionalProperties: false
+      description: A deterministic Rust rule (never model text). Codes are separate from GateCode; evaluate_gates order and messages are unchanged.
+      properties:
+        code: { type: string, enum: [PLANNED_LOSS_OVER_LIMIT, DAILY_LOSS_OVER_LIMIT, STRESS_OVER_LIMIT, GATE, STOP_INSIDE_RECENT_RANGE, TARGET2_BELOW_MODEL, TARGET2_BEYOND_MODEL] }
+        role: { type: integer, minimum: 0, maximum: 8, description: 'The domain owner shown with the issue (6 planner, 5 challenger, 2 technical, 3 quant).' }
+        blocking: { type: boolean }
+        gate: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/GateCode' } ] }
+        text: { type: string }
+    PlanPoint:
+      type: object
+      required: [stop_trigger, target2, planned_loss, stress_exit_price, stress_loss, reward_target1, reward_target2, reward_rest, rest_kind, reward_total, risk_reward, risk_reward_label, issues, blocking, is_crew, terms_digest]
+      additionalProperties: false
+      description: "One grid point. q = proposal.quantity; entry_ref = the expected entry (or the limit) before any fill, the average fill price after. Golden values: test-vectors/plan-negotiation.json."
+      properties:
+        stop_trigger: { $ref: '#/components/schemas/Decimal' }
+        target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+        planned_loss: { $ref: '#/components/schemas/Decimal', description: 'proposal.planned_loss + q * (crew_stop - stop).' }
+        stress_exit_price: { $ref: '#/components/schemas/Decimal', description: 'stop - gap_offset, gap_offset = crew_stop - proposal.stress_exit_price.' }
+        stress_loss: { $ref: '#/components/schemas/Decimal', description: 'proposal.stress_loss + q * (crew_stop - stop).' }
+        reward_target1: { $ref: '#/components/schemas/Decimal', description: 'scale_qty * (t1 - entry_ref).' }
+        reward_target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: '(q - scale_qty) * (t2 - entry_ref); null without a final target.' }
+        reward_rest: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'reward_target2 when a Target 2 exists, else the trailing leg rest * (trail - entry_ref).' }
+        rest_kind: { type: string, enum: [target2, trailing_exit, none] }
+        reward_total: { $ref: '#/components/schemas/Decimal', description: 'reward_target1 + reward_rest.' }
+        risk_reward: { type: string, pattern: '^[0-9]+\.[0-9]$', description: 'reward_total / planned_loss, 1 dp half-even.' }
+        risk_reward_label: { type: string, examples: ['1.4 to 1', 'under 1 to 1'] }
+        issues: { type: array, items: { $ref: '#/components/schemas/PlanIssue' } }
+        blocking: { type: boolean }
+        is_crew: { type: boolean }
+        terms_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest', description: 'canonical_digest of {decision_id, proposal_digest, mandate_revision, stop_trigger, target2, planned_loss, stress_exit_price, stress_loss, issue codes}.' }
+    PlanOptions:
+      type: object
+      required: [decision_id, proposal_digest, mandate_revision, environment, editable, not_editable_reason, quantity, crew, bounds, points, computed_at]
+      additionalProperties: false
+      properties:
+        decision_id: { type: string, format: uuid }
+        proposal_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        mandate_revision: { type: integer }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        editable: { type: boolean, description: 'pending_approval, approval_required, and not expired on the run clock. Display only: T1 re-validates.' }
+        not_editable_reason: { type: [string, 'null'] }
+        quantity: { type: integer, minimum: 1, description: 'Fixed; moving a level never resizes.' }
+        crew: { $ref: '#/components/schemas/PlanPoint' }
+        bounds:
+          type: object
+          required: [stop, target2]
+          additionalProperties: false
+          properties:
+            stop: { $ref: '#/components/schemas/PlanBounds' }
+            target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/PlanBounds' } ], description: "null when the proposal's exit_policy has no final_target." }
+        points: { type: array, minItems: 1, items: { $ref: '#/components/schemas/PlanPoint' }, description: 'The full grid, stop ascending then target2 ascending (fixture: 13 stops x 8 targets = 104). One point per stop without a Target 2.' }
+        computed_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp', description: 'Informational only.' }
+    PlanOverride:
+      type: object
+      additionalProperties: false
+      required: [stop_trigger, terms_digest]
+      description: "Ennead_8. The selected grid point. The client always sends the point's target2 (even when it equals the crew target) and null only when bounds.target2 is null; terms_digest covers target2. A point equal to the crew point is treated as no override."
+      properties:
+        stop_trigger: { $ref: '#/components/schemas/Decimal' }
+        target2: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'null/absent = the crew target; must be null when bounds.target2 is null.' }
+        terms_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+    ApproveRequest:
+      type: object
+      required: [proposal_digest, account_id, environment, expires_at]
+      additionalProperties: false
+      properties:
+        proposal_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        expires_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        live_acknowledged:
+          type: boolean
+          default: false
+          description: |
+            The review dialog's "this order uses real money" acknowledgement (R1-13). A live approval without it is
+            422 VALIDATION 'Confirm that this order uses real money before approving a live entry.' before anything
+            else is checked. Ignored for paper.
+        plan_override: { $ref: '#/components/schemas/PlanOverride', description: 'Ennead_8. Optional; part of the idempotency request hash (same key, different override = 409 IDEMPOTENCY_CONFLICT).' }
+    Disposition:
+      type: object
+      required: [decision_id, disposition, run_status, replayed]
+      properties:
+        decision_id: { type: string, format: uuid }
+        disposition: { type: string, enum: [approved, declined, auto_authorized] }
+        run_status: { $ref: '../schemas/defs.v1.json#/$defs/RunStatus' }
+        intent_id: { type: [string, 'null'], format: uuid }
+        replayed: { type: boolean, description: 'true when this response repeats a prior disposition.' }
+    PauseResult:
+      type: object
+      required: [account_id, paused, pause_epoch, in_flight]
+      properties:
+        account_id: { type: string, format: uuid }
+        paused: { type: boolean }
+        pause_epoch: { type: integer }
+        in_flight: { type: integer, description: 'Intents submitting/acknowledged/partially filled/unknown at the moment of pause (cannot be recalled).' }
+    OrderSummary:
+      type: object
+      description: "A dispatch that the worker refuses before the venue records a local status on its attempt (not part of this view): local:preflight, local:held, local:live_disabled, local:gateway_unavailable, local:no_session, local:stale_market_data (a Market entry without fresh market data now)." 
+      required: [intent_id, kind, side, order_type, quantity, filled_qty, leaves_qty, state, limit_price, stop_price, broker_order_id, gateway, cancelable]
+      properties:
+        intent_id: { type: string, format: uuid }
+        kind: { type: string, enum: [entry, exit, protective, flatten] }
+        side: { type: string, enum: [buy, sell] }
+        order_type: { type: string, enum: [limit, market, stop] }
+        quantity: { type: integer }
+        filled_qty: { type: integer }
+        leaves_qty: { type: integer }
+        state: { $ref: '../schemas/defs.v1.json#/$defs/OrderState' }
+        limit_price: { type: [string, 'null'] }
+        stop_price: { type: [string, 'null'] }
+        broker_order_id: { type: [string, 'null'] }
+        gateway: { type: string }
+        cancelable: { type: boolean }
+        cancel_disposition: { type: [string, 'null'] }
+    OrderJournal:
+      type: object
+      required: [items, account, broker_read_at, open_breaks]
+      properties:
+        items:
+          type: array
+          description: One row per run that is active (Accepted, Partial fill, Open, Exiting) or Closed, newest first. Prototype columns Run / Instrument / Order state / Shares held.
+          items:
+            type: object
+            required: [run_id, display_id, instrument, status, shares_held, orders, protection, reservation]
+            properties:
+              run_id: { type: string, format: uuid }
+              display_id: { type: string }
+              instrument: { type: string, examples: [KITE] }
+              status: { $ref: '../schemas/defs.v1.json#/$defs/RunStatus' }
+              shares_held: { type: integer }
+              orders: { type: array, items: { $ref: '#/components/schemas/OrderSummary' } }
+              protection: { type: object, required: [confirmed_qty, desired_qty, uncovered_qty], properties: { confirmed_qty: { type: integer }, desired_qty: { type: integer }, uncovered_qty: { type: integer }, last_confirmed_at: { type: [string, 'null'] } } }
+              reservation: { type: object, required: [reserved, remaining, state], properties: { reserved: { $ref: '#/components/schemas/Decimal' }, remaining: { $ref: '#/components/schemas/Decimal' }, state: { type: string } } }
+              unknown_submissions: { type: integer }
+              avg_entry_price: { type: [string, 'null'], pattern: '^(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'As RunPosition.avg_entry_price.' }
+              mark_price: { type: [string, 'null'], description: 'Decimal; close at the run clock bar (or the newest broker mark); null when there is none.' }
+              market_pnl: { type: [string, 'null'], pattern: '^-?(0|[1-9][0-9]{0,15})\.[0-9]{2}$', description: 'As RunSnapshot.market_pnl (fees in); null before the first fill.' }
+        account: { type: object, required: [paused, pause_epoch, egress_enabled], properties: { paused: { type: boolean }, pause_epoch: { type: integer }, egress_enabled: { type: boolean } } }
+        broker_read_at: { type: [string, 'null'], description: 'Timestamp of the last broker read; shown when stale.' }
+        open_breaks: { type: integer }
+    FlattenPlan:
+      type: object
+      required: [plan_digest, account_id, lines, cancels, blocked_reasons]
+      properties:
+        plan_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        account_id: { type: string, format: uuid }
+        lines: { type: array, items: { type: object, required: [instrument_id, sell_qty, held_qty], properties: { instrument_id: { type: string }, sell_qty: { type: integer }, held_qty: { type: integer }, mandate_id: { type: string } } } }
+        cancels: { type: array, items: { type: string, format: uuid } }
+        blocked_reasons: { type: array, items: { type: string }, description: 'e.g. market closed, submission unknown, halted.' }
+        market_session: { type: string, enum: [regular, closed, synthetic], description: "The account's market session, as AccountSummary.market_session reports it." }
+        cancel_leaves: { type: array, description: 'Each order in cancels, in the same order, with the shares still working.', items: { type: object, required: [intent_id, leaves_qty, kind], additionalProperties: false, properties: { intent_id: { type: string, format: uuid }, leaves_qty: { type: integer, minimum: 0 }, kind: { type: string, enum: [entry, exit, protective, flatten, ''], description: "Order kind; '' when the order could not be read." } } } }
+        cancel_qty: { type: integer, minimum: 0, description: 'Shares of working entries the plan cancels: leaves_qty summed over the entry rows of cancel_leaves (protective stops it also cancels are not counted).' }
+        estimated_price: { type: [string, 'null'], description: "Decimal; the price the flatten dialog shows ('≈ $50.80'): the current mark (close at the run clock bar or newest broker mark) of the instrument sold; null when there is no line or no mark. An estimate, never a promise." }
+        status: { type: [object, 'null'], description: 'After execute: {sent, acknowledged, partially_executed, remaining_exposure}' }
+    ReceiptRow:
+      type: object
+      required: [run_id, display_id, status, broker_cash_change, net_contribution, receipt_status]
+      properties:
+        run_id: { type: string, format: uuid }
+        display_id: { type: string }
+        status: { type: string, enum: [Closed, Declined, Abstained] }
+        broker_cash_change: { type: [string, 'null'], description: 'Decimal; null renders —' }
+        net_contribution: { type: [string, 'null'] }
+        receipt_status: { type: string, enum: [provisional, final] }
+        trade_id: { type: [string, 'null'], format: uuid }
+    Performance:
+      type: object
+      required: [currency, closed_trades, gross_realized, broker_fees, model_charges, other_costs, net_contribution, by_strategy, unallocated_research, pending_cost_attempts]
+      properties:
+        currency: { $ref: '../schemas/defs.v1.json#/$defs/Currency' }
+        closed_trades: { type: integer }
+        gross_realized: { $ref: '#/components/schemas/Decimal' }
+        broker_fees: { $ref: '#/components/schemas/Decimal' }
+        model_charges: { $ref: '#/components/schemas/Decimal', description: 'Closed trades only (prototype).' }
+        other_costs: { $ref: '#/components/schemas/Decimal' }
+        net_contribution: { $ref: '#/components/schemas/Decimal' }
+        unallocated_research: { $ref: '#/components/schemas/Decimal', description: 'Abstentions/declines/no-trade model spend (overhead).' }
+        pending_cost_attempts: { type: integer }
+        by_strategy: { type: array, items: { type: object, required: [strategy_label, closed_trades, gross, other_costs, net], properties: { strategy_label: { type: string, examples: ['Event continuation v3'] }, closed_trades: { type: integer }, gross: { $ref: '#/components/schemas/Decimal' }, other_costs: { $ref: '#/components/schemas/Decimal' }, net: { $ref: '#/components/schemas/Decimal' }, broker_fees: { $ref: '#/components/schemas/Decimal', description: 'Broker fees of the closed trades of this strategy.' }, model_and_other: { $ref: '#/components/schemas/Decimal', description: 'Model charges plus other allocated costs of the closed trades (model + other_costs); net = gross - broker_fees - model_and_other. Earnings fixture: 0.84 + 0.16 = 1.00.' } } } }
+    StrategyVersion:
+      type: object
+      required: [strategy_version_id, name, version, status, horizon, content_digest, observed_score_bp, description, inputs, invalidation, validation, approved_brokers, requires_native_protection, capacity, lineage]
+      properties:
+        strategy_version_id: { type: string }
+        name: { type: string }
+        version: { type: integer }
+        status: { type: string }
+        horizon: { type: string, examples: [Intraday] }
+        content_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        observed_score_bp: { type: [string, 'null'], description: 'Score in the latest seeded run (prototype "Observed score").' }
+        instrument: { type: [string, 'null'], examples: [KITE] }
+        description: { type: string, description: 'Prototype c.why for the strategy card.' }
+        inputs: { type: string, examples: ['Point-in-time quotes and issuer events'] }
+        invalidation: { type: string, examples: ['Stale evidence or failed stress test'] }
+        validation: { type: string, examples: ['Illustrative fixed scenario'] }
+        known_failure: { type: [string, 'null'], description: "Strategy card 'Known failure' line from the strategy manifest; null when the manifest has none." }
+        approved_brokers: { type: array, items: { type: string } }
+        requires_native_protection: { type: boolean }
+        capacity: { type: object }
+        lineage: { type: array, items: { type: string } }
+    Evaluation:
+      type: object
+      required: [evaluation_id, dataset, capital, status, created_at, variants]
+      properties:
+        evaluation_id: { type: string, format: uuid }
+        dataset: { type: string, enum: ['Earnings session', 'Wide-spread session'] }
+        capital: { $ref: '#/components/schemas/Decimal' }
+        status: { type: string, enum: [running, complete, failed] }
+        created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        variants:
+          type: array
+          items:
+            type: object
+            required: [variant, label, net_result, trade_count, model_cost]
+            properties:
+              variant: { $ref: '../schemas/defs.v1.json#/$defs/RunVariant' }
+              label: { type: string, enum: [Baseline, News analyst, Full team] }
+              net_result: { type: [string, 'null'] }
+              trade_count: { type: [integer, 'null'] }
+              model_cost: { type: [string, 'null'] }
+              decision_delay_ms: { type: [integer, 'null'] }
+              skips: { type: [integer, 'null'] }
+              run_id: { type: string, format: uuid }
+    ProviderInput:
+      type: object
+      required: [name, type, endpoint, method, models]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 70 }
+        type: { type: string, enum: [OpenAI, Anthropic, Google, OpenRouter, Ollama, Groq, Custom], description: 'Prototype display names; stored as lowercase provider_type.' }
+        endpoint: { type: string, format: uri }
+        method: { type: string, enum: [fixture, session, vault, none] }
+        key: { type: string, description: 'Session-only demo key; held in API memory, never stored or echoed.' }
+        ref: { type: string, pattern: '^vault:.+' }
+        models: { type: string, description: 'Comma-separated model ids (prototype input).' }
+    Provider:
+      type: object
+      required: [id, name, type, endpoint, models, credential, credential_label, verified, assigned_roles]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        type: { type: string, enum: [OpenAI, Anthropic, Google, OpenRouter, Ollama, Groq, Custom] }
+        endpoint: { type: string }
+        models: { type: array, items: { type: string } }
+        credential: { type: string, description: "'fixture' | 'session' | 'none' | 'vault:...' (prototype p.credential)" }
+        credential_label: { type: string, enum: ['Built-in fixture', 'Session key loaded', 'Re-enter session key', 'None', 'Vault reference'] }
+        verified: { type: boolean }
+        assigned_roles: { type: integer }
+        disabled_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        disabled_reason: { type: [string, 'null'] }
+        last_check: { $ref: '#/components/schemas/ModelCheck' }
+    ModelCapabilities:
+      type: object
+      required: [provider_type, model, reasoning, max_output_tokens, supports_temperature, supports_structured_output, refreshed_at, source_revision]
+      properties:
+        provider_type: { type: string }
+        model: { type: string }
+        reasoning:
+          type: object
+          required: [kind, label, allowed_values]
+          properties:
+            kind: { type: string, enum: [effort, adaptive, tokens, toggle, none] }
+            label: { type: string, enum: ['Reasoning effort', 'Adaptive thinking effort', 'Thinking budget · tokens', 'Thinking mode', 'Reasoning control'] }
+            allowed_values: { type: array, items: { type: string } }
+            range: { type: [object, 'null'], properties: { min: { type: integer }, max: { type: integer } } }
+            help: { type: [string, 'null'], examples: ['No additional control in this fixture.'] }
+        max_output_tokens: { type: object, properties: { min: { type: integer }, max: { type: integer } } }
+        supports_temperature: { type: boolean }
+        supports_structured_output: { type: boolean }
+        disabled_controls: { type: array, items: { type: object, properties: { control: { type: string }, reason: { type: string } } } }
+        refreshed_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        source_revision: { type: string }
+    ProfileInput:
+      description: Field names mirror the prototype readProfile() object.
+      unevaluatedProperties: false
+      allOf:
+        - { $ref: '#/components/schemas/ProfileFields' }
+    ProfileFields:
+      type: object
+      description: Members shared by ProfileInput, the test body and the published and draft revisions. Open on purpose; each user closes its own composite.
+      required: [provider, model, reason, output, cap, day, timeout, prompt, fallback, tools, rounds, retries, context, memory]
+      properties:
+        provider: { type: string, format: uuid }
+        model: { type: string }
+        reason: { type: string, description: "'default' | low | medium | high | enabled | disabled | <tokens>" }
+        output: { type: integer, minimum: 64, maximum: 65536 }
+        cap: { $ref: '#/components/schemas/Decimal' }
+        day: { $ref: '#/components/schemas/Decimal' }
+        timeout: { type: integer, minimum: 1, maximum: 180 }
+        prompt: { type: string, minLength: 1, maxLength: 3500 }
+        fallback: { type: string, description: "'' or provider uuid" }
+        tools: { type: array, minItems: 1, items: { type: string } }
+        rounds: { type: integer, minimum: 1, maximum: 8 }
+        retries: { type: integer, minimum: 0, maximum: 4 }
+        context: { type: integer, minimum: 512, maximum: 262144 }
+        memory: { type: string, enum: ['Run evidence', 'Run and mandate', 'Run, mandate and approved episodes'] }
+    RoleProfile:
+      type: object
+      required: [profile_id, role, index, name, duty, allowed_tools, published, draft, draft_tested]
+      properties:
+        profile_id: { type: string, examples: [paper.challenger] }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }
+        index: { type: integer }
+        name: { type: string }
+        duty: { type: string }
+        allowed_tools: { type: array, items: { type: string } }
+        published: { unevaluatedProperties: false, allOf: [ { $ref: '#/components/schemas/ProfileFields' }, { type: object, required: [rev], properties: { rev: { type: integer }, digest: { type: string }, status: { type: string, enum: [published, revoked], description: 'Absent means published.' } } } ] }
+        draft: { oneOf: [ { type: 'null' }, { unevaluatedProperties: false, allOf: [ { $ref: '#/components/schemas/ProfileFields' }, { type: object, properties: { rev: { type: integer }, digest: { type: string } } } ] } ] }
+        draft_tested: { type: boolean }
+    ProfileTestResult:
+      type: object
+      required: [passed, draft_digest, checks, projected_max_cost, probe_cost]
+      properties:
+        passed: { type: boolean }
+        draft_digest: { type: string }
+        checks: { type: array, items: { type: object, required: [name, ok], properties: { name: { type: string, enum: [schema, route, tools, budget, fallback] }, ok: { type: boolean }, message: { type: string } } } }
+        projected_max_cost: { $ref: '#/components/schemas/Decimal' }
+        probe_cost: { $ref: '#/components/schemas/Decimal' }
+        check: { $ref: '#/components/schemas/ModelCheck' }
+    ModelCheck:
+      type: object
+      description: A provider probe or metered draft test run by the research worker.
+      required: [check_id, kind, status, cost_usd, detail, created_at, finished_at]
+      additionalProperties: false
+      properties:
+        check_id: { type: string, format: uuid }
+        kind: { type: string, enum: [provider_probe, profile_test] }
+        status: { type: string, enum: [queued, passed, failed] }
+        cost_usd: { $ref: '#/components/schemas/Decimal' }
+        detail: { type: object }
+        created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        finished_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+    ReconciliationBreak:
+      type: object
+      required: [break_id, account_id, kind, severity, status, details, disposition, created_at, resolved_at, resolved_by]
+      additionalProperties: false
+      properties:
+        break_id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        kind: { type: string, enum: [conflicting_execution, unknown_submission, cash_mismatch, position_mismatch, external_activity, uncovered_quantity, writer_conflict, schema_drift] }
+        severity: { type: string, enum: [info, warning, critical] }
+        status: { type: string, enum: [open, resolved] }
+        details: { type: object }
+        disposition: { type: [string, 'null'], description: "Operator dispositions are stored as '<disposition>: <reason>'." }
+        created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        resolved_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        resolved_by: { type: [string, 'null'], format: uuid }
+    ReconcileBreakSummary:
+      type: object
+      properties: { break_id: { type: string }, kind: { type: string }, severity: { type: string } }
+    StrategyApproveInput:
+      type: object
+      required: [confirm, content_digest]
+      additionalProperties: false
+      properties:
+        confirm: { type: string, pattern: '^APPROVE [a-z0-9-]+@[0-9]+$', description: "Exactly 'APPROVE <strategyVersionId>' of the path's version." }
+        content_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest', description: "Required: the digest the person reviewed (the version's content_digest as listed). 409 when it is not the version's digest now; an approval never means 'whatever is current'." }
+        note: { type: string, maxLength: 500 }
+    StrategyApprovalEvent:
+      type: object
+      required: [action, manifest_digest, actor_user_id, actor_name, note, occurred_at, current]
+      additionalProperties: false
+      properties:
+        action: { type: string, enum: [approve, withdraw] }
+        manifest_digest: { type: string, pattern: '^sha256:', description: The version's content_digest when the event was recorded. }
+        actor_user_id: { type: string, format: uuid }
+        actor_name: { type: [string, 'null'] }
+        note: { type: [string, 'null'] }
+        occurred_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        current: { type: boolean, description: manifest_digest is still the version's content_digest. }
+    StrategyApproval:
+      type: object
+      required: [strategy_version_id, name, version, semver, status, reviewer, content_digest, run_sources, manifest_approved, approval, live_eligible]
+      additionalProperties: false
+      properties:
+        strategy_version_id: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' }
+        name: { type: string }
+        version: { type: integer, minimum: 1 }
+        semver: { type: string }
+        status: { type: string, enum: [draft, backtest, holdout, shadow, forward_paper, canary, approved, quarantined] }
+        reviewer: { type: [string, 'null'], description: "Manifest reviewer; 'unreviewed' when nobody reviewed it." }
+        content_digest: { type: string, pattern: '^sha256:' }
+        run_sources: { type: array, items: { type: string, enum: [fixture, market] } }
+        manifest_approved: { type: boolean, description: The manifest itself is approved and reviewed. }
+        approval: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/StrategyApprovalEvent' } ], description: This workspace's latest approval event. }
+        live_eligible: { type: boolean, description: "Live entries of this version pass the strategy check (manifest_approved, or approval.action = approve and approval.current, and not quarantined)." }
+    StrategyApprovalList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/StrategyApproval' } }
+    ReasonInput:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    Connection:
+      type: object
+      required: [connection_id, name, broker, subtitle, status_label, execution_label, environment, draft]
+      properties:
+        connection_id: { type: string, format: uuid }
+        name: { type: string, enum: ['Local simulator', Alpaca, 'Robinhood MCP'] }
+        broker: { type: string, enum: [simulator, alpaca, robinhood_mcp] }
+        subtitle: { type: string, enum: ['Seeded offline execution', 'Paper and live API setup', 'Dedicated external-agent account'] }
+        status_label: { type: string, enum: ['Paper engine', 'Draft configured', 'Setup available', 'Paper tested'] }
+        execution_label: { type: string, enum: [Simulated, 'Design preview', 'Paper API'] }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        support_status: { type: string }
+        draft: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/ConnectionDraft' } ] }
+    ConnectionActivation:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 10, maxLength: 500 }
+    RoutingSwitch:
+      type: object
+      required: [account_id, connection_id, environment, gateway, changed]
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid }
+        connection_id: { type: string, format: uuid }
+        environment: { type: string, enum: [paper, live], description: 'activateConnection still switches paper accounts only (403 LIVE_DISABLED for live); live routing to alpaca_live comes only from POST /v1/live-access/unlock.' }
+        gateway: { type: string, enum: [simulator, alpaca_paper, alpaca_live], description: 'A GatewayKind (defs.v1.json); robinhood_mcp is never a routing target.' }
+        changed: { type: boolean, description: False when the account already routed there. }
+    ConnectionDraft:
+      type: object
+      required: [environment, alias, ref, endpoint]
+      additionalProperties: false
+      properties:
+        environment: { type: string, enum: [Paper, Live] }
+        alias: { type: string, minLength: 1 }
+        ref: { type: string, pattern: '^vault:.+' }
+        endpoint: { type: string, format: uri }
+    ConnectionTestResult:
+      type: object
+      required: [ok, checks, tested_at]
+      properties:
+        ok: { type: boolean }
+        tested_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        checks: { type: array, items: { type: object, required: [name, ok], properties: { name: { type: string }, ok: { type: boolean }, message: { type: string } } } }
+    HealthReport:
+      type: object
+      required: [schema_version, migrations_applied, fixtures, mode, gateway, time_skew_ms, feed, stream_lag_ms, model_routes, research_worker, account_worker, egress]
+      properties:
+        schema_version: { type: integer }
+        migrations_applied: { type: boolean }
+        fixtures: { type: array, items: { type: object, properties: { fixture: { type: string }, digest: { type: string }, ok: { type: boolean } } } }
+        mode: { type: string, enum: [paper, live], description: 'DESK_MODE of the process; both books are readable either way.' }
+        live_trading: { type: boolean, description: 'Operator flag DESK_LIVE_TRADING=enabled on this API process (condition (a)).' }
+        gateway: { type: object, properties: { kind: { type: string }, capabilities_ok: { type: boolean }, writer_epoch: { type: integer } } }
+        time_skew_ms: { type: integer }
+        feed: { type: object, properties: { kind: { const: fixture }, healthy: { type: boolean } } }
+        stream_lag_ms: { type: integer }
+        model_routes: { type: array, items: { type: object, properties: { provider: { type: string }, healthy: { type: boolean }, reason: { type: string } } } }
+        research_worker: { type: object, properties: { last_heartbeat_at: { type: [string, 'null'] }, healthy: { type: boolean } } }
+        account_worker: { type: object, properties: { last_heartbeat_at: { type: [string, 'null'] }, healthy: { type: boolean } } }
+        egress: { type: object, properties: { live: { type: string, enum: [disabled, enabled], description: "enabled only when the operator flag is on and some live account's live access is ready." }, paper_broker: { type: string } } }
+    ReconcileReport:
+      type: object
+      required: [account_id, balanced, cash_ledger, cash_account, unknown_submissions, open_breaks, egress_enabled, checked_at]
+      properties:
+        account_id: { type: string, format: uuid }
+        balanced: { type: boolean }
+        cash_ledger: { $ref: '#/components/schemas/Decimal' }
+        cash_account: { $ref: '#/components/schemas/Decimal' }
+        cash_broker: { type: [string, 'null'] }
+        unknown_submissions: { type: integer }
+        open_breaks: { type: array, items: { $ref: '#/components/schemas/ReconcileBreakSummary' } }
+        egress_enabled: { type: boolean }
+        checked_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    CancelWorkingResult:
+      type: object
+      required: [account_id, canceled, skipped]
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid }
+        canceled: { type: array, items: { $ref: '#/components/schemas/OrderSummary' }, description: 'Working entry orders now cancel_pending.' }
+        skipped: { type: array, items: { type: object, required: [intent_id, state, reason], additionalProperties: false, properties: { intent_id: { type: string, format: uuid }, state: { type: string }, reason: { type: string } } }, description: 'Working orders left alone (protective, exit, unknown submission, or already terminal).' }
+    GuardKey: { type: string, enum: [daily_loss, stale_data, agent_timeout, uncovered, authority_expiry], description: 'Member names of AccountGuards. In the live book stale_data, uncovered and authority_expiry cannot be switched off (test-vectors/live-access.json#guards.locked_live).' }
+    AccountGuards:
+      type: object
+      description: 'The five automatic guards (Guard screen). daily_loss = freeze entries at the daily-loss limit; stale_data = refuse entries on a stale quote; agent_timeout = abstain when a role times out; uncovered = pause entries while held shares lack confirmed protection; authority_expiry = stop entries when live authority expires.'
+      required: [daily_loss, stale_data, agent_timeout, uncovered, authority_expiry]
+      additionalProperties: false
+      properties:
+        daily_loss: { type: boolean, default: true }
+        stale_data: { type: boolean, default: true }
+        agent_timeout: { type: boolean, default: true }
+        uncovered: { type: boolean, default: true }
+        authority_expiry: { type: boolean, default: true }
+    ModelCatalogEntry:
+      type: object
+      required: [provider_type, model, tier, depth, speed, cost_per_call, cost_level, illustrative]
+      additionalProperties: false
+      properties:
+        provider_type: { type: string, examples: [OpenAI, Anthropic, Ollama], description: 'Provider display type (as Provider.type).' }
+        model: { type: string }
+        tier: { type: string, enum: [Deep, Fast, Balanced, Local, Custom] }
+        depth: { type: integer, minimum: 1, maximum: 5 }
+        speed: { type: integer, minimum: 1, maximum: 5 }
+        cost_per_call: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'USD per typical role call; null when unknown (UI shows untested).' }
+        cost_level: { type: [integer, 'null'], minimum: 1, maximum: 5, description: 'Cost pips: max(1, round(cost_per_call / 0.03)) capped at 5 (half rounds up); null when unpriced.' }
+        illustrative: { type: boolean }
+    EvidenceCard:
+      type: object
+      required: [number, ref, section, type, role, bar, event_seqs, seen_at_label, title, body, source_label, verification, facts, untrusted, syndicated_of, correction_of]
+      additionalProperties: false
+      properties:
+        number: { type: integer, minimum: 1, description: 'The E-n badge, assigned over the whole run in citation order (first event_seqs value, then ref) before the bar filter, so it never shifts.' }
+        ref: { type: string, examples: ['E-14@1', 'N-12345', 'T-41'], description: 'E-<id>@<rev> evidence item; N-<venue_id> vendor news; T-<seq> trace-derived card.' }
+        section: { type: string, enum: [setup, why, tradable, payoff, strategy, risk, plan, order, manage, exit], description: 'Section titles are UI copy.' }
+        type: { type: string, enum: [Snapshot, News, Check, Quote, Feature, Model, Score, Scenario, Rule, Broker, Ledger] }
+        role: { $ref: '../schemas/defs.v1.json#/$defs/RoleIndex' }
+        bar: { type: integer, minimum: 0 }
+        event_seqs: { type: array, items: { type: integer, minimum: 0 }, description: 'The trace events this card supports (many-to-many; the client inverts it).' }
+        seen_at_label: { type: string, examples: ['10:04:10'], description: 'ET.' }
+        title: { type: string }
+        body: { type: string }
+        source_label: { type: string, description: "The source name only (publisher, vendor, 'Desk', 'Broker gateway'). No suffix: the UI maps `verification` to its suffix through a closed map." }
+        verification: { type: string, enum: [synthetic_issuer_release, syndication, commentary, vendor_reported, computed, broker, ledger, snapshot], description: 'There is no primary-source or issuer-confirmed value. Market News cards are vendor_reported.' }
+        facts: { type: array, items: { type: array, minItems: 2, maxItems: 2, items: { type: string } }, description: '[label, value] pairs, server-formatted.' }
+        untrusted: { type: boolean, description: 'Render as plain text only.' }
+        syndicated_of: { type: [string, 'null'] }
+        correction_of: { type: [string, 'null'] }
+    RunEvidence:
+      type: object
+      required: [run_id, run_source, as_of_bar, independent_events, cards]
+      additionalProperties: false
+      properties:
+        run_id: { type: string, format: uuid }
+        run_source: { type: string, enum: [fixture, market] }
+        as_of_bar: { type: integer, minimum: 0 }
+        independent_events: { type: integer, minimum: 0, description: 'Distinct issuer events among the visible News cards (grouped by syndicated_of / document); the earnings fixture has 1.' }
+        cards: { type: array, items: { $ref: '#/components/schemas/EvidenceCard' } }
+    AttentionItem:
+      description: One thing that needs the user, keyed by kind.
+      oneOf:
+        - type: object
+          required: [kind, run_id, display_id, decision_id, symbol, expires_at, environment]
+          additionalProperties: false
+          properties:
+            kind: { const: decision }
+            run_id: { type: string, format: uuid }
+            display_id: { type: string }
+            decision_id: { type: string, format: uuid }
+            symbol: { type: string }
+            expires_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+            environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        - type: object
+          required: [kind, run_id, display_id, symbol, held_qty, confirmed_protective_qty, working_qty, working_limit_price]
+          additionalProperties: false
+          properties:
+            kind: { const: unprotected }
+            run_id: { type: string, format: uuid }
+            display_id: { type: string }
+            symbol: { type: string }
+            held_qty: { type: integer, minimum: 0 }
+            confirmed_protective_qty: { type: integer, minimum: 0 }
+            working_qty: { type: integer, minimum: 0 }
+            working_limit_price: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+        - type: object
+          required: [kind, environment]
+          additionalProperties: false
+          properties:
+            kind: { const: entries_paused }
+            environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        - type: object
+          required: [kind, mandate_id, mandate_name]
+          additionalProperties: false
+          properties:
+            kind: { const: mandate_paused }
+            mandate_id: { type: string, format: uuid }
+            mandate_name: { type: string }
+        - type: object
+          required: [kind, staged, environment]
+          additionalProperties: false
+          properties:
+            kind: { const: models_staged }
+            staged: { type: integer, minimum: 0, description: "ModelRoutingSummary.staged for this account's book." }
+            environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+    Attention:
+      type: object
+      required: [account_id, environment, watermark, items]
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        watermark: { type: integer, minimum: 0, description: 'Highest event seq reflected; refetch when the stream passes it.' }
+        items: { type: array, items: { $ref: '#/components/schemas/AttentionItem' }, description: 'Decisions (soonest expiry first), unprotected, entries paused, mandates paused, models staged.' }
+    ModelRoutingSummary:
+      type: object
+      required: [est_cost_per_run, providers_in_use, deep_agents, staged]
+      properties:
+        est_cost_per_run: { $ref: '#/components/schemas/Decimal', description: 'Sum of catalog cost_per_call over the nine roles (draft when staged, else published), 2 dp. Server money; the UI never adds prices.' }
+        providers_in_use: { type: integer, minimum: 0 }
+        deep_agents: { type: integer, minimum: 0, maximum: 9, description: 'Roles whose model tier is Deep.' }
+        staged: { type: integer, minimum: 0, maximum: 9, description: 'Roles with a draft.' }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        illustrative: { type: boolean, description: 'True when any summed price is illustrative.' }
+    RoutingPreset:
+      type: object
+      required: [key, label, description, illustrative, assignments]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', examples: [balanced, frugal, deep], description: 'The seeded presets are balanced, frugal and deep.' }
+        label: { type: string, examples: [Balanced, Frugal, 'Deep thinkers'] }
+        description: { type: string }
+        illustrative: { type: boolean }
+        assignments:
+          type: array
+          minItems: 1
+          maxItems: 9
+          description: Reference data names a provider type; provider_id is the tenant provider it maps to (null when the tenant has none listing the model, so staging skips that role).
+          items: { type: object, required: [role, provider_type, provider_id, model], additionalProperties: false, properties: { role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, provider_type: { type: string }, provider_id: { type: [string, 'null'], format: uuid }, model: { type: string } } }
+    StagePresetResult:
+      type: object
+      required: [preset, environment, staged, unchanged, skipped]
+      additionalProperties: false
+      properties:
+        preset: { type: string }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        staged: { type: array, items: { type: object, required: [role, provider_id, model], additionalProperties: false, properties: { role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, provider_id: { type: string, format: uuid }, model: { type: string } } } }
+        unchanged: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' } }
+        skipped: { type: array, items: { type: object, required: [role, provider_type, model, message], additionalProperties: false, properties: { role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, provider_type: { type: string }, model: { type: string }, message: { type: string } } } }
+    DiscardRoutingResult:
+      type: object
+      required: [environment, discarded]
+      additionalProperties: false
+      properties:
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        discarded: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' } }
+    RoutingPublishResult:
+      type: object
+      required: [published, failed]
+      additionalProperties: false
+      properties:
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        published: { type: array, items: { type: object, required: [role, rev, model], additionalProperties: false, properties: { role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, rev: { type: integer }, model: { type: string } } }, description: 'Empty whenever failed is non-empty (all or none).' }
+        failed: { type: array, items: { type: object, required: [role, message], additionalProperties: false, properties: { role: { $ref: '../schemas/defs.v1.json#/$defs/RoleKey' }, message: { type: string } } } }
+    LiveStepKey: { type: string, enum: [broker, paper_proof, limits, authority, unlock] }
+    LiveAccessStep:
+      type: object
+      description: One Go live step, in order broker, paper_proof, limits, authority, unlock. Members beyond key/done appear for their step only.
+      required: [key, done]
+      additionalProperties: false
+      properties:
+        key: { $ref: '#/components/schemas/LiveStepKey' }
+        done: { type: boolean }
+        summary: { type: [string, 'null'], examples: ['Alpaca · Main · vault:alpaca/live'], description: 'broker' }
+        broker: { type: [string, 'null'], enum: [Alpaca, 'Robinhood MCP', null], description: 'broker' }
+        alias: { type: [string, 'null'], description: 'broker' }
+        ref: { type: [string, 'null'], description: 'broker: vault reference (never a secret)' }
+        closed_trades: { type: integer, minimum: 0, description: 'paper_proof: Closed paper runs with receipt_status final.' }
+        net: { $ref: '#/components/schemas/Decimal', description: 'paper_proof: net contribution of those trades.' }
+        capital: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'limits (2 dp)' }
+        planned_loss: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: limits }
+        stress_limit: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: limits }
+        daily_loss: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: limits }
+        authority: { type: [string, 'null'], enum: [review, auto, null], description: 'authority: review = Review every proposal, auto = Automatic execution' }
+        expires_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: 'authority: wall clock' }
+        expiry_choice: { type: [string, 'null'], enum: [session, 7d, 30d, null], description: authority }
+        unlocked_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: unlock }
+    MarketUniverse:
+      type: object
+      required: [connection_id, symbols]
+      additionalProperties: false
+      properties:
+        connection_id: { type: string, format: uuid }
+        symbols: { type: array, items: { type: string }, description: 'Sorted venue symbols.' }
+        feed: { type: string, enum: [iex, sip], description: 'FIX-MKT2: the data feed the connection is ingested from (default iex, indicative).' }
+    MarketUniverseInput:
+      type: object
+      required: [symbols]
+      additionalProperties: false
+      properties:
+        symbols: { type: array, items: { type: string, pattern: '^[A-Z][A-Z0-9.]{0,9}$' } }
+        max_quote_age_ms: { type: [integer, 'null'], minimum: 1000, maximum: 60000, description: 'Freshness bound for entries, 1000-60000 ms (default 60000); 422 outside that range.' }
+        feed: { type: string, enum: [iex, sip], description: "FIX-MKT2: the connection's data feed; absent keeps the current one (default iex). IEX quotes are indicative: an entry needs one at most the mandate's max_quote_age_ms old." }
+    MarketFeedStatus:
+      type: object
+      required: [feed, last_attempt_at, last_success_at, last_error, consecutive_failures]
+      additionalProperties: false
+      properties:
+        feed: { type: string, examples: [bars, quotes, news] }
+        last_attempt_at: { type: string, format: date-time }
+        last_success_at: { type: [string, 'null'], format: date-time }
+        last_error: { type: [string, 'null'] }
+        consecutive_failures: { type: integer, minimum: 0 }
+    LiveAccess:
+      type: object
+      required: [account_id, operator_enabled, steps, unlocked, live_ready, blocked_reason, revision]
+      additionalProperties: false
+      properties:
+        account_id: { type: string, format: uuid, description: 'The live account.' }
+        operator_enabled: { type: boolean, description: 'Condition (a): DESK_LIVE_TRADING=enabled on the API.' }
+        steps: { type: array, minItems: 5, maxItems: 5, items: { $ref: '#/components/schemas/LiveAccessStep' } }
+        unlocked: { type: boolean, description: 'GO LIVE done and not re-locked or revoked since.' }
+        live_ready: { type: boolean, description: 'Server-evaluated (a) and (b) and (c) and (d) at wall-clock now. Fixture-derived runs are refused even when true.' }
+        blocked_reason: { type: [string, 'null'], examples: ['Live trading is turned off by the operator. Nothing can be sent to a live broker.', 'Live trading is locked: type GO LIVE to unlock.', 'Robinhood live is not supported.', 'Live authority has expired. Unlock again to trade live.'], description: 'Message (test-vectors/live-access.json#messages) of the first refusal in #live_ready_order; null exactly when live_ready.' }
+        authority_expires_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        revoked_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        revocable: { type: boolean, description: 'True when a live-access row with a broker choice, limits, authority or unlock exists, also after expiry: the UI keeps "Revoke live authority" enabled. Revoking is always accepted.' }
+        revision: { type: integer, minimum: 0 }
+    LiveBrokerInput:
+      type: object
+      required: [broker, alias, ref]
+      additionalProperties: false
+      properties:
+        broker: { type: string, enum: [Alpaca, 'Robinhood MCP'] }
+        alias: { type: string, minLength: 1, maxLength: 70 }
+        ref: { type: string, pattern: '^vault:.+' }
+    LiveLimitsInput:
+      type: object
+      description: "Same cross-field rule and 422 message as MandateInput: planned_loss <= stress_limit, planned_loss <= daily_loss, stress_limit <= capital, all > 0."
+      required: [capital, planned_loss, stress_limit, daily_loss]
+      additionalProperties: false
+      properties:
+        capital: { $ref: '#/components/schemas/Decimal' }
+        planned_loss: { $ref: '#/components/schemas/Decimal' }
+        stress_limit: { $ref: '#/components/schemas/Decimal' }
+        daily_loss: { $ref: '#/components/schemas/Decimal' }
+    LiveAuthorityInput:
+      type: object
+      required: [authority, expiry]
+      additionalProperties: false
+      properties:
+        authority: { type: string, enum: [review, auto] }
+        expiry: { type: string, enum: [session, 7d, 30d] }
+    LiveUnlockInput:
+      type: object
+      required: [confirm]
+      additionalProperties: false
+      properties:
+        confirm: { const: 'GO LIVE' }

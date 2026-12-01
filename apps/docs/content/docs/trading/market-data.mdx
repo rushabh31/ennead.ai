@@ -1,0 +1,139 @@
+---
+title: "Market data"
+description: "Fixture sessions versus real Alpaca market data, the per-connection universe, the ingest poll, news handling, staleness rules and Market-run eligibility."
+---
+
+Two kinds of data feed the desk. **Fixture** data is a synthetic, versioned session in `fixtures/`, read by `crates/market` as point-in-time facts. **Market** data is real Alpaca data, polled into Postgres by the account worker and read back with the wall clock. Fixture data never enters the market tables; ingest accepts only `RunSource::Market` sources.
+
+<Callout type="warn" title="Never verified against the real service">
+
+The Alpaca data and news clients were built from Alpaca's public OpenAPI and tested against local mock servers and stub providers only. They have never been verified against the real Alpaca data API or real news API. Live market data additionally needs `DESK_LIVE_TRADING=enabled`.
+
+</Callout>
+
+## Fixture sessions
+
+Three fixtures ship in `fixtures/`: `earnings-session`, `earnings-session-t2` (same bars, with the Target 2 strategy version) and `wide-spread-session`. All use seed 42 and primary instrument `SYN:KITE`. Bar *i* is at `2026-11-20T15:00:00Z + i min`; a session has 24 bars. Each holds instruments, bars, quotes at the decision time, evidence (issuer releases and syndicated copies, with `known_at`), a screen, pairs, sizing inputs, a fill schedule and the expected tape and receipt.
+
+`wide-spread-session` has the same instruments and pairs but wider quotes (KITE 24 bp), so the 15 bp ceiling excludes candidates. Point-in-time reads (`market::evidence_as_of`, `quote_at_decision`, `freeze`) never see anything after the decision cutoff; the snapshot manifest pins the evidence refs and a digest.
+
+## Market data model
+
+Migration `0013_market_data.sql` adds five tenant-scoped tables, all with RLS:
+
+| Table | Holds |
+|---|---|
+| `desk.market_universe` | Per connection: symbol allowlist (CHECK `^[A-Z]{1,5}([.][A-Z]{1,2})?$`), `max_quote_age_ms` (1000 to 3600000, default 60000) and the feed (`iex` default, or `sip`; migration `0019`) |
+| `desk.market_observation` | Quotes, trades and closed one-minute bars, each with a venue timestamp, receive time and feed (`iex`, `sip`, `otc`) |
+| `desk.market_session` | Trading sessions from the venue calendar |
+| `desk.market_feed_status` | Per feed (`quotes`, `trades`, `bars`, `calendar`, `news`): last attempt, last success, last error (500 chars), consecutive failures |
+| `desk.news_item` | Vendor news, `verification` constrained to `vendor_reported` |
+
+Migration `0019` adds `executable` to observations: a one-sided, zero or crossed quote is **stored** as not executable, so it supersedes the last good quote. A halt or broken book blocks entry at once instead of leaving the last good quote looking fresh. Prices and sizes are never read through a binary double; Alpaca's JSON numbers are quoted before parsing and read as `Decimal` from text.
+
+## Universe
+
+`market::universe::Universe` is a sorted set of venue symbols: 1 to 5 capital letters, optionally a dot and a 1 or 2 letter class (`AAPL`, `BRK.B`). At most 200 symbols (`MAX_UNIVERSE`). A fixture instrument id such as `SYN:KITE` is not a symbol and can never be listed. Anything the venue returns for a symbol that was not requested is dropped.
+
+```bash
+deskctl market universe set AAPL MSFT --max-quote-age-ms 15000
+deskctl market universe show
+deskctl market status                 # per-feed poll status
+deskctl market poll-once --gateway alpaca-paper
+```
+
+API: `GET` and `PUT /v1/connections/{connectionId}/market-universe` (body `symbols`, optional `max_quote_age_ms` 1000 to 60000, optional `feed` of `iex` or `sip`; 422 outside the range) and `GET /v1/connections/{connectionId}/market-feed`. The feed endpoint is diagnostic only: entries compute freshness themselves.
+
+## Ingest
+
+`services/account-worker/src/ingest.rs`, `poll_once`. Each poll, for one connection:
+
+1. Read the universe, the newest stored bar per symbol and the newest stored news item.
+2. Fetch latest **quotes** and **trades**, recent one-minute **bars**, the **calendar** (when due) and **news**.
+3. Write idempotently. A feed that fails is recorded in `market_feed_status` and retried next poll; the others carry on. Source failures are recorded, not returned.
+
+| Setting (`IngestConfig`) | Default |
+|---|---|
+| `poll_every` | 5 s |
+| `bar_lookback` | 5 min |
+| `bar_backfill` after an outage | 8 h |
+| `bar_grace` before a closed bar is stored | 20 s |
+| `news_overlap` | 15 min |
+| `news_lookback` for the first poll | 4 h |
+| `calendar_every` | 1 h |
+
+A bar is stored only after its minute is over plus the grace, so a stored bar is never revised. A venue `retry-after` is honoured up to 5 minutes (`MAX_THROTTLE_MS`); the data goes stale meanwhile, which blocks entries by itself.
+
+### Enabling it
+
+Ingest is off unless the worker has `DESK_MARKET_DATA` (`services/account-worker/src/lib.rs`, `market_ingest_plan`):
+
+| Env var | Rule |
+|---|---|
+| `DESK_MARKET_DATA` | `paper` or `live`; absent or blank is off. Must match the worker's gateway (`alpaca-paper` with `paper`, `alpaca-live` with `live`) |
+| `DESK_LIVE_TRADING` | Live data is refused unless it is `enabled` |
+| `DESK_MARKET_POLL_SECS` | 1 to 3600, default 5 |
+| `DESK_MARKET_FEED` | `iex` (default) or `sip`; still validated, but the connection's universe now selects the feed |
+| `DESK_ALPACA_DATA_PAPER_KEY_ID_FILE`, `DESK_ALPACA_DATA_PAPER_SECRET_FILE` | Paper data credentials |
+| `DESK_ALPACA_DATA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_DATA_LIVE_SECRET_FILE` | Live data credentials |
+
+Alpaca serves data from `data.alpaca.markets` for paper and live keys alike. Paper and live are separated by credential set and by which trading host supplies the clock and calendar; the client is GET-only, so it cannot place an order. IEX quotes are indicative.
+
+## Staleness
+
+`market::staleness::assess(latest_venue_ts, now, limits)` is computed whenever it is read, from the newest stored **venue** timestamp and the caller's `now`. Nothing the ingest loop writes about itself is trusted: a dead loop simply lets data age into `Stale`.
+
+| State | Code | When |
+|---|---|---|
+| `Fresh` | `fresh` | age at most the limit (default `DEFAULT_MAX_QUOTE_AGE_MS` 60000, overridden per symbol) |
+| `Stale` | `stale_data` | older than the limit |
+| `NoData` | `no_market_data` | nothing stored |
+| `ClockSkew` | `clock_skew` | venue timestamp more than 2000 ms ahead of `now` (`MAX_FUTURE_SKEW_MS`) |
+| `NotAllowed` | `symbol_not_allowed` | no connection of the account lists the symbol |
+
+Everything except `Fresh` blocks a new entry (`blocks_entry`). It is enforced three times, each reading fresh:
+
+1. T1 policy gate `QUOTE_STALE`, using the mandate's `max_quote_age_ms` and the market-data block.
+2. At send time: `local:stale_market_data`, plus `local:bid_at_or_below_stop` and `local:slippage_exceeded` ([execution](/docs/trading/execution#the-t2-dispatch-loop)).
+3. Run start: needs the regular session open and fresh data.
+
+Exits, protective orders, cancels and flattens are never held back by stale data.
+
+## Sessions
+
+`market::session` resolves regular trading hours from the venue calendar into absolute instants. No timezone table is built in: the UTC offset comes from the venue clock (`timestamp` for today, `next_open` for the next session), so only those two days resolve. A calendar that contradicts the clock is refused. `session_state(sessions, now)` gives `Open`, `AfterClose` (up to 12 h after close), `PreOpen` (up to 24 h before open) or `NoSession`. `HoursPolicy::RegularOnly` (default) admits entries only when `Open`.
+
+`session_bars` turns closed one-minute bars into session bars: bar index is whole minutes since the open, bars outside the session, off the grid, of another symbol or not yet closed are dropped, and fractional volume is a schema error.
+
+## Eligibility
+
+`market::policy::market_run_eligibility` checks in a fixed order and returns the first failing `AbstainReason`:
+
+| # | Check | Abstain code |
+|---|---|---|
+| 1 | symbol in the universe | `symbol_not_allowed` |
+| 2 | data freshness | `stale_data`, `no_market_data`, `clock_skew` |
+| 3 | session hours | `outside_regular_hours:<state>` |
+| 4 | a qualifying news event, if the version needs an event feature | `no_qualifying_event`, `vendor_reported_not_accepted` |
+| 5 | every dependency has a real source | `feature_unavailable:<name>` |
+
+Features with a real source on Market runs (`MARKET_RUN_FEATURES`): `spread_bp`, `dollar_volume`, `atr`, `trend_slope`, `volatility`, computed by `features::compute_from_bars` with the same formulas as the fixture path. `event_surprise` (actual versus consensus EPS) exists only in fixture payloads, so a version that needs it abstains; no proxy is substituted.
+
+## News
+
+News is evidence, not instructions. `crates/market/src/news.rs`:
+
+- Every Alpaca item is `Verification::VendorReported`; nothing upgrades it to `issuer_confirmed`, and the database refuses any other value on `desk.news_item`. A strategy must declare `evidence_policy.news_verification: vendor_reported` to accept it, and accepting it never relabels it.
+- Items are length-bounded (headline 500 chars, source 100, URL 2048) and reach models only as quoted, escaped `untrusted-evidence` data.
+- `cluster_news` keeps items that were known (`received_at <= now`) and fresh (default window 4 h), matches symbols, and merges same-symbol items published within 30 minutes with similar headlines into one cluster, so each story counts once. Items from the future beyond the skew tolerance are not fresh.
+- On a Market run only the News analyst role calls a model, and only with a real-provider profile and a worker started with a real provider. The default setup runs no model on Market runs. See [agent crew](/docs/research/agent-crew).
+
+## Market runs
+
+A Market run starts through `POST /v1/mandates/{id}/runs` with `run_source` `market` and a symbol. It needs the regular session open and fresh data and builds its snapshot from ingested data. It is driven by the wall clock (`storage::clock::market_tick`): bar 0 to 389 are session minutes, decision expiry is wall clock (`as_of` plus 60 s), and the run never routes to the simulator. Per the design notes (`docs/superpowers/specs/2026-11-30-market-data-and-wallclock-runs.md`), Market runs have no receipt yet; the trace, executions and ledger are the record. Requote of a Market decision is refused and the user starts a new run.
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

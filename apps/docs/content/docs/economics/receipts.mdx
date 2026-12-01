@@ -1,0 +1,143 @@
+---
+title: "Receipts"
+description: "The versioned trade receipt projection, field by field, how revisions and adjustments work, and how to verify a receipt."
+---
+
+A receipt is a projection of the ledger, the executions, the usage attempts and the decision for one run. It is built by `ledger::project_receipt` (`crates/ledger/src/receipt.rs`), a pure function over `ReceiptInputs`, and stored as a row in `desk.receipt_revision` (`body jsonb`). The contract is `contracts/schemas/receipt.v1.json` (`additionalProperties: false`).
+
+The server computes every number. The UI never subtracts or rounds money; it renders strings.
+
+## When a receipt is written
+
+`storage::settlement::settle_receipt` (transaction T4) runs inside booking and usage transactions. It returns early (no receipt) unless the run is `Declined`, `Abstained`, or has a closed position episode. `receipt_kind` is then `declined`, `abstained` or `trade`.
+
+It does the following, in order:
+
+1. Posts `model_charge` journals for every usage attempt with a non-zero cost (`usage:<attempt_id>`).
+2. For an approved trade decision of a fixture run, posts the allocation journals once (see [costs](/docs/economics/costs)).
+3. Loads non-busted executions and FIFO lot matches, then calls `project_receipt`.
+4. Compares the new body with the previous one using `substance()`, which ignores `revision`, `reconciled_at`, `journal_watermark`, `usage_watermark` and `adjustments`. If nothing else changed it returns `None` and writes no revision.
+5. Appends a `receipt.published` trace event (producer `account.settlement`, key `receipt:<revision>`) and inserts the new `receipt_revision`.
+
+## Status, revisions and adjustments
+
+| Concept | Rule |
+|---|---|
+| `status` | `provisional` while any usage attempt is `pending` or `in_flight`, or while a full-team fixture trade still awaits the outcome review. Otherwise `final` |
+| `revision` | `1 + previous revision`. Revisions are rows, never updates |
+| Late change to a final receipt | An `adjustments` entry is appended: `revision`, `supersedes_revision`, `reason` (`"Late fee or cost correction"`), `previous_net_contribution`, `net_contribution`. The new row's `adjusting_event_id` points at the `receipt.published` event |
+| `journal_watermark` | `journals:<count of journal_transaction rows for the run>` |
+| `usage_watermark` | `attempts:<final attempts>/<all attempts>` |
+| `reconciled_at` | Set only when `final`; sim time for simulated runs, wall clock otherwise |
+
+`opening_broker_cash` is read from the first revision on later revisions, so a mandate allocation change after entry never rewrites an older receipt.
+
+## Fields
+
+The 22 required fields, then the optional detail. Money fields match `^-?(0|[1-9][0-9]*)\.[0-9]{2}$` and are strings. Every money field is `0.00` on a declined or abstained receipt, except `llm_total` (research spend is still charged).
+
+<TypeTable
+  type={{
+    schema_version: { type: '1', description: 'Constant 1.', required: true },
+    receipt_kind: { type: 'trade | declined | abstained', description: 'Set from run status and position episode.', required: true },
+    run_id: { type: 'uuid', description: 'In the export this becomes the display id (R-1042) and the UUID moves to run_uuid.', required: true },
+    display_id: { type: 'string', description: 'Human run id.', required: true },
+    revision: { type: 'integer', description: 'At least 1.', required: true },
+    status: { type: 'provisional | final', description: 'See the table above.', required: true },
+    simulation_label: { type: 'string', description: 'Permanent label naming the execution source, for example "Paper receipt · Simulated execution (local simulator, seeded fill schedule earnings-session-v1)".', required: true },
+    execution_source: { type: 'simulation | alpaca_paper | robinhood_mcp | none | alpaca_live', description: 'From the executions; none when nothing filled.', required: true },
+    environment: { type: 'paper | live', description: 'Book of the run.', required: true },
+    currency: { type: 'USD', description: 'Only USD exists.', required: true },
+    strategy_version: { type: 'string', description: 'For example event-continuation@3, from the proposal or position episode.', required: true },
+    evidence_at_decision: { type: 'string[]', description: 'Source version ids known at decided_at, in fixture order.', required: true },
+    unique_executions: { type: 'integer', description: 'Count of distinct executions.', required: true },
+    open_quantity: { type: 'integer', description: 'Shares bought minus shares sold.', required: true },
+    entry_reservation: { type: 'Money2', description: 'Cash reserved at entry (qty * entry_limit + fee reserve).', required: true },
+    entry_basis: { type: 'Money2', description: 'Sum of buy qty * price.', required: true },
+    exit_proceeds: { type: 'Money2', description: 'Sum of sell qty * price.', required: true },
+    gross_realized: { type: 'Money2', description: 'Sum of FIFO lot_match realized, not proceeds minus basis.', required: true },
+    broker_fees: { type: 'Money2', description: 'Execution fees plus fee_adjustment (journal fees minus execution fees).', required: true },
+    broker_cash_after_fills: { type: 'Money2', description: 'opening_broker_cash + gross_realized - broker_fees.', required: true },
+    llm_total: { type: 'Money2', description: 'llm_direct + llm_allocated.', required: true },
+    net_contribution: { type: 'Money2', description: 'gross_realized - broker_fees - llm_total - other_allocated.', required: true },
+  }}
+/>
+
+Optional and detail fields:
+
+| Field | Meaning |
+|---|---|
+| `trade_id`, `decision_id`, `proposal_digest` | Identity links, `null` when absent. The digest is a `sha256:` canonical digest of the proposal |
+| `reason` | Declined or abstained text. Omitted (not null) otherwise, because the schema types it as a string |
+| `opening_broker_cash` | Mandate allocation at entry |
+| `broker_cash_change` | `gross_realized - broker_fees` |
+| `llm_direct` | Sum of settled usage attempt costs |
+| `llm_allocated`, `other_allocated` | Posted allocations (fixture runs only) |
+| `allocation_note` | On a Market run, replaces the two allocation fields: "No allocations: shared research and compute pools are defined only for fixture sessions." |
+| `average_entry_price` | `entry_basis / shares bought` |
+| `policy_revision` | Mandate revision the run used |
+| `approved_terms`, `selected_strategy`, `rejected_alternatives` | Proposal terms, the selected pair with an implementation-shortfall diagnostic, and alternatives |
+| `fills[]` | `execution_id`, `side` (`buy`/`sell`), `quantity`, `price`, `fee`, `venue_time`, `label` (`Buy`/`Sell`) |
+| `protection` | `confirmed_qty`, `desired_qty`, `uncovered_qty`, `last_confirmed_at`, or `null` |
+| `usage[]` | Per attempt: `role`, `input_tokens`, `output_tokens`, `cost`, `finality`, `model`, `profile_revision` |
+| `adjustments[]` | The adjustment history described above |
+
+## Rounding
+
+`domain::money::fmt2` rounds half-even (`RoundingStrategy::MidpointNearestEven`) to two places, always prints two digits, and never prints `-0.00`. `project_receipt` keeps totals unrounded and rounds once per field, so a sum of sub-cent charges is not rounded term by term. Python's `format(value, '.2f')` on a `Decimal` gives the same result, which is what `check_receipt.py` relies on. Per-attempt `usage[].cost` is rounded to 2 dp on the receipt, while the internal usage API keeps sub-cent precision (see [costs](/docs/economics/costs)).
+
+## Worked example
+
+The `earnings-session` expected receipt (`contracts/test-vectors/earnings-session.json`, `expected_receipt`):
+
+| Field | Value | How |
+|---|---|---|
+| `entry_basis` | `2001.20` | `800.00 + 1201.20` |
+| `exit_proceeds` | `2029.00` | `1270.00 + 759.00` |
+| `gross_realized` | `27.80` | `12.80 + 6.75 + 8.25` |
+| `broker_fees` | `0.40` | four fills at `0.10` |
+| `opening_broker_cash` | `2050.00` | mandate allocation |
+| `broker_cash_after_fills` | `2077.40` | `2050.00 + 27.80 - 0.40` |
+| `llm_direct` / `llm_allocated` | `0.72` / `0.12` | nine roles, one shared pool |
+| `llm_total` | `0.84` | `0.72 + 0.12` |
+| `other_allocated` | `0.16` | other compute |
+| `net_contribution` | `26.40` | `27.80 - 0.40 - 0.84 - 0.16` |
+| `average_entry_price` | `50.03` | `2001.20 / 40` |
+
+## Canonical digest
+
+`domain::digest::canonical_digest` is `sha256:` plus the lowercase hex SHA-256 of compact JSON with object keys in code point order (`serde_json` with its default `BTreeMap`, so `preserve_order` must never be enabled). Decimals are always strings. The receipt body is stored as JSON; digests appear in two places:
+
+- `proposal_digest` on the receipt identifies the exact proposal the decision approved.
+- `deskctl replay` computes an **economic digest** over the run's economic events and receipt. `economics()` in `apps/deskctl/src/api.rs` keeps only keys listed in `ECONOMIC_KEYS` (for example `entry_basis`, `broker_fees`, `net_contribution`, `execution_id`, `strategy_version`), strips the `@<intent>` qualifier from execution ids, orders events by event time then producer, and digests `{"events": ..., "receipt": ...}`. Two seed-42 replays must produce the same digest. Identifiers, wall-clock times and balances are excluded on purpose. See [determinism](/docs/concepts/determinism) and [fixtures and replay](/docs/operations/fixtures-and-replay).
+
+## Reading a receipt
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/runs/{runId}/receipt` | A revision of the run's receipt; `?revision=N` (integer at least 1) or the latest |
+| `GET /v1/runs/{runId}/receipt/export` | Latest receipt merged over the prototype export fields: `mode`, `status`, `traces` (the tape), `strategy`, `profile_revisions`, `quantity`. Receipt keys win except `run_id` |
+| `GET /v1/accounts/{accountId}/receipts` | Receipts of an account |
+| `GET /v1/trades/{tradeId}/receipt` | The receipt of a position episode |
+
+See [public v1](/docs/api/public-v1).
+
+## Verifying a receipt
+
+`docs/requirements/appendix/check_receipt.py` is the independent check. It recomputes the 14 acceptance fields from the raw fixture events using Python `Decimal` (de-duplicating executions by id, rejecting conflicting duplicates and excess sales) and compares them to the fixture's `expected_receipt` and, optionally, an exported receipt. The 14 fields are `environment`, `currency`, `strategy_version`, `evidence_at_decision`, `unique_executions`, `open_quantity`, `entry_reservation`, `entry_basis`, `exit_proceeds`, `gross_realized`, `broker_fees`, `broker_cash_after_fills`, `llm_total` and `net_contribution`.
+
+```bash
+# export the newest finished run (default), or pick one with --run <run id>
+deskctl receipt --latest > export.json
+
+python3 docs/requirements/appendix/check_receipt.py \
+  docs/requirements/appendix/fixture.json export.json
+```
+
+A mismatch exits with a JSON object of `expected` and `actual` per differing key; a match prints the expected projection. This applies to the earnings-session run (the fixture's economics); a Market run has no fixture to compare. `deskctl receipt` prints the `receipt/export` JSON, pretty-printed (`--format json` is the only format). See [deskctl](/docs/operations/deskctl) for connecting it to a running API.
+
+<Callout type="warn" title="Live receipts">
+
+A live receipt reads `Live receipt · Alpaca live execution · Real money` and uses `execution_source: alpaca_live`. Alpaca live has never been exercised against the real service, so no live receipt has been verified against real venue data.
+
+</Callout>

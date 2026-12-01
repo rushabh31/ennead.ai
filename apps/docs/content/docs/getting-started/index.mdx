@@ -1,0 +1,27 @@
+---
+title: "Getting started"
+description: "Install the prerequisites, bring up a paper desk on fixtures, configure it and learn the vocabulary."
+---
+
+This section takes you from a fresh checkout to a running paper desk, then explains how it is configured and laid out. Everything here runs on your own machine. The default venue is the built-in Simulator replaying deterministic fixtures, so no broker account, API key or model key is needed.
+
+<Callout type="info" title="Paper by default">
+
+Live trading is off by default and gated by an operator flag plus a multi-step unlock. Nothing in Getting started enables it. See [Live trading](/docs/live-trading) if you need it, and note that Alpaca live has never been exercised against the real service.
+
+</Callout>
+
+## Two ways to run
+
+| Path | Use it for | Entry point |
+|---|---|---|
+| Host development | Working on the code: `cargo run`, `uv run`, `pnpm dev`, Postgres from Homebrew | [Quickstart](/docs/getting-started/quickstart) |
+| Compose stack | Running the desk as containers (Postgres, migrate, API with embedded UI, account worker, research worker) | `deskctl init` then `docker compose`, see [Deployment](/docs/operations/deployment) |
+
+<Cards>
+  <Card title="Quickstart" href="/docs/getting-started/quickstart">The shortest real path to a running paper desk with fixtures.</Card>
+  <Card title="Installation" href="/docs/getting-started/installation">Prerequisites and the versions pinned in the repo.</Card>
+  <Card title="Configuration" href="/docs/getting-started/configuration">Every environment variable the code reads, grouped by component, with defaults.</Card>
+  <Card title="Project layout" href="/docs/getting-started/project-layout">The repository tree and what each path owns.</Card>
+  <Card title="Glossary" href="/docs/getting-started/glossary">Domain terms, each linked to the page that explains it.</Card>
+</Cards>

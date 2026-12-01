@@ -1,0 +1,168 @@
+---
+title: "Data model"
+description: "PostgreSQL schemas, key tables grouped by domain with the migration that introduced each, plus append-only tables, RLS and roles."
+---
+
+The desk's state is one PostgreSQL 16 database with two schemas. `desk` holds every table of the system. `research` holds only the LangGraph checkpoint tables (created by the checkpointer, owned by the research worker role). Migrations are in `db/migrations` and run in order: `0001` to `0024` with **no `0012`** (the numbering has a gap; sqlx applies whatever versions exist). `contracts/db/schema.sql` is the reference DDL for the first wave: it is split at `-- @migration <file>` markers into `0001` to `0006`; later migrations are additive and exist only in `db/migrations`. See [New migration](/docs/development/new-migration) for how to add one.
+
+## Conventions
+
+- **Money** is `numeric(24,8)` and finite (`< 'Infinity'`); quantities are `bigint` whole shares. Wire amounts are strings at 2 dp, half-even. See [Money and decimals](/docs/concepts/money-and-decimals).
+- **Every private row carries `tenant_id`** and RLS is `ENABLE`d and `FORCE`d with the policy `tenant_scope`: `USING (tenant_id = desk.current_tenant()) WITH CHECK (tenant_id = desk.current_tenant())`. `desk.current_tenant()` reads the transaction-local setting `desk.tenant_id` that `storage::tx::scoped` sets. See [Tenancy](/docs/concepts/tenancy).
+- **Roles** `desk_api`, `desk_worker` and `desk_research` are created before migrations (`scripts/dev-db.sh` locally, `deskctl migrate --bootstrap-roles` in Compose). They are `LOGIN`, `NOSUPERUSER`, `NOBYPASSRLS` and never own objects. The migration owner owns every object. A read-only `desk_mcp` role exists for the development MCP server.
+- **Environment** is the enum `desk.environment` (`paper`, `live`). The account key is `(tenant_id, account_id, environment)`, so a live book and a paper book never share rows.
+- **Least privilege.** `desk_api` and `desk_worker` get `SELECT, INSERT, UPDATE` on desk tables and `USAGE` on sequences; `DELETE` only on `desk.session` and `desk.idempotency_record` for `desk_api`. `desk_research` has `SELECT, UPDATE` on `desk.research_job` and `USAGE, CREATE` on schema `research`, nothing else. Later migrations only narrow this (0008, 0017).
+
+## Append-only and immutable tables
+
+`UPDATE` is revoked from `desk_api` and `desk_worker` on `desk.activity`, `desk.trace_event`, `desk.pause_event`, `desk.journal_transaction`, `desk.posting` and `desk.lot_match` (migration `0006`). A correction is a new row or a reversal journal, never an edit. `desk.strategy_version`, `desk.evidence_item` and `desk.mark` are read-only for the application roles (seeded by the migrator); `0008` makes market snapshots, feature windows and the tenant row immutable for them too. The model catalog and routing presets (`0011`) are global read-only reference data without a tenant column. `desk.strategy_approval` (`0018`) is an append-only event log.
+
+## Identity and accounts
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.tenant`, `desk.app_user`, `desk.membership` | 0001 | `membership` carries a `role` (`owner`, `approver`, `researcher`, `operator`, `developer`, `viewer`) and the `scopes` array |
+| `desk.session` | 0001 | stores a SHA-256 token digest, never the token; resolved by `desk.resolve_session(text)` |
+| `desk.setup_token` | 0001 | one-shot first-run token, consumed by `desk.consume_setup_token(text)` |
+| `desk.account` | 0001 (+0009) | cash (`available_usd`, `reserved_usd`), `writer_epoch` fencing token, `entry_enabled`, `paused`, `pause_epoch`, `egress_enabled` (false after a restore until reconcile and operator confirmation), `account_kind` (`standard` or `evaluation`) |
+| `desk.account_writer_lease` | 0001 (+0008 `gateway`) | owner id and expiry of the writer lease |
+| `desk.broker_connection` | 0001 | `broker` is `simulator`, `alpaca` or `robinhood_mcp`; `external_account_ref`, `support_status`; unique per broker account globally |
+| `desk.workspace_preferences`, `desk.activity` | 0001 | per-tenant preferences; the activity log (append-only) |
+| `desk.account_guard` | 0010 | automatic guards per account; no row means every guard is on |
+
+### Live access (database side)
+
+| Object | Migration | Notes |
+|---|---|---|
+| `desk.account.live_unlocked_at`, `account_live_entry_check` | 0009 | on a live row, `entry_enabled` needs `live_unlocked_at` and no disabled reason |
+| `desk.live_access`, `desk.live_access_event` | 0009 | one row per live account (state of the five steps), plus its event log |
+| `desk.live_entry_guard` trigger `account_live_entry_guard` | 0009 | refuses turning `entry_enabled` on unless live access is unlocked, unrevoked, unexpired (database clock), has valid limits and an Alpaca live connection |
+| `desk.live_entry_intent_guard` trigger `order_intent_live_entry_guard` | 0017 | a new `alpaca_live` entry intent needs unlocked, unexpired live access and an entry-enabled live account, whoever inserts it; exits, protective and flatten intents are never held back |
+| `desk.account_guard_environment` trigger | 0017 | `account_guard.environment` cannot be rewritten |
+| `desk.live_connection_exposure_guard` trigger | 0022 | a live connection cannot be withdrawn or rebound while the account holds exposure |
+| `desk.strategy_approval` | 0018 | a person's approval or withdrawal of a strategy version for live entries (a changed manifest digest voids it) |
+
+The database cannot see the operator flag `DESK_LIVE_TRADING` or the passage of time after unlock, so T1 and the account worker re-check both on every order. Live trading is off by default and gated; Alpaca live (and live Target 2) has never been exercised against the real service. See [Live trading](/docs/live-trading).
+
+## Strategy, mandates and configuration
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.strategy_version` | 0002 | global reference data loaded from `strategies/` manifests, read-only for app roles |
+| `desk.mandate`, `desk.mandate_version` | 0002 | a mandate and its immutable revisions |
+| `desk.mandate_allocation` | 0002 | the mandate's `available_usd` and `reserved_usd` |
+| `desk.mandate_risk_state` | 0008 | current loss-breaker state per mandate (latched until an authorised reset) |
+| `desk.model_provider`, `desk.prompt_version`, `desk.model_profile_version` | 0002 | providers, prompts, role profiles (status `draft`, `published`, `superseded`, `revoked` since 0007; a published revision never returns to draft, 0017) |
+| `desk.model_check` | 0008 | the metered probe of a draft profile |
+| `desk.model_catalog`, `desk.model_routing_preset`, `desk.model_routing_preset_assignment` | 0011 | global routing reference data |
+
+## Research and runs
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.snapshot`, `desk.evidence_item`, `desk.feature_window` | 0003 | frozen point-in-time market facts |
+| `desk.workflow_run` | 0003 (+0014, 0015, 0024) | `status` (`Researching`, `Review ready`, `Accepted`, `Partial fill`, `Open`, `Exiting`, `Closed`, `Declined`, `Abstained`), `last_seq` for the trace, `fixture`, `run_source`, `market_symbol`, `market_connection_id` |
+| `desk.run_clock` | 0003 (+0015) | `clock_kind` (`simulated` or `wall`), `bar`, `pace_mode`, `speed`, `paused`, `awaiting` (`decision` or `approval`), `terminal`. Bar range is 0..23 for simulated clocks, 0..389 for wall clocks (minutes since the 09:30 ET open) |
+| `desk.run_display_seq` | 0003 | per-tenant counter for the run display number (starts at 1042) |
+| `desk.research_job` | 0003 (+0008) | the cross-tenant queue, **not under RLS**; kinds `run.start`, `run.resume`, `run.watch`, `run.review`, `model.check`; `UNIQUE (tenant_id, run_id, kind, dedupe_key)` |
+| `desk.node_result` | 0003 | role outputs fenced by lease epoch, idempotent by `logical_invocation` |
+| `desk.candidate_score` | 0003 | the Rust ranking per candidate |
+| `desk.usage_budget`, `desk.usage_reservation`, `desk.usage_attempt` | 0003 | model spend control |
+| `desk.research_ticket` | 0003 | follow-up hypotheses from outcome reviews |
+| `desk.evaluation`, `desk.evaluation_variant` | 0006 | strategy evaluations |
+
+`0014` adds `workflow_run.run_source` (`fixture` or `market`), frozen after run start by the trigger `workflow_run_source_frozen`; the live gate refuses a live entry unless the run is `market`. `0015` adds the market-run columns and the function `desk.market_run_needs_wall_clock` (a market run needs a wall clock, checked at commit). `0024` widens the `fixture` CHECK to include `earnings-session-t2`.
+
+## Decisions, orders and reservations
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.decision` | 0004 | the digest-bound proposal, `expires_at` (the decision expiry), status and authority |
+| `desk.approval` | 0004 | `approved` or `mandate_authorized` |
+| `desk.decision_amendment` | 0023 | the user's plan change at approval, one row per decision; written only on the accept path inside T1 |
+| `desk.idempotency_record` | 0004 | request deduplication |
+| `desk.order_intent` | 0004 (+0020) | order state machine (`risk_accepted`, `ready`, `submitting`, `acknowledged`, `partially_filled`, `filled`, `rejected`, `expired`, `canceled`, `cancel_pending`, `replace_pending`, `submission_unknown`), `expires_at` (the intent expiry, wall clock), `gateway`. `0020` adds CHECK `(kind = 'entry') = (side = 'buy')`: the desk is long only |
+| `desk.risk_reservation` | 0004 | cash held for an intent (`held`, `released`) |
+| `desk.outbox` | 0004 | commands to send (`entry.ready`, `exit.ready`, `protective.ready`, `cancel.requested`, `replace.requested`); claimed with `SKIP LOCKED` |
+| `desk.dispatch_attempt` | 0004 | one row per send, with its outcome |
+| `desk.pause_event` | 0004 | append-only pause and resume log |
+| function `desk.reserve_entry(...)` | 0004 | the atomic entry admission called by T1 |
+
+## Books and reconciliation
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.execution` | 0005 | one row per broker execution |
+| `desk.inbox` | 0005 | `(tenant_id, consumer, message_key)` with a payload digest: exactly-once intake of broker messages |
+| `desk.journal_transaction` | 0005 | `source_key` is the immutable economic source (`exec:E1`, `fee:E1`, `usage:<attempt>`), `UNIQUE (tenant_id, source_key)`; kinds `opening`, `entry_fill`, `exit_fill`, `fee`, `model_charge`, `allocation`, `reversal`, `adjustment`, `external_activity` |
+| `desk.posting` | 0005 | amounts per `ledger_account` and currency; a deferred constraint trigger `posting_balanced` enforces that each journal sums to zero per currency |
+| `desk.lot`, `desk.lot_match` | 0005 | FIFO lots and their matches against exits |
+| `desk.mark` | 0005 | valuation marks, read-only for app roles |
+| `desk.position_episode` | 0005 | one position's life with its protection state |
+| `desk.reconciliation_break` | 0005 (+0008 `resolved_by`) | breaks such as `conflicting_execution`, `unknown_submission`, external activity |
+| `desk.broker_cursor` | 0005 | fill and event cursors per venue |
+| `desk.venue_comparison` | 0016 | the worker's comparison of the shared venue account with the books |
+| functions `desk.alpaca_paper_bindings`, `alpaca_paper_placeholders`, `adopt_alpaca_paper_account`, `alpaca_live_bindings`, `alpaca_paper_taken` | 0008, 0009, 0016, 0021 | `SECURITY DEFINER` lookups of which desk account a shared broker account serves |
+
+The ledger account vocabulary is `cash:broker:trade_date`, `cash:broker:settled`, `securities:<instrument_id>`, `equity:opening`, `expense:broker_fees`, `expense:research:llm`, `expense:allocated:other`, `payable:model_provider`, `payable:platform_allocation` and `pnl:realized`. See [Ledger](/docs/economics/ledger).
+
+## Trace, receipts and projections
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.trace_event` | 0006 | the per-run event log: `seq` gap free per run, `producer` and `producer_key` unique, display fields for the tape; append-only |
+| trigger `trace_event_notify`, function `desk.notify_trace` | 0006 | `pg_notify('desk_trace', tenant:run:seq)` |
+| `desk.projection_watermark` | 0006 | projection progress |
+| `desk.receipt_revision` | 0006 | receipt revisions per run (provisional then final), linked by `adjusting_event_id` |
+| `desk.charge_allocation` | 0006 | shared-cost allocation |
+| function `desk.tenants_with_pending_work()` | 0006 | cross-tenant work discovery for workers, returns ids only |
+
+See [Trace](/docs/economics/trace) and [Receipts](/docs/economics/receipts).
+
+## Market data
+
+All tenant-scoped and keyed by the broker connection whose credentials read them (`0013`). Freshness is never stored: it is computed on read from the newest venue timestamp and the caller's wall clock, so a dead ingest loop shows up as stale data.
+
+| Table | Migration | Notes |
+|---|---|---|
+| `desk.market_universe` | 0013 | per-connection allowlist of real venue symbols; a fixture instrument id such as `SYN:KITE` can never be listed |
+| `desk.market_observation` | 0013 (+0019) | quotes, trades and bars; `0019` adds `executable` so a one-sided, zero or crossed quote is recorded as non-executable and supersedes the last good one |
+| `desk.market_session` | 0013 | venue calendar and session state |
+| `desk.market_feed_status` | 0013 | last attempt and error per feed |
+| `desk.news_item` | 0013 | vendor news |
+
+See [Market data](/docs/trading/market-data).
+
+## Migration index
+
+| Migration | Summary |
+|---|---|
+| `0001_identity` | schemas, `desk.environment`, tenants, users, sessions, accounts, lease, connections, preferences, activity |
+| `0002_research_config` | strategies, mandates, allocations, providers, prompts, profiles |
+| `0003_market_research` | snapshots, evidence, runs, clocks, research queue, node results, scores, usage |
+| `0004_decisions_commands` | decisions, approvals, idempotency, intents, reservations, outbox, attempts, pauses, `reserve_entry` |
+| `0005_books_reconciliation` | executions, inbox, journals, postings, lots, marks, positions, breaks, cursors |
+| `0006_experience_billing` | trace, watermarks, receipts, allocations, evaluations, RLS policies, grants, helper functions |
+| `0007_revocation_and_health` | `revoked` profile status, `_sqlx_migrations` readable by `desk_api` for health |
+| `0008_fix_wave` | lease gateway, `model_check`, `mandate_risk_state`, job kind `model.check`, least-privilege changes |
+| `0009_live_access` | live access tables, account CHECK and guard triggers, live binding function |
+| `0010_guards_prefs` | `account_guard`, workspace theme and live activity kinds |
+| `0011_model_routing` | model catalog and routing presets |
+| `0013_market_data` | market universe, observations, session, feed status, news |
+| `0014_run_source` | `run_source` and its freeze trigger |
+| `0015_market_runs` | market-run columns, wall-clock bars, wall-clock requirement |
+| `0016_venue_binding` | venue binding functions and `venue_comparison` |
+| `0017_live_gate_hardening` | guard triggers, profile no-redraft, role narrowing |
+| `0018_strategy_approval` | live strategy approvals |
+| `0019_market_quote_executable` | non-executable quote observations |
+| `0020_intent_kind_side` | intent kind/side CHECK |
+| `0021_alpaca_paper_taken` | one Alpaca paper account serves one desk account |
+| `0022_live_connection_exposure_guard` | no live connection change while exposed |
+| `0023_decision_amendment` | plan change at approval |
+| `0024_workflow_run_fixture_t2` | `earnings-session-t2` fixture allowed |
+
+<Callout type="warn" title="Frozen migrations">
+
+Do not edit existing migrations. CLAUDE.md's wording "`0001`–`0006` frozen; new changes go in `0007+`" is stale: the project also forbids editing `0001` to `0008`, and the practical rule is that new schema changes are additive migrations after `0024`. See [New migration](/docs/development/new-migration).
+
+</Callout>

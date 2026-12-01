@@ -1,0 +1,132 @@
+---
+title: "Determinism"
+description: "How the desk stays replayable: time as a parameter, the Clock trait, simulated bar time, seed-42 replays and canonical digests."
+---
+
+A fixture session must give the same economics every time. If two replays of the same seed disagree, something non-deterministic leaked into the sizing, gating, fill or booking path. This page lists the rules that prevent it and the mechanism that detects it.
+
+## Time is a parameter
+
+The pure crates (`crates/domain`, `market`, `features`, `strategy`, `risk`, `execution`, `sim`, `ledger`) never read the wall clock. They receive an explicit timestamp, snapshot or config and return a decision. The only `Utc::now()` in those crates is inside `SystemClock`, in `crates/domain/src/time.rs`:
+
+```rust
+// crates/domain/src/time.rs
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> { Utc::now() }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FixedClock(pub DateTime<Utc>);
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> { self.0 }
+}
+```
+
+Services own an `Arc<dyn Clock>` (`WorkerCtx.clock` in `services/account-worker/src/lib.rs`, the API state in `services/desk-api/src/lib.rs`) and production wires `SystemClock`. Anything that needs "now" takes the clock or a timestamp from its caller. For example `storage::decisions::submit_proposal` takes `clock: &dyn Clock`, and the T1 live gate takes `gate.now`. Tests inject `FixedClock`.
+
+<Callout type="info" title="Where wall time still appears">
+
+`crates/storage` is not a pure crate. It reads the wall clock where the wall clock is the point: `Utc::now()` when computing the intent expiry in `storage::admission`, and `clock_timestamp()` inside SQL (`desk.reserve_entry`, `storage::dispatch::recheck`). Those are the wall-clock side of [Two expiries](/docs/concepts/two-expiries) and are not part of the economic digest.
+
+</Callout>
+
+## Simulated session time
+
+Fixture facts use sim time. The fixture session starts at `session_start` (`2026-11-20T15:00:00Z` in `fixtures/earnings-session/session.json`) and bar *i* is exactly *i* minutes later:
+
+```rust
+pub fn bar_time(session_start: DateTime<Utc>, bar: u32) -> DateTime<Utc> {
+    session_start + Duration::minutes(i64::from(bar))
+}
+```
+
+A run's clock (`storage::clock::RunClockDto`) carries `clock_kind` (`simulated` or `wall`), `bar`, `last_bar`, `session_start`, `pace_mode`, `pace_ms`, `speed` (1, 2 or 4), `paused`, `awaiting` and `terminal`. For a simulated run, `now` is `bar_time(session_start, bar)`. `decisions::RunRow::now_at` returns that for a fixture run and the injected wall clock for a Market run.
+
+The driver (`services/account-worker/src/driver.rs`) advances the clock one bar at a time. To keep replays identical it only ticks from the bar this worker actually processed (`storage::clock::advance_if`), because T1 moves an approved fixture run to its resume bar between steps. Ticking from the bar read at the start of the step would skip an unprocessed bar and send an approved entry one bar late, depending on scheduling. This is covered by the test `a_bar_moved_to_from_outside_is_processed_before_the_clock_leaves_it` in the same file.
+
+Pacing never changes economics: `pace_mode` `Instant` has zero delay, `Seed` is instant before bar 10, and otherwise a step waits `pace_ms / speed`.
+
+## The seed and the simulator
+
+`SimExchange` (`crates/sim/src/exchange.rs`) is the deterministic venue. Fills come from the fixture's `fill_schedule`, and the exchange state (orders, execution log, fault flags) serializes with `serde`, so a restarted worker resumes the same book (`SimExchange::load_or_new` refuses a state file that belongs to another session instead of silently starting a new one). Faults (`SimFaults`) such as a dropped ack or a disconnect are injected explicitly and fire at fixed points.
+
+The exchange holds a `SplitMix64` generator seeded from the run's seed (`crates/sim/src/rng.rs`), and a test pins its reference sequence (`splitmix64_matches_reference_sequence` in `crates/sim/tests/exchange.rs`: seed 0 yields `0xe220a8397b1dcdaf`, `0x6e789e6aa1b965f4`, `0x06c45d188009454f`).
+
+<Callout type="info" title="Current use of the seed">
+
+In the current code the generator is constructed and persisted with the exchange state, but nothing in production draws from it: the earnings fixture's fills are scheduled, not sampled. The seed still matters as a replay identity: it is sent when the replay creates its run, included in the run name and idempotency key (`replay:{seed}:{terms_digest}`), and reserved for any future stochastic behaviour. Do not assume a different seed changes fill prices today.
+
+</Callout>
+
+## Seed-42 replay
+
+`deskctl replay` runs a fixture session unattended and prints its economic event digest. The default seed is 42:
+
+```bash
+deskctl replay fixtures/earnings-session                   # seed 42, baseline variant
+deskctl replay fixtures/earnings-session --seed 42 --variant baseline
+```
+
+(`apps/deskctl/src/main.rs`: `seed: i64` with `default_value_t = 42`, `variant` default `baseline`; `--approve-stop` and `--approve-target2` answer the decision as the operator at an exact plan grid point.) See [Fixtures and replay](/docs/operations/fixtures-and-replay) for the full procedure.
+
+The invariant is: **two seed-42 replays produce identical economic events and the same digest.** `economic_digest` in `apps/deskctl/src/api.rs` builds it:
+
+1. Fetch the run's trace events and its final receipt.
+2. Stable-sort events by `occurred_at`, then `producer`, keeping each producer's own `seq` order. The research worker and the account worker append concurrently, so cross-producer seq order depends on scheduling; that interleaving is not economic, while every event time and each producer's sequence are.
+3. Keep only economic scalars (`economics`), using the fixed allowlist `ECONOMIC_KEYS` (`price`, `qty`, `fee`, `filled_qty`, `cash_reservation`, `net_contribution`, `llm_total`, `occurred_at`, and so on). Infrastructure ids are dropped, and a qualified execution id such as `E1@<intent id>` is reduced to `E1`.
+4. Hash the result with the canonical digest.
+
+```rust
+let digest = canonical_digest(&json!({"events": lines, "receipt": economics(receipt)}));
+```
+
+## Canonical digests
+
+A digest must not depend on key order, whitespace or float formatting. `crates/domain/src/digest.rs`:
+
+```rust
+pub fn canonical_json(v: &serde_json::Value) -> String { v.to_string() }
+
+/// "sha256:<hex>" of the canonical JSON form.
+pub fn canonical_digest<T: Serialize>(v: &T) -> String {
+    let value = serde_json::to_value(v).expect("digest input must be JSON-representable");
+    format!("sha256:{}", sha256_hex(canonical_json(&value).as_bytes()))
+}
+```
+
+The form is compact JSON with object keys sorted by Unicode code point (recursively), UTF-8 strings (not `\u`-escaped except control characters), integers as JSON numbers and decimals always as strings, hashed with SHA-256 and prefixed `sha256:`. This depends on `serde_json::Value` using its default sorted `BTreeMap`, so:
+
+<Callout type="error" title="Never enable serde_json preserve_order">
+
+`serde_json` must not enable the `preserve_order` feature anywhere in the workspace. With it, `Value` keeps insertion order and every canonical digest (proposal digest, terms digest, snapshot digest, economic digest) silently changes. The root `Cargo.toml` declares `serde_json = "1"` with no features; keep it that way.
+
+</Callout>
+
+The Python side matches it: `json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False)` (see `services/research-worker/src/research_worker/context.py`).
+
+Golden cases live in `contracts/test-vectors/numeric.json#canonical_digest`; that section is never edited:
+
+| Input | Canonical form | Digest |
+|---|---|---|
+| `{"b":"2","a":1}` | `{"a":1,"b":"2"}` | `sha256:f5906d39...5caaca` |
+| `{"amount":"2003.00","qty":40,"nested":{"k2":"v","k1":"50.05"}}` | `{"amount":"2003.00","nested":{"k1":"50.05","k2":"v"},"qty":40}` | `sha256:ed1909ea...cb37a24` |
+
+Because decimals are strings, `"50.0"` and `"50.00"` have different digests: scale is part of the value, which is another reason all money is formatted through `fmt2` before it is hashed.
+
+### Pinned digests
+
+Some values only the implementation can produce, such as digests over server-built objects. In `contracts/test-vectors/` they are marked with the literal `PINNED_FROM_IMPL` until the first green run of the owning slice records them; afterwards they are frozen and a change is a regression unless announced. A test that reads a pinned field must fail while it still holds the placeholder. See `contracts/test-vectors/README.md`.
+
+## Checklist for new code
+
+- Take `&dyn Clock` or a `DateTime<Utc>` parameter; never call `Utc::now()` in a pure crate.
+- Use `domain::time::bar_time` for sim-time facts, never `session_start + something` by hand.
+- Hash with `domain::digest::canonical_digest`, never `to_string()` of a struct or a `HashMap` iteration.
+- Prefer `BTreeMap` and sorted vectors in anything that is serialized into a digest.
+- Do not add a field to the economic digest unless it is truly economic; add it to `ECONOMIC_KEYS` deliberately.

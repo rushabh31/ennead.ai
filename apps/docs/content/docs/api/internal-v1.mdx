@@ -1,0 +1,122 @@
+---
+title: "Internal API (v1)"
+description: "The 22 /internal/v1 routes the research worker uses, grouped by purpose, with request fields, responses and error behaviour."
+---
+
+`contracts/openapi/internal.v1.yaml` describes the narrow, versioned surface that `services/research-worker` uses. It is served by the same Rust process as the public API (handlers in `services/desk-api/src/routes/internal_research.rs`, `internal_trading.rs`, `internal_usage.rs`, `market.rs`, `models.rs` and `admin.rs`) but is reachable only on the Compose `book` network and only with `Authorization: Bearer <service token>`. See [Authentication](/docs/api/authentication#the-service-token) for the token and the `X-Desk-Tenant` header.
+
+<Callout type="info" title="Deviation from the spec">
+
+The specification asks for Protobuf over gRPC between internal services. This release uses JSON over HTTP with the schemas in `internal.v1.yaml`; payloads are transport-neutral so a gRPC binding could be added without changing semantics. The contract records this as design doc deviation C-12.
+
+</Callout>
+
+## What the research worker can and cannot do
+
+The service identity can read pinned snapshot data, call the Rust scorer, sizer and scenario evaluator, append validated role outputs as trace events, reserve and settle model spend, and submit one typed proposal per run. It cannot dispatch intents, touch cash, approve or decline, read broker credentials or touch live access: **there is no live-access route under `/internal/v1`**, and the live and strategy-approval routes in `/v1` answer `401` to a service token. A model's text never advances a trade; the worker proposes and Rust recomputes, sizes and gates.
+
+Every route except the heartbeat carries `X-Desk-Tenant` (a UUID). The handler checks that the run, snapshot, attempt or check belongs to that tenant and opens an RLS-scoped transaction for it ([Tenancy](/docs/concepts/tenancy)). Rate limiting does not apply (the limiter only counts `/v1/` paths).
+
+```text
+LangGraph node            desk-api /internal/v1                   storage / crates
+--------------            ---------------------                   ----------------
+freeze   -----------------> GET  runs/{runId}/context
+collect  -----------------> GET  snapshots/{id}/evidence|features
+plan     -----------------> POST runs/{runId}/score        ----> crates/strategy scorer
+         -----------------> POST runs/{runId}/size-preview ----> crates/risk size_long
+(model call)  usage/reservations -> usage/attempts -> usage/attempts/{id}/settle
+every role -----------------> POST runs/{runId}/events      ----> trace append
+plan     -----------------> POST runs/{runId}/proposals     ----> T1 / admission
+review   -----------------> POST runs/{runId}/review       ----> T4 receipt settlement
+```
+
+## Run context, snapshot data and deterministic tools
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `GET /internal/v1/runs/{runId}/context` | none | `200` `RunContext`: `run_id`, `display_id`, `tenant_id`, `account_id`, `environment`, `variant`, `fixture`, `seed`, `graph_revision`, `required_roles`, `mandate` summary, `snapshot` manifest, pinned `profiles`, `budgets`, `clock`, `decision`, `position`, `exit_policy`, `decision_ttl_s`, `run_source`, `market_symbol`. The pinned inputs of a run. |
+| `GET /internal/v1/snapshots/{snapshotId}/evidence` | Query `ids` (comma-separated refs such as `E-14@1`; default all pinned). | `200` `{ snapshot_id, items }`. Only evidence pinned in the snapshot manifest, filtered by knowledge time. Text is untrusted data; `trusted` is always false. |
+| `GET /internal/v1/snapshots/{snapshotId}/features` | Query `instrument_id` (required). | `200` `FeatureSet`: `feature_version` (for example `features@1`), `window_end`, `lookback_bars`, `warmup_ok`, `quality_flags`, `values`. |
+| `POST /internal/v1/runs/{runId}/score` | none | `200` `Ranking`: `ranking_id`, `scorer_version`, `pairs`, `selected`, `runner_up`, `strongest_rejection`. Stage-2 ranking by the versioned Rust scorer; the agent never re-implements scoring. `409` on a Market run: the server scored it at start and refuses with the reason. |
+| `POST /internal/v1/runs/{runId}/size-preview` | `{ "instrument_id", "strategy_version" }` | `200` `SizingResult`: `sizing_id`, `quantity`, `limit_price`, `stop_trigger`, `fee_reserve`, `cash_reservation`, `planned_loss_at_stop`, `stress_exit_price`, `stress_loss`, `expected_model_cost`, `binding`, `gate_message`. All money is a string. Read-only, `risk::size_long` with the current mandate and account state. `422`, `409`. |
+| `POST /internal/v1/scenarios/evaluate` | `{ "run_id", "instrument_id", "strategy_version", "quantity" (int), "exit_price" (Decimal string) }` | `200` scenario result object. `409`. |
+| `GET /internal/v1/runs/{runId}/node-results/{logicalInvocation}` | none | `200` `NodeResult` (`node_id`, `attempt`, `status` of `accepted`, `rejected` or `expired`, `result_ref`, `actual_cost_usd`). Looked up before a paid model call so a retried invocation is not paid for twice. `404` if none. |
+
+## Trace events, proposals and the terminal outcomes
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `POST /internal/v1/runs/{runId}/events` | `role_output` (validated against `role-outputs.v1.json`), `node_id` (`freeze`, `plan`, `collect`, `challenge`, `select`, `authority`, `watch`, `review`), `attempt` (>= 1), `lease_epoch`, `input_hash`, `occurred_at`; optional `usage_attempt_ids`, `tool_calls`, `reasoning_tokens`, `evidence`. | `200` appended or replayed (re-posting the same `logical_invocation` returns the original `seq`). `409` stale lease epoch (`FENCED`). `422` schema or evidence validation failed. Every evidence id must be in the pinned manifest. The event type follows the role (coordinator `snapshot.pinned`, news `evidence.verified`, technical `features.checked`, quant `payoff.estimated`, selector `strategy.selected`, challenger `stress.tested`, planner `proposal.created`, monitor `position.reviewed`, reviewer `receipt.published`) and the producer is `research.<role>`. |
+| `POST /internal/v1/runs/{runId}/proposals` | `{ "proposal": proposal.v1.json, "sizing_id", "ranking_id" }` | `201` `ProposalOutcome`: `decision_id`, `proposal_digest`, `authority`, `status`, `expires_at`, `run_status`, `gate_message`. `422` for a terms mismatch or a policy rejection. `409` for a Market run (the server builds its own proposal at start; refused before the body is read). |
+| `POST /internal/v1/runs/{runId}/abstain` | `{ "reason_code", "message", "display"?: { "bar", "role" } }` | `200`. Terminal no-trade decision. `reason_code` is one of `BUDGET_EXHAUSTED`, `HARD_OBJECTION`, `STALE_SNAPSHOT`, `SCHEMA_FAILURE`, `DEADLINE`, `NO_ELIGIBLE_SCORE`, `PROFILE_REVOKED`, `PROVIDER_OUTAGE`, `POLICY_REJECTED`, `TERMS_INVALID`. Releases held usage reservations; receipt kind `abstained`. `409`. |
+| `POST /internal/v1/runs/{runId}/no-model-call` | `{ "role": "news_analyst", "reason_code": "fixture_provider", "budget_exhausted", "profile_revoked", "provider_outage", "deadline" or "schema_failure" }` | `200`. Market runs only. The worker sends a code, never text; the desk writes the "No model call" line as a `usage.recorded` tape event. One line per role and run; a repeat returns the first (`replayed: true`). `409` otherwise, `422` for any other role. |
+| `POST /internal/v1/runs/{runId}/review` | `{ "research_ticket": string or null }` | `200` receipt revision. The outcome reviewer's result triggers T4 receipt settlement; the receipt becomes final once every usage attempt is final. |
+
+How a proposal is handled depends on the mandate authority. With `review` the decision is `pending_approval` and the run shows "Review ready". With `auto_paper` the server immediately runs T1 with mandate authority and the run becomes `Accepted`. With `research_only`, or if a gate fails, the decision is `rejected` and the run is `Abstained`. The server recomputes sizing with `risk::size_long`; if the submitted terms differ, the request is refused with `422 VALIDATION` whose message starts `TERMS_MISMATCH:` and whose `next_action` is `abstain` (see [Errors](/docs/api/errors)). A decision gets two expiries that must never be mixed: the decision expiry is sim time and is checked only in T1 ([Two expiries](/docs/concepts/two-expiries)).
+
+<Callout type="warn" title="Market runs are server-driven">
+
+On a Market run (`run_source = market`) the server scores, sizes and gates at start from its own snapshot and builds the proposal itself. The worker may only post `news_analyst` events there (any other role is `422 POLICY_REJECTED`), and those events are commentary: they never change the run's proposal, decision or abstention. Alpaca market-data and news behaviour has been exercised against mock servers only, never against the real Alpaca data or news API.
+
+</Callout>
+
+## Model spend and usage accounting
+
+Spend is reserved before a model call, an attempt id is persisted before the provider request is sent, and the attempt is settled afterwards. The sequence is the basis of the receipt's cost lines; see [Costs](/docs/economics/costs). All costs are Decimal strings.
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `POST /internal/v1/usage/reservations` | `{ "run_id", "role", "logical_invocation", "max_cost" }` | `200` reservation. Admits only when `settled + reserved + max_cost <= limit` for both the run budget (mandate `per_run_model_cap`) and the day budget (`daily_model_budget`); it locks the run then day rows in that order. The same `logical_invocation` returns the existing reservation. `409 BUDGET_EXHAUSTED` otherwise, and the graph abstains. A revoked profile or disabled provider is `409 PROFILE_REVOKED`. |
+| `POST /internal/v1/usage/attempts` | `UsageAttemptStart`: `reservation_id`, `run_id`, `role`, `logical_invocation`, `attempt_no`, `provider_type`, `route`, `requested_model`, `profile_id`, `profile_revision`, `prompt_digest`, `context_digest`, `included_source_ids`, `excluded_source_ids`, `requested_at`, `is_fixture`. | `201` attempt with finality `in_flight`. Persist this BEFORE sending the provider request. |
+| `GET /internal/v1/usage/attempts` | Query `finality=pending` (required). | `200` attempts whose usage is still pending, for reconciliation. |
+| `POST /internal/v1/usage/attempts/{attemptId}/settle` | `UsageSettle`: `finality` (`final`, `pending` or `failed_unbilled`), `provider_request_id`, `resolved_model`, `raw_usage`, `normalized`, `tool_charges`, `estimated_cost`, `reported_cost`, `price_table_version`, `pricing_sku`, `observed_latency_ms`. | `200` `SettledAttempt` (`attempt_id`, `finality`, `cost`). `pending` keeps the reservation; it is never zero. |
+| `POST /internal/v1/usage/attempts/{attemptId}/reconcile` | `UsageReconcile`: `finality` (`final` or `failed`), `cost_usd`, `provider_request_id`. | `200` `SettledAttempt`. Settles a pending attempt from the provider's later usage record and publishes a new receipt revision. `404`, `409`. |
+
+## Provider credentials and model checks
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `GET /internal/v1/providers/{providerId}/credential` | none | `200` `ProviderCredential`: `provider_type`, `endpoint`, `method` (`session`, `vault`, `fixture` or `none`) and, for session credentials only, the `key` held in API memory. `Cache-Control: no-store`. Vault credentials return no key; the worker reads the mounted secret file. `404`, `409`. |
+| `GET /internal/v1/model-checks/{checkId}` | none | `200` `ModelCheckJobDetail`: `check_id`, `kind` (`provider_probe` or `profile_test`), `status`, `provider`, `model`, `profile`, `spend_limit`. Never carries a key. `404`, `409`. |
+| `POST /internal/v1/model-checks/{checkId}/result` | `ModelCheckResult`: `passed`, `detail`, `cost_usd`, `usage_attempt_ids`. | `200`. A passing `provider_probe` verifies the provider; a passing `profile_test` stores `tested_digest`, which `publish` requires. `404`, `409`. |
+
+These are the other half of the public `probe` and `test` routes: the public API queues the check, the worker runs it and reports here. See [Model gateway](/docs/research/model-gateway).
+
+## Market data and liveness
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `GET /internal/v1/market/news` | Query `account_id` and `symbol` (both required). | `200` `MarketNews`: `symbol`, `as_of`, `untrusted_text` (always true), `events`. Fresh, allowlisted, de-duplicated vendor news at wall-clock now. Headlines are untrusted, length-bounded data, never instructions; every vendor item stays `vendor_reported`. |
+| `POST /internal/v1/heartbeat` | `{ "worker_id", "provider" }` | `204`. The only route with no `X-Desk-Tenant`. Research worker liveness, shown in `GET /v1/admin/health-report`. |
+
+## Examples
+
+```bash
+BASE=http://api:8080
+SVC="Authorization: Bearer $DESK_SERVICE_TOKEN"
+TENANT="X-Desk-Tenant: $TENANT_ID"
+
+# the pinned inputs of a run
+curl -s "$BASE/internal/v1/runs/$RUN_ID/context" -H "$SVC" -H "$TENANT"
+
+# rank the candidates with the Rust scorer, then preview sizing for the winner
+curl -s -X POST "$BASE/internal/v1/runs/$RUN_ID/score" -H "$SVC" -H "$TENANT"
+curl -s -X POST "$BASE/internal/v1/runs/$RUN_ID/size-preview" \
+  -H "$SVC" -H "$TENANT" -H 'Content-Type: application/json' \
+  -d '{ "instrument_id": "<instrument id>", "strategy_version": "<strategy version id>" }'
+```
+
+```http
+POST /internal/v1/usage/reservations HTTP/1.1
+Authorization: Bearer <service token>
+X-Desk-Tenant: 00000000-0000-4000-8000-000000000001
+Content-Type: application/json
+
+{ "run_id": "<run uuid>", "role": "quant_researcher", "logical_invocation": "<run>:quant_researcher:1", "max_cost": "<Decimal string>" }
+```
+
+Angle-bracket values are placeholders. Role keys (`coordinator`, `news_analyst`, `technical_analyst`, `quant_researcher`, `strategy_selector`, `challenger`, `portfolio_planner`, `position_monitor`, `outcome_reviewer`) come from `defs.v1.json#/$defs/RoleKey`; the crew is described in [Agent crew](/docs/research/agent-crew).
+
+## Conformance
+
+`tests/contract/internal_models.py` parses recorded `/internal/v1` responses with the research worker's own Pydantic models, and `tests/contract/openapi_conformance.py` checks every recorded response against both OpenAPI documents; see [Contracts](/docs/api/contracts).

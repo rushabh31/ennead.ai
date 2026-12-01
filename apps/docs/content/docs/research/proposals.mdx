@@ -1,0 +1,182 @@
+---
+title: "Proposals"
+description: "The typed proposal the research worker submits, field by field, how the desk re-checks it, and why model text can never advance a trade."
+---
+
+A proposal is the research desk's only way to ask for a trade. It is a JSON document defined by `contracts/schemas/proposal.v1.json` (pydantic mirror: `Proposal` in `services/research-worker/src/research_worker/models.py`), submitted to `POST /internal/v1/runs/{runId}/proposals`, and treated by the desk as a **claim to be checked**, not as an instruction.
+
+## Rules that bind every proposal
+
+<Callout type="error" title="A model's text never advances a trade">
+
+Agents propose. Deterministic Rust decides, sizes and executes. The worker's models write `summary`, `display` and a typed `output` per role. None of those fields carries an order, a price or a quantity that the desk uses. Every number in a proposal comes from a Rust tool result (`score`, `size-preview`, `scenarios/evaluate`) that the worker fetched through `/internal/v1`, and the desk recomputes all of it before accepting the proposal.
+
+</Callout>
+
+1. **Terms come from tools, not models.** `Nodes.proposal` in `graph/build.py` builds the proposal from `SizingResult` (quantity, limit, stop, fee reserve, cash reservation, planned loss, stress exit and loss, expected model cost), the Rust ranking (pair, score, runner-up), the pinned snapshot and strategy digests, and the run context's exit policy and decision TTL. The planner's text is stored as an explanation on the trace and does not feed these fields.
+2. **The server never trusts the numbers.** The submitted terms are compared against `risk::size_long` and the gates. Any difference is rejected with 422 `TERMS_MISMATCH`.
+3. **The worker has no broker token and no cash access.** It holds a service token for `/internal/v1` only. It cannot place, cancel or amend an order, read the ledger or move cash. A test (`services/research-worker/tests/test_no_public_api.py`) asserts `api_client.py` never builds a path outside `/internal/v1`.
+4. **Authority is the desk's.** The worker cannot unlock live, change live limits or widen authority. The decision's authority comes back from the server (`approval_required`, `mandate_authorized` or `research_only`), and live orders additionally need the operator flag and the user's live-access steps. Live is off by default and gated. Alpaca live, and live Target 2, have never been exercised against the real service.
+5. **Failing closed.** Any problem builds an abstention, not a trade: missing exit policy (`TERMS_INVALID`), strategy not pinned in the snapshot (`STALE_SNAPSHOT`), no confirmed evidence (`NO_ELIGIBLE_SCORE`), deadline passed (`DEADLINE`).
+
+## Money format
+
+All money and price fields are **decimal strings** on the wire (`"2003.00"`), `Decimal` in Python (`DecimalStr` in `models.py`: parsed with a regex, serialised with `format(d, "f")`, never a float or exponent) and Rust `rust_decimal` in the desk. The contract pattern is `^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$`: at most 8 fractional digits. Proposal and receipt money is presented at exactly 2 dp, half-even rounding. See [money and decimals](/docs/concepts/money-and-decimals).
+
+## Fields
+
+`additionalProperties` is false: an unknown key is rejected. All fields below are required.
+
+### Identity and pinning
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema_version` | const `1` | contract version |
+| `run_id` | UUID | the run this proposal belongs to |
+| `account_id` | UUID | account the run is for |
+| `environment` | `paper` or `live` | must equal the run's environment |
+| `mandate_id` | UUID | mandate the run was started under |
+| `mandate_revision` | integer, at least 1 | must equal both the run's and the current revision |
+| `policy_digest` | `sha256:` plus 64 hex | digest of the mandate policy; must equal the mandate's |
+| `strategy_version` | string like `event-continuation@6` | pair's strategy; must equal Rust's selected pair |
+| `strategy_digest` | `sha256:` plus 64 hex | content digest of the strategy manifest; taken from the snapshot's pinned strategy |
+| `snapshot_id`, `snapshot_digest` | string, digest | the frozen snapshot the research read |
+| `variant` | `baseline`, `news_analyst` or `full_team` | must equal the run's variant |
+
+### The order
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instrument_id` | string, for example `SYN:KITE` | instrument |
+| `symbol` | string | ticker; the worker derives it from the part of `instrument_id` after the last colon, the desk compares it with the run's symbol |
+| `side` | const `buy` | long only in this release |
+| `order_type` | const `limit` | |
+| `quantity` | integer, at least 1 | whole shares; equals the server's sized quantity |
+
+### Money terms (decimal strings)
+
+| Field | Meaning |
+|---|---|
+| `limit_price` | entry limit |
+| `stop_trigger` | protective stop trigger |
+| `fee_reserve` | fee reserved against cash |
+| `cash_reservation` | `quantity * limit_price + fee_reserve` |
+| `planned_loss` | `quantity * (limit - stop + adverse_execution_per_share)` |
+| `stress_exit_price` | gap stress exit price |
+| `stress_loss` | positive dollars lost at the stress exit; see the `sizing` block of `contracts/test-vectors/numeric.json` |
+| `expected_model_cost` | expected model spend attributed to the run |
+| `currency` | const `USD`; only USD is enabled |
+
+### Score and evidence
+
+| Field | Type | Meaning |
+|---|---|---|
+| `score_bp` | decimal string | Rust's score for the selected pair, in basis points |
+| `runner_up` | object or `null` | `{strategy_version, instrument_id, score_bp}` of the second-ranked pair |
+| `evidence_refs` | list of strings, at least 1 | evidence that supports the selection |
+
+The worker picks `evidence_refs` from confirmed releases in the snapshot: items about the selected instrument with category `issuer_release`, not a syndicated copy of another item and pinned in the snapshot. If there are none it falls back to the refs the News analyst cited. If there are still none, it abstains with `NO_ELIGIBLE_SCORE`.
+
+### Timing
+
+| Field | Meaning |
+|---|---|
+| `decided_at` | the snapshot's `as_of`, in **run-clock** time |
+| `expires_at` | `decided_at` plus the run's decision TTL (fixture default 60 seconds), also run-clock time |
+
+This is the **decision expiry**: it is sim time, and it is checked only in the T1 gate against the run clock. It is not the wall-clock intent expiry used later by `reserve_entry`. The desk requires `expires_at > decided_at` and `expires_at` no later than the latest expiry it allows. See [two expiries](/docs/concepts/two-expiries).
+
+### Exit policy
+
+`exit_policy` is a copy of the strategy's deterministic exit rules from the run context, executed by the Rust supervisor on each bar close and never by a model. The desk requires it to equal the server's policy exactly.
+
+| Field | Meaning |
+|---|---|
+| `protective_stop` | `{trigger, order_type: stop, native_required}` |
+| `scale_out` | `{trigger_close_gte, quantity}`: first target, sells `quantity` shares on the first close at or above the trigger |
+| `trailing_exit` | `{after_scale_out, trigger_close_lte}` |
+| `review_after_entry_bars` | the position monitor's summary is due this many bars after the entry is fully filled |
+| `time_stop_bar` | market exit for any remaining quantity on this bar (0 to 389; 0 to 23 on a fixture session) |
+| `final_target` | optional Target 2: `{trigger_close_gte}`; after the scale-out fills, sells the remainder at market on the first close at or above it |
+
+`final_target` is **omitted**, never `null`, when absent, so a policy without Target 2 digests exactly as before (`exclude_if` in `models.py`). Validation in the contract: stop below trailing trigger below scale-out trigger below final target, two decimals, and scale-out quantity below the proposal quantity.
+
+## Worked example (earnings fixture, Target 2 variant)
+
+Values from `contracts/test-vectors/plan-negotiation.json` and `fixtures/earnings-session/session.json`; ids are placeholders.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "00000000-0000-0000-0000-000000000001",
+  "account_id": "00000000-0000-0000-0000-000000000002",
+  "environment": "paper",
+  "mandate_id": "00000000-0000-0000-0000-000000000003",
+  "mandate_revision": 1,
+  "policy_digest": "sha256:<64 hex>",
+  "instrument_id": "SYN:KITE",
+  "symbol": "KITE",
+  "side": "buy",
+  "order_type": "limit",
+  "quantity": 40,
+  "limit_price": "50.05",
+  "stop_trigger": "49.50",
+  "fee_reserve": "1.00",
+  "cash_reservation": "2003.00",
+  "planned_loss": "24.80",
+  "stress_exit_price": "48.90",
+  "stress_loss": "46.60",
+  "expected_model_cost": "0.84",
+  "currency": "USD",
+  "strategy_version": "event-continuation@5",
+  "score_bp": "<decimal string>",
+  "runner_up": null,
+  "evidence_refs": ["E-14@1"],
+  "decided_at": "2026-11-20T15:10:00Z",
+  "expires_at": "2026-11-20T15:11:00Z",
+  "exit_policy": {
+    "protective_stop": { "trigger": "49.50", "order_type": "stop", "native_required": true },
+    "scale_out": { "trigger_close_gte": "50.75", "quantity": 25 },
+    "trailing_exit": { "after_scale_out": true, "trigger_close_lte": "50.60" },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 23,
+    "final_target": { "trigger_close_gte": "51.10" }
+  },
+  "variant": "full_team"
+}
+```
+
+Check: `40 * 50.05 + 1.00 = 2003.00` and `40 * (50.05 - 49.50 + 0.07) = 24.80`. Strategy digest, snapshot id and snapshot digest are omitted from the example for brevity but are required.
+
+<Callout type="info" title="Which strategy versions go live">
+
+The fixture version `event-continuation@5` is never live. `event-continuation@6` (Market, with the Target 2 final-target exit) is the intended live version; live eligibility is decided by `check_strategy` in `crates/storage/src/live_access.rs`: a version qualifies only if its manifest lists the `market` run source and it is either `approved` with a named reviewer or approved by a tenant user (`APPROVE`) at its current content digest. `@6` ships `draft`/`unreviewed`, so it can trade live only after that approval (see [Live trading](/docs/live-trading)). Existing mandates adopt `@5` or `@6` only when the user edits them. Live Target 2 has never run against the real Alpaca service. Live Target 2 has never run against real Alpaca.
+
+</Callout>
+
+## Submission and the server's response
+
+```text
+POST /internal/v1/runs/{runId}/proposals
+body: { proposal, sizing_id, ranking_id }
+```
+
+`sizing_id` and `ranking_id` identify the Rust tool results the proposal was built from. The desk then:
+
+1. Recomputes sizing and gates (`check_terms` in `crates/storage/src/decisions.rs`). It compares the schema version, ids, environment, mandate and revision, policy digest, instrument, strategy version, symbol, side, order type, variant, strategy digest, exit policy, snapshot id and digest, decided time, expiry window, quantity, cash reservation, limit, stop, fee reserve, planned loss, stress exit price, stress loss and expected model cost. Any difference is 422 `TERMS_MISMATCH`, which lists the violating fields. The graph abstains with `TERMS_INVALID`.
+2. Computes `proposal_digest = domain::digest::canonical_digest(proposal)` over the sorted-key JSON of every field. For this reason `serde_json` must not enable `preserve_order`.
+3. Creates the decision with its digest and expiry, and applies the mandate's authority:
+
+| Authority | Result |
+|---|---|
+| `review` | decision `pending_approval`; run `Review ready`; the graph interrupts at `authority` and waits for `run.resume` |
+| `auto_paper` | the T1 transaction runs at once with mandate authority; run `Accepted` |
+| `research_only`, or a gate refused | decision rejected; run `Abstained`; the response carries authority `research_only` or `gate` |
+
+A rejected policy is 422 `POLICY_REJECTED` (the graph abstains with the same code). Market runs get 409: the server builds its own proposal at start and the worker never proposes on one.
+
+The response, `ProposalOutcome`, carries `decision_id`, `proposal_digest`, `expires_at` and `authority`. The graph stores these and, if approval is required, interrupts with the `decision_id`, digest and expiry so the approval can be bound to **exactly** this proposal. On approval, the desk revalidates price, account revision, active authority, caps and strategy eligibility in T1 before anything is sent to a venue. See [trade lifecycle](/docs/concepts/trade-lifecycle) and [risk and mandates](/docs/trading/risk-and-mandates).
+
+## Role events versus the proposal
+
+The planner's tape event ("Plan v1 proposed", type `proposal.created`) is appended separately through `POST /runs/{runId}/events`. The proposal and the explanation are two different records: the event is commentary for the Agent Room, the proposal is the checked, digest-bound claim.

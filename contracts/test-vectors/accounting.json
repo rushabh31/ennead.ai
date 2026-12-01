@@ -1,0 +1,121 @@
+{
+  "$comment": "Order-reducer and ledger vectors (crates/execution, crates/ledger, storage booking T3). Sign convention for postings: debit = positive, credit = negative; every journal sums to 0 per currency. Mandate-tagged postings carry mandate_id; receipt 'broker cash' is the mandate allocation (2050.00) plus mandate-tagged cash:broker:trade_date postings.",
+
+  "ledger_accounts": ["cash:broker:trade_date", "cash:broker:settled", "securities:<instrument_id>", "equity:opening", "expense:broker_fees", "expense:research:llm", "expense:allocated:other", "payable:model_provider", "payable:platform_allocation", "pnl:realized"],
+
+  "fixture_journals": [
+    { "source_key": "opening:00000000-0000-4000-8000-000000000002", "kind": "opening", "postings": [["cash:broker:trade_date", "25884.60"], ["equity:opening", "-25884.60"]] },
+    { "source_key": "exec:E1", "kind": "entry_fill", "postings": [["securities:SYN:KITE", "800.00"], ["cash:broker:trade_date", "-800.00"]], "lot": { "open_execution_id": "E1", "quantity": 16, "unit_cost": "50.00" } },
+    { "source_key": "fee:E1", "kind": "fee", "postings": [["expense:broker_fees", "0.10"], ["cash:broker:trade_date", "-0.10"]] },
+    { "source_key": "exec:E2", "kind": "entry_fill", "postings": [["securities:SYN:KITE", "1201.20"], ["cash:broker:trade_date", "-1201.20"]], "lot": { "open_execution_id": "E2", "quantity": 24, "unit_cost": "50.05" } },
+    { "source_key": "fee:E2", "kind": "fee", "postings": [["expense:broker_fees", "0.10"], ["cash:broker:trade_date", "-0.10"]] },
+    { "source_key": "exec:X1", "kind": "exit_fill", "postings": [["cash:broker:trade_date", "1270.00"], ["securities:SYN:KITE", "-1250.45"], ["pnl:realized", "-19.55"]],
+      "lot_matches": [ { "lot": "E1", "quantity": 16, "basis": "800.00", "proceeds": "812.80", "realized": "12.80" }, { "lot": "E2", "quantity": 9, "basis": "450.45", "proceeds": "457.20", "realized": "6.75" } ] },
+    { "source_key": "fee:X1", "kind": "fee", "postings": [["expense:broker_fees", "0.10"], ["cash:broker:trade_date", "-0.10"]] },
+    { "source_key": "exec:X2", "kind": "exit_fill", "postings": [["cash:broker:trade_date", "759.00"], ["securities:SYN:KITE", "-750.75"], ["pnl:realized", "-8.25"]],
+      "lot_matches": [ { "lot": "E2", "quantity": 15, "basis": "750.75", "proceeds": "759.00", "realized": "8.25" } ] },
+    { "source_key": "fee:X2", "kind": "fee", "postings": [["expense:broker_fees", "0.10"], ["cash:broker:trade_date", "-0.10"]] },
+    { "source_key": "usage:<attempt_id> (x9, one per role)", "kind": "model_charge", "postings_per_role_cost": [["expense:research:llm", "+cost"], ["payable:model_provider", "-cost"]], "total": "0.72" },
+    { "source_key": "alloc:shared-research:2026-11-20:<decision_id>", "kind": "allocation", "postings": [["expense:research:llm", "0.12"], ["payable:platform_allocation", "-0.12"]] },
+    { "source_key": "alloc:other-compute:<decision_id>", "kind": "allocation", "postings": [["expense:allocated:other", "0.16"], ["payable:platform_allocation", "-0.16"]] }
+  ],
+  "fixture_totals": { "broker_cash_change": "27.40", "gross_realized": "27.80", "broker_fees": "0.40", "llm_total": "0.84", "other_allocated": "0.16", "net_contribution": "26.40", "account_cash_after": "25912.00" },
+
+  "reservation_trace": {
+    "$comment": "risk_reservation.remaining_usd and account.reserved_usd as fills consume the reservation (buy fill consumes qty*price + fee). Remainder released only at terminal disposition of the entry intent.",
+    "steps": [
+      { "after": "reserve_entry", "remaining": "2003.00", "account_reserved": "2003.00", "account_available": "23881.60" },
+      { "after": "E1 16 @ 50.00 fee 0.10", "remaining": "1202.90", "account_reserved": "1202.90", "account_available": "23881.60" },
+      { "after": "E2 24 @ 50.05 fee 0.10", "remaining": "1.60", "account_reserved": "1.60", "account_available": "23881.60" },
+      { "after": "entry intent terminal (filled) -> release", "remaining": "0.00", "account_reserved": "0.00", "account_available": "23883.20" },
+      { "after": "X1 proceeds 1270.00 fee 0.10", "account_available": "25153.10" },
+      { "after": "X2 proceeds 759.00 fee 0.10", "account_available": "25912.00" }
+    ]
+  },
+
+  "reducer_sequences": [
+    {
+      "name": "happy path with duplicate delivery",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["acknowledged", "SIM-1"], ["fill", "E1", 16, "50.00", "0.10"], ["fill", "E2", 24, "50.05", "0.10"], ["fill", "E2", 24, "50.05", "0.10"] ],
+      "expect_results": ["Applied", "Applied", "Applied", "Applied", "Duplicate"],
+      "expect_final": { "state": "filled", "filled_qty": 40, "leaves_qty": 0, "executions": ["E1", "E2"] }
+    },
+    {
+      "name": "conflicting duplicate opens a break",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["acknowledged", "SIM-1"], ["fill", "E1", 16, "50.00", "0.10"], ["fill", "E2", 24, "50.05", "0.10"], ["fill", "E2", 24, "50.10", "0.10"] ],
+      "expect_results": ["Applied", "Applied", "Applied", "Applied", "Conflict"],
+      "expect_final": { "state": "filled", "filled_qty": 40, "leaves_qty": 0, "executions": ["E1", "E2"] },
+      "expect_break": "conflicting_execution"
+    },
+    {
+      "name": "fill races a cancel request (spec 17 test 3)",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["acknowledged", "SIM-1"], ["fill", "E1", 16, "50.00", "0.10"], ["cancel_requested"], ["fill", "E2", 24, "50.05", "0.10"], ["cancel_rejected", "too_late_filled"] ],
+      "expect_results": ["Applied", "Applied", "Applied", "Applied", "Applied", "Applied"],
+      "expect_final": { "state": "filled", "filled_qty": 40, "leaves_qty": 0, "cancel_disposition": "too_late_filled" },
+      "expect_reservation_released": "1.60"
+    },
+    {
+      "name": "cancel after partial fill",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["acknowledged", "SIM-1"], ["fill", "E1", 16, "50.00", "0.10"], ["cancel_requested"], ["canceled"] ],
+      "expect_results": ["Applied", "Applied", "Applied", "Applied", "Applied"],
+      "expect_final": { "state": "canceled", "filled_qty": 16, "leaves_qty": 0, "cancel_disposition": "canceled" },
+      "expect_reservation_released": "1202.90"
+    },
+    {
+      "name": "fill before acknowledgement; late ack cannot rewind",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["fill", "E1", 16, "50.00", "0.10"], ["acknowledged", "SIM-1"] ],
+      "expect_results": ["Applied", "Applied", "Applied"],
+      "expect_final": { "state": "partially_filled", "filled_qty": 16, "leaves_qty": 24, "broker_order_id": "SIM-1" }
+    },
+    {
+      "name": "send timeout -> unknown; lookup resolves",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["send_timed_out"], ["lookup_found", "SIM-1", "accepted"] ],
+      "expect_results": ["Applied", "Applied", "Applied"],
+      "expect_final": { "state": "acknowledged", "filled_qty": 0, "leaves_qty": 40 }
+    },
+    {
+      "name": "send timeout -> lookup not found keeps unknown and forbids resend without verified idempotency",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["send_timed_out"], ["lookup_not_found"] ],
+      "expect_results": ["Applied", "Applied", "Applied"],
+      "expect_final": { "state": "submission_unknown", "filled_qty": 0, "leaves_qty": 40 },
+      "expect_effects_last": ["HoldReservation", "FreezeOverlapping", "EscalateReconciliation"],
+      "expect_resend_allowed": { "idempotent_client_order_id=false": false, "idempotent_client_order_id=true": true }
+    },
+    {
+      "name": "overfill is quarantined",
+      "order": { "quantity": 40, "side": "buy" },
+      "events": [ ["submitted"], ["acknowledged", "SIM-1"], ["fill", "E1", 30, "50.00", "0.10"], ["fill", "E9", 20, "50.00", "0.10"] ],
+      "expect_results": ["Applied", "Applied", "Applied", "Conflict"],
+      "expect_final": { "state": "partially_filled", "filled_qty": 30, "leaves_qty": 10 },
+      "expect_break": "position_mismatch"
+    }
+  ],
+
+  "protection_vectors": {
+    "$comment": "execution::plan_protection(held_qty, confirmed_protective_qty, pending_exit_qty) -> desired = held_qty - pending_exit_qty; command when desired != confirmed. Coverage shown in UI only after broker confirmation.",
+    "cases": [
+      { "held": 16, "confirmed": 0, "pending_exit": 0, "expect": { "desired": 16, "command": "place_stop 16" } },
+      { "held": 40, "confirmed": 16, "pending_exit": 0, "expect": { "desired": 40, "command": "replace_stop 40" } },
+      { "held": 40, "confirmed": 40, "pending_exit": 25, "expect": { "desired": 15, "command": "replace_stop 15" } },
+      { "held": 15, "confirmed": 15, "pending_exit": 15, "expect": { "desired": 0, "command": "cancel_stop" } },
+      { "held": 40, "confirmed": 40, "pending_exit": 0, "expect": { "desired": 40, "command": null } }
+    ]
+  },
+
+  "info_time": {
+    "$comment": "Spec 19.3 information-time test. market::evidence_as_of(items, cutoff) returns the latest revision per evidence_id whose known_at <= cutoff (knowledge time), independent of wall clock.",
+    "cases": [
+      { "cutoff": "2026-11-20T15:10:00Z", "expect_primary": "E-14@1", "expect_source_version": "release-v1" },
+      { "cutoff": "2026-11-20T15:11:59Z", "expect_primary": "E-14@1", "expect_source_version": "release-v1" },
+      { "cutoff": "2026-11-20T15:12:00Z", "expect_primary": "E-14@2", "expect_source_version": "release-v2", "expect_invalidation": "open positions referencing E-14@1 get an invalidation.opened event" },
+      { "cutoff": "2026-11-20T15:09:40Z", "expect_primary": null, "expect_source_version": null }
+    ]
+  }
+}

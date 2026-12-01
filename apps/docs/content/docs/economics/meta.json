@@ -1,0 +1,12 @@
+{
+  "title": "Ledger & economics",
+  "icon": "BookOpen",
+  "pages": [
+    "index",
+    "ledger",
+    "booking",
+    "receipts",
+    "trace",
+    "costs"
+  ]
+}

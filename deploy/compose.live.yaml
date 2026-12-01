@@ -1,0 +1,88 @@
+# Overlay: real-money routing to Alpaca LIVE. Off unless every step below is done.
+#
+# Alpaca live has never been exercised against the real service. Treat the first session as a
+# test with the smallest limits you can set.
+#
+# What has to hold before a live order is sent (each is checked by the API and again by this
+# worker at send time; any missing or unreadable condition refuses with LIVE_DISABLED):
+#   a. DESK_LIVE_TRADING=enabled (exactly) in deploy/.env or the shell, for the API and the worker.
+#   b. All five live-access steps done in the app and unlocked by typing GO LIVE.
+#   c. The live authority has not expired or been revoked.
+#   d. The live account's active connection is Alpaca live (Robinhood live is always refused).
+#   e. The run is a Market run (real quotes from DESK_MARKET_DATA=live); fixture runs never route
+#      live.
+#
+# Switching on:
+#  1. Put the Alpaca LIVE order key id and secret in two files (never the paper key: the worker
+#     refuses a live key id equal to the paper one) and name them in deploy/.env, relative to
+#     deploy/:
+#       ALPACA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
+#       ALPACA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
+#     Likewise the live market-data key files:
+#       ALPACA_DATA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_data_key_id
+#       ALPACA_DATA_LIVE_SECRET_FILE=./secrets/alpaca_live_data_secret
+#     On Linux the files must be readable by uid 10001. Unset ones mount /dev/null (an empty key),
+#     which fails closed: the API cannot read the broker at GO LIVE and the worker does not start.
+#  2. Set DESK_LIVE_TRADING=enabled in deploy/.env.
+#  3. docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live up -d
+#     The live worker is in the `live` profile: without `--profile live` it is never started, and
+#     without the flag it refuses to start ("the alpaca-live gateway needs DESK_LIVE_TRADING=enabled").
+#  4. In the app, Go live: broker, paper proof, limits, authority, then type GO LIVE. The API reads
+#     the live account (id and cash) once at unlock; opening cash comes only from that read.
+#
+# Switching off: revoke in the app (entries stop at once), or unset DESK_LIVE_TRADING and
+# recreate the API and the worker. After revoke or expiry, protective stops, exits, cancels and a
+# flatten of an open live position still route while the flag is on. With the flag off the live
+# worker does not run, so an open live position relies on the stop resting at the broker.
+services:
+  api:
+    environment:
+      # Read once, at GO LIVE, to record the live account id and its cash.
+      DESK_ALPACA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_key_id
+      DESK_ALPACA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_secret
+    secrets: [db_api, service_token, alpaca_live_key_id, alpaca_live_secret]
+  account-worker-live:
+    image: ${DESK_IMAGE:?run deskctl init}
+    profiles: [live]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: unless-stopped
+    command: [worker, --gateway, alpaca-live]
+    environment:
+      DESK_DB_HOST: postgres
+      DESK_DB_NAME: desk
+      DESK_GATEWAY: alpaca-live
+      DESK_WORKER_ID: account-worker-live
+      DESK_LIVE_TRADING: ${DESK_LIVE_TRADING:-}
+      DESK_ALPACA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_key_id
+      DESK_ALPACA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_secret
+      DESK_ALPACA_LIVE_SYMBOL_MAP: ${DESK_ALPACA_LIVE_SYMBOL_MAP:-}
+      # Real quotes for Market runs. Only "live" matches this worker; it also needs the flag.
+      DESK_MARKET_DATA: ${DESK_MARKET_DATA_LIVE:-live}
+      DESK_MARKET_POLL_SECS: ${DESK_MARKET_POLL_SECS:-}
+      DESK_MARKET_FEED: ${DESK_MARKET_FEED:-}
+      DESK_ALPACA_DATA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_data_key_id
+      DESK_ALPACA_DATA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_data_secret
+    volumes:
+      - evidence:/var/lib/desk/evidence
+    networks: [book, live-broker-egress]
+    secrets:
+      - db_worker
+      - alpaca_live_key_id
+      - alpaca_live_secret
+      - alpaca_live_data_key_id
+      - alpaca_live_data_secret
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 512M}
+    depends_on: {migrate: {condition: service_completed_successfully}}
+networks:
+  # Outbound access for the live worker only.
+  live-broker-egress: {}
+secrets:
+  alpaca_live_key_id: {file: "${ALPACA_LIVE_KEY_ID_FILE:-/dev/null}"}
+  alpaca_live_secret: {file: "${ALPACA_LIVE_SECRET_FILE:-/dev/null}"}
+  alpaca_live_data_key_id: {file: "${ALPACA_DATA_LIVE_KEY_ID_FILE:-/dev/null}"}
+  alpaca_live_data_secret: {file: "${ALPACA_DATA_LIVE_SECRET_FILE:-/dev/null}"}

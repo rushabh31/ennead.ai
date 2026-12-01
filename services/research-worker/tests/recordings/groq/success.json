@@ -1,0 +1,34 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "id": "chatcmpl-rec-1",
+  "object": "chat.completion",
+  "model": "rec-groq-model",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "{\"ok\": true}"
+    },
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 900,
+   "completion_tokens": 210,
+   "completion_tokens_details": {
+    "reasoning_tokens": 60
+   },
+   "total_tokens": 1110
+  }
+ },
+ "expected_normalized": {
+  "uncached_input": 900,
+  "cached_input": 0,
+  "cache_write": 0,
+  "output": 210,
+  "reasoning": 60,
+  "reasoning_billing": "subset"
+ }
+}

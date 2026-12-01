@@ -1,0 +1,76 @@
+# Overlay: the account worker trades against Alpaca PAPER.
+#
+# Paper only. The worker fixes the base URLs to Alpaca's paper hosts (its allowlist); no variable
+# here can point it anywhere else. Live routing is a separate worker (compose.live.yaml).
+# One desk account per key (SC-12): the worker refuses to start unless exactly one paper `alpaca`
+# connection exists, and serves only that account.
+#
+# Switching on:
+#  1. Put the paper API key id in deploy/secrets/alpaca_key_id and its secret in
+#     deploy/secrets/alpaca_secret. On Linux the files must be readable by uid 10001 (mode 0644;
+#     the 0700 directory keeps other host users out).
+#  2. Close everything at the simulator (still running without this overlay): the switch is
+#     refused while positions, working or unsent orders, reservations or critical breaks are open.
+#     Save the Alpaca setup (Connections: environment Paper, endpoint
+#     https://paper-api.alpaca.markets).
+#  3. docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml up -d
+#     (add -f deploy/compose.build.yaml for local images; no --wait here, see below).
+#     While the account still routes to the simulator, the worker reads the paper account once,
+#     records the read and exits with "routes to simulator"; `restart: unless-stopped` repeats
+#     this with Docker's restart backoff.
+#  4. deskctl connection switch --to alpaca --reason "..."
+#     The read counts for two minutes: on "has not read the paper account", check the worker log
+#     and run the command again.
+#     The next restart of the worker serves the account; it waits up to 30 s for the simulator
+#     worker's lease to lapse. No manual restart is needed.
+#
+# Switching back is only possible while the account has no fill from Alpaca: after the first one
+# the switch is refused, because loss limits would stop seeing later simulator losses. Until then:
+# close everything at Alpaca, then
+#   deskctl connection switch --to simulator --reason "..."
+#   docker compose -f deploy/compose.yaml up -d
+# The second command is needed: the Alpaca worker releases the account within 10 s but runs no
+# simulator, so nothing trades until the account worker is recreated without this overlay.
+#
+# Symbols: the desk's symbols are synthetic (SYN:KITE), and Alpaca is sent nothing for one without
+# a mapping. Set the map before `up`, in the shell or deploy/.env, for example
+#   DESK_ALPACA_SYMBOL_MAP='{"SYN:KITE":"<a paper-tradable ticker>"}'
+# Fixture prices are made up: limits and stops will not match the real market of that ticker.
+# The worker reads the map when it starts (a connection's own map wins): recreate it after a change.
+#
+# "Test connection" for Alpaca: the API gets no key and calls no venue here. It reports whether the
+# account worker has read the paper account within the last two minutes.
+services:
+  api:
+    environment:
+      DESK_ALPACA_CHECK: worker
+  account-worker:
+    # The --gateway flag overrides DESK_GATEWAY, so both are set.
+    command: [worker, --gateway, alpaca-paper]
+    environment:
+      DESK_GATEWAY: alpaca-paper
+      DESK_ALPACA_KEY_ID_FILE: /run/secrets/alpaca_key_id
+      DESK_ALPACA_SECRET_FILE: /run/secrets/alpaca_secret
+      DESK_ALPACA_SYMBOL_MAP: ${DESK_ALPACA_SYMBOL_MAP:-}
+      # Market-data ingest (optional, off when unset): DESK_MARKET_DATA=paper reads Alpaca market
+      # data with the paper data key files below (only "paper" matches this worker), polling every
+      # DESK_MARKET_POLL_SECS (1-3600, default 5) from DESK_MARKET_FEED (iex | sip, default iex).
+      # Name the key files in deploy/.env, relative to deploy/:
+      #   ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_paper_data_key_id
+      #   ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_paper_data_secret
+      # Unset ones mount /dev/null (an empty key): the worker then refuses to start the ingest.
+      DESK_MARKET_DATA: ${DESK_MARKET_DATA:-}
+      DESK_MARKET_POLL_SECS: ${DESK_MARKET_POLL_SECS:-}
+      DESK_MARKET_FEED: ${DESK_MARKET_FEED:-}
+      DESK_ALPACA_DATA_PAPER_KEY_ID_FILE: /run/secrets/alpaca_paper_data_key_id
+      DESK_ALPACA_DATA_PAPER_SECRET_FILE: /run/secrets/alpaca_paper_data_secret
+    networks: [book, broker-egress]
+    secrets: [db_worker, alpaca_key_id, alpaca_secret, alpaca_paper_data_key_id, alpaca_paper_data_secret]
+networks:
+  # Outbound access for the account worker only.
+  broker-egress: {}
+secrets:
+  alpaca_key_id: {file: ./secrets/alpaca_key_id}
+  alpaca_secret: {file: ./secrets/alpaca_secret}
+  alpaca_paper_data_key_id: {file: "${ALPACA_DATA_PAPER_KEY_ID_FILE:-/dev/null}"}
+  alpaca_paper_data_secret: {file: "${ALPACA_DATA_PAPER_SECRET_FILE:-/dev/null}"}

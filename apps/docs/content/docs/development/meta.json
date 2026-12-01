@@ -1,0 +1,13 @@
+{
+  "title": "Development",
+  "icon": "Code",
+  "pages": [
+    "index",
+    "contributing",
+    "testing",
+    "ownership",
+    "claude-code-workflow",
+    "contract-changes",
+    "new-migration"
+  ]
+}

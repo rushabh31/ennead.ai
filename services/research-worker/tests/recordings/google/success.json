@@ -1,0 +1,35 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "responseId": "g-rec-1",
+  "modelVersion": "rec-google-model",
+  "candidates": [
+   {
+    "content": {
+     "role": "model",
+     "parts": [
+      {
+       "text": "{\"ok\": true}"
+      }
+     ]
+    },
+    "finishReason": "STOP"
+   }
+  ],
+  "usageMetadata": {
+   "promptTokenCount": 2000,
+   "cachedContentTokenCount": 500,
+   "candidatesTokenCount": 400,
+   "thoughtsTokenCount": 150,
+   "totalTokenCount": 2550
+  }
+ },
+ "expected_normalized": {
+  "uncached_input": 1500,
+  "cached_input": 500,
+  "cache_write": 0,
+  "output": 400,
+  "reasoning": 150,
+  "reasoning_billing": "separate"
+ }
+}

@@ -1,0 +1,60 @@
+---
+title: "Agent Trading Desk"
+description: "A local multi-agent research desk that proposes trades, then lets deterministic Rust code score, size, gate, execute on paper and book them into a balanced ledger."
+---
+
+The Agent Trading Desk (UI name: **Ennead**) is a multi-agent research desk that runs locally, end to end. A crew of research roles written in Python and LangGraph proposes a trade. Everything that touches money is deterministic Rust: scoring, sizing, risk gates, execution on a **paper** venue, position supervision and double-entry booking into a balanced ledger. The Ennead UI, a React port of a fixed design reference, shows every step.
+
+<Callout type="warn" title="Safety posture">
+
+The desk is paper-only by default. A model's text never advances a trade: agents propose, deterministic Rust decides, sizes and executes. Live routing to Alpaca exists in code but is off and gated: it needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, all five live-access steps completed with GO LIVE typed, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. **Alpaca live (and live Target 2) has never been exercised against the real service.** See [Live trading](/docs/live-trading).
+
+</Callout>
+
+## What it does
+
+- **Research.** Nine roles, from the <Agent name="coordinator">Coordinator</Agent> to the <Agent name="reviewer">Reviewer</Agent>, gather evidence, rank strategies, challenge the idea and write a proposal. They run in `services/research-worker` and hold no broker token and no cash access. Every effect goes through the service-token API at `/internal/v1`.
+- **Decide.** A proposal becomes a decision only after pure Rust crates (`crates/market`, `crates/features`, `crates/strategy`, `crates/risk`) score it, size it and run the mandate gates. The accept transaction (T1) reserves cash and creates the order intent.
+- **Execute.** `services/account-worker` holds the writer lease, dispatches the intent through a `BrokerAdapter` (Simulator by default, Alpaca paper optional), books every fill exactly once, and supervises the open position.
+- **Account.** Fills become balanced journal postings. A receipt projects cost, model usage and outcome, and the trace records every step.
+- **Show.** `apps/desk-web` renders the run, proposal, approval, position and receipt. Money is always a string on the wire and in the UI, never a float.
+
+## The pipeline
+
+```text
+ research-worker (Python, LangGraph)            Rust, deterministic
+ ───────────────────────────────────           ─────────────────────────────────────────────
+  nine roles ──> proposal ──/internal/v1──>  desk-api: score, size, gates
+                                                    │  T1 accept: reserve cash, create intent
+                                                    ▼
+                                             account-worker (writer lease + epoch)
+                                                    │  T2 dispatch via BrokerAdapter
+                                                    ▼
+                                             Simulator / Alpaca paper
+                                                    │  executions
+                                                    ▼
+                                             T3 book fill ─> journal (balanced per currency)
+                                                    │  supervisor: stops, targets, flatten
+                                                    ▼
+                                             T4 settle receipt ─> trace + Ennead UI (SSE)
+```
+
+## Where to start
+
+<Cards>
+  <Card title="Getting started" href="/docs/getting-started">Run the desk on paper with fixtures, configure it and learn the vocabulary.</Card>
+  <Card title="Concepts" href="/docs/concepts">Trade lifecycle, invariants, money, determinism, the two expiries and tenancy.</Card>
+  <Card title="Architecture" href="/docs/architecture">Crates, services, transactions and the data model.</Card>
+  <Card title="Research" href="/docs/research">The agent crew, the LangGraph graph, the model gateway and autonomy.</Card>
+  <Card title="Trading" href="/docs/trading">Strategies, ranking, risk and mandates, execution, brokers, supervisor.</Card>
+  <Card title="Economics" href="/docs/economics">Ledger, booking, receipts, trace and costs.</Card>
+  <Card title="Live trading" href="/docs/live-trading">The gated, never-default path to Alpaca live, and how it fails closed.</Card>
+  <Card title="API" href="/docs/api">Public v1, internal v1, events, contracts and error codes.</Card>
+  <Card title="UI" href="/docs/ui">Screens, the Ennead design system, live mode and front-end architecture.</Card>
+  <Card title="Operations" href="/docs/operations">deskctl, database, deployment, replay, backup and troubleshooting.</Card>
+  <Card title="Development" href="/docs/development">Contributing, testing, ownership, contract changes and migrations.</Card>
+</Cards>
+
+## Source of truth
+
+The authoritative spec is `docs/requirements/specification.md`. Contracts under `contracts/` (OpenAPI, AsyncAPI, JSON Schemas, test vectors, reference DDL) are what the code conforms to. Where code and prose disagree, these pages follow the code and the contracts.

@@ -1,0 +1,120 @@
+---
+title: "Database"
+description: "PostgreSQL 16 setup, the application roles, the destructive make dev-db, and every migration from 0001 to 0024."
+---
+
+The desk keeps all state in one PostgreSQL 16 database. Only `crates/storage` touches SQL; the desk is a set of schemas, tables, row-level-security policies and grants that the migrations in `db/migrations/` create. See [Storage and transactions](/docs/architecture/storage-and-transactions) and [Data model](/docs/architecture/data-model) for the design.
+
+## Schemas
+
+| Schema | Content |
+|---|---|
+| `desk` | Every desk table (tenant, account, mandate, run, decision, order intent, ledger, trace, receipts, and so on) |
+| `research` | LangGraph checkpointer tables for the research worker. Role `desk_research` has `search_path = research`. |
+| `public` | `_sqlx_migrations`, sqlx's migration history |
+
+## Local development database
+
+Install and start PostgreSQL 16 (Homebrew on macOS):
+
+```bash
+brew install postgresql@16
+brew services start postgresql@16
+export DATABASE_URL=postgres://localhost:5432/desk_dev
+export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+```
+
+### make dev-db
+
+```bash
+make dev-db      # runs scripts/dev-db.sh
+```
+
+<Callout type="error" title="Destructive">
+
+`make dev-db` **drops and recreates `desk_dev`**. Never run it while another process, test run or agent is using that database. The script refuses to run unless `DATABASE_URL` names a database called exactly `desk_dev`, but it does not check for other users.
+
+</Callout>
+
+What `scripts/dev-db.sh` does, in order:
+
+1. Checks that `DATABASE_URL` names `desk_dev` and that PostgreSQL answers (`pg_isready`).
+2. Creates the roles `desk_api`, `desk_worker`, `desk_research` if missing, each `LOGIN PASSWORD 'dev' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`.
+3. `dropdb --if-exists desk_dev`, then `createdb desk_dev`.
+4. Installs `sqlx-cli` if absent and runs `sqlx migrate run --source db/migrations`.
+5. Runs `deskctl migrate --load-reference` (strategies, evidence, marks) and prints the count of strategy versions.
+
+To add the demo workspace and a sign-in URL for `pnpm dev`, run `scripts/dev-seed.sh` afterwards. It accepts only `desk_dev` or `desk_it_*` databases, runs `deskctl migrate --load-reference --seed`, registers a fresh random setup token, and prints `http://127.0.0.1:5173/setup?token=...` (valid 24 hours). It is safe to repeat: data is seeded once, the URL is new each time.
+
+Nothing writes to `desk_dev` except these scripts. Rust DB tests use `#[sqlx::test(migrator = "storage::MIGRATOR")]`, which creates a fresh database per test; Python tests use `desk_research_test_<pid>`; integration tests use `desk_it_<random>`.
+
+## Roles
+
+The application never connects as a superuser. Roles are created by `deskctl migrate --bootstrap-roles` (Compose) or `scripts/dev-db.sh` (local), always without `SUPERUSER` and without `BYPASSRLS`, so row-level security applies to every request.
+
+| Role | Used by | Notes |
+|---|---|---|
+| owner (`postgres` in Compose) | `migrate` service, backup and restore | Runs DDL. Password in `deploy/secrets/db_admin`. |
+| `desk_api` | `desk-api` (`deskctl serve`) | Public `/v1` and `/internal/v1`. Password `deploy/secrets/db_api`. Writes user-driven rows such as approvals, strategy approvals (0018) and decision amendments (0023). |
+| `desk_worker` | `account-worker` (`deskctl worker`) | Writer lease, dispatch, booking, reconciliation. Password `deploy/secrets/db_worker`. Cannot write memberships or broker-connection routing (0017). |
+| `desk_research` | research worker | Password `deploy/secrets/db_research`. Has no broker token and no cash access; every effect goes through `/internal/v1`. |
+| `desk_mcp` | the read-only SQL inspector in `.mcp.json` | Development only. Created by `.claude/mcp/postgres.sh` with `SELECT` on every schema, `default_transaction_read_only = on`, `statement_timeout = '15s'`, and `desk.tenant_id` fixed to the seed tenant so RLS shows the seed workspace only. |
+
+`desk_mcp` is not part of the Compose stack. Because `make dev-db` drops the database and the grants with it, reconnect the MCP server (`/mcp` in Claude Code) afterwards so `postgres.sh` reapplies the grants.
+
+### Tenancy and RLS
+
+Every private table uses row-level security keyed on `desk.current_tenant()`, which reads the setting `desk.tenant_id`. `storage::tx::scoped(pool, tenant)` sets it per transaction. Tests must run handlers as `desk_api` or `desk_worker`, never the superuser, or RLS proves nothing. See [Tenancy](/docs/concepts/tenancy).
+
+## Migrations
+
+Migrations live in `db/migrations/` and are embedded in the binary by `storage::MIGRATOR` (`sqlx::migrate!("../../db/migrations")` in `crates/storage/src/lib.rs`). `deskctl migrate` refuses a database that holds migrations the binary does not know, and `GET /v1/health` reports `ready: true` only when the recorded schema version is at least the embedded one.
+
+<Callout type="warn" title="Frozen migrations">
+
+Migrations `0001` to `0008` must never be edited. (The wording "0001 to 0006 frozen" in older notes is stale.) The applied set runs `0001` to `0024` with **no `0012`**: the number was skipped and is not used. A new migration takes the next number, `0025`, with RLS and grants included. See [New migration](/docs/development/new-migration).
+
+</Callout>
+
+| Migration | What it adds |
+|---|---|
+| `0001_identity.sql` | Schemas `desk` and `research`, the `environment` enum and `current_tenant()`; tenant, user, membership, session, setup token, account, account writer lease, broker connection, workspace preferences, activity. |
+| `0002_research_config.sql` | Global strategy-version registry (read-only to app roles); mandates and versions, allocations, model providers, prompt versions, model profile versions. |
+| `0003_market_research.sql` | Rights-tagged market data (snapshots, evidence, feature windows); workflow runs, run clock, research jobs, node results, candidate scores, usage budgets, reservations and attempts, research tickets. |
+| `0004_decisions_commands.sql` | Decisions, approvals, idempotency records, order intents, risk reservations, outbox, dispatch attempts, pause events. |
+| `0005_books_reconciliation.sql` | Executions, inbox, the balanced ledger (journal transactions, postings), lots and matches, marks, position episodes, reconciliation breaks, broker cursors. |
+| `0006_experience_billing.sql` | Trace events, projection watermarks, receipt revisions, charge allocation, evaluations and variants. |
+| `0007_revocation_and_health.sql` | A model profile revision can be revoked (a pinned run may no longer reserve model spend); health verifies the applied schema version. |
+| `0008_fix_wave.sql` | Least-privilege fixes from the 2026-11-30 fix wave: snapshots, feature windows and the tenant row immutable for app roles; narrowed `research_job` updates. |
+| `0009_live_access.sql` | Live access, gated not banned: the `desk.account` CHECK and trigger that refuse `entry_enabled` on a live row unless live access is unlocked, unrevoked, unexpired and has an Alpaca live connection; intents for `alpaca_live` only on live accounts. |
+| `0010_guards_prefs.sql` | Per-account automatic guards (no row means all guards on), workspace theme, live activity kinds. |
+| `0011_model_routing.sql` | Model catalog traits, routing presets (global reference data) and discarding staged profile drafts. |
+| `0013_market_data.sql` | Real market data and news for wall-clock Market runs, keyed by broker connection; per-connection symbol allowlist. |
+| `0014_run_source.sql` | `run_source`: `fixture` or `market`, set once at run start; the live gate refuses a live entry unless the run is `market`. |
+| `0015_market_runs.sql` | Market runs: market symbol and connection, wall-clock `run_clock` bars 0 to 389, CHECKs tying source to clock. |
+| `0016_venue_binding.sql` | Shared-venue binding (one broker account to one desk account) and `desk.venue_comparison` for shared Alpaca accounts. |
+| `0017_live_gate_hardening.sql` | Live gate hardening: daily-loss guard locked on in the live book, `account_guard.environment` immutable, `desk_worker` loses writes on membership and connection routing, live entry intent needs unlocked access. |
+| `0018_strategy_approval.sql` | Append-only human approval of a strategy version for live entries, digest-bound. Approval alone never unlocks live. |
+| `0019_market_quote_executable.sql` | A one-sided, zero or crossed quote is recorded as "not executable" so it supersedes the last good quote. |
+| `0020_intent_kind_side.sql` | Order intent kind and side agree: the desk is long only (entries buy; stops, exits and flattens sell). |
+| `0021_alpaca_paper_taken.sql` | `SECURITY DEFINER` boolean function telling the API whether the install's Alpaca paper account already serves a desk account. |
+| `0022_live_connection_exposure_guard.sql` | Trigger refusing to withdraw or rebind a live account's connection while it holds exposure. |
+| `0023_decision_amendment.sql` | The user's plan change on approval (stop, Target 2), stored beside the digest-bound proposal; append-only, inserted only on the accept path. |
+| `0024_workflow_run_fixture_t2.sql` | Widens the `workflow_run.fixture` CHECK so `earnings-session-t2` can run. |
+
+Each file's header comment states its intent; read it before relying on a table.
+
+## Inspecting a database
+
+```bash
+psql "$DATABASE_URL" -c 'select max(version) from public._sqlx_migrations where success'
+psql "$DATABASE_URL" -c 'select count(*) from desk.strategy_version'
+```
+
+Rows in private tables are only visible after setting the tenant (`SELECT set_config('desk.tenant_id', '<tenant-uuid>', false)`) as a non-owner role.
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

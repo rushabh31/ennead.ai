@@ -1,0 +1,215 @@
+"""Owner: task E. Entry point: heartbeat, lease a job, dispatch by kind."""
+
+import argparse
+import logging
+import signal
+import threading
+from dataclasses import replace
+from typing import Any, Literal
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
+from psycopg_pool import ConnectionPool
+
+from research_worker.api_client import InternalApi
+from research_worker.checkpoint import open_checkpointer
+from research_worker.checks import run_check
+from research_worker.config import Settings, load_settings
+from research_worker.gateway.registry import Gateway
+from research_worker.graph.build import compiled
+from research_worker.jobs import BadJob, Job, JobQueue
+from research_worker.reconcile import reconcile_tenant
+
+log = logging.getLogger(__name__)
+
+HEARTBEAT_S = 10.0
+RECONCILE_S = 600.0
+# the order in which a thread reaches its interrupts
+STAGE = {"run.resume": 1, "run.watch": 2, "run.review": 3}
+Outcome = Literal["done", "noop", "defer"]
+
+
+def _awaiting(snapshot: Any) -> str | None:
+    for item in snapshot.interrupts:
+        return item.value["await"]
+    return None
+
+
+def execute_job(graph: CompiledStateGraph, job: Job) -> Outcome:
+    """Advance the run's thread as far as this job allows."""
+    if job.kind != "run.start" and job.kind not in STAGE:
+        raise BadJob(f"unknown job kind {job.kind}")
+    config: RunnableConfig = {
+        "configurable": {"thread_id": str(job.run_id), "lease_epoch": job.lease_epoch}
+    }
+
+    def drive(value: Any) -> None:
+        graph.invoke(value, config, durability="sync")
+
+    snapshot = graph.get_state(config)
+    started = bool(snapshot.values) or bool(snapshot.next)
+    if job.kind == "run.start":
+        if not started:
+            drive({"tenant_id": str(job.tenant_id), "run_id": str(job.run_id)})
+            return "done"
+        if snapshot.next and _awaiting(snapshot) is None:
+            drive(None)  # an earlier attempt stopped between nodes
+            return "done"
+    elif started:
+        if job.kind == "run.resume":
+            if "disposition" not in job.payload:
+                raise BadJob("run.resume without a disposition")
+            value = {"disposition": job.payload["disposition"]}
+        else:
+            event = "position.opened" if job.kind == "run.watch" else "position.closed"
+            value = {"event": event}
+        if snapshot.next and _awaiting(snapshot) is None:
+            drive(None)
+            snapshot = graph.get_state(config)
+        awaiting = _awaiting(snapshot)
+        if awaiting == job.kind:
+            drive(Command(resume=value))
+            return "done"
+        if awaiting and STAGE[job.kind] > STAGE[awaiting]:
+            return "defer"
+    elif job.kind == "run.resume" and "disposition" not in job.payload:
+        raise BadJob("run.resume without a disposition")
+    log.info("job %s (%s) for run %s: nothing pending, no-op", job.job_id, job.kind, job.run_id)
+    return "noop"
+
+
+class Worker:
+    def __init__(
+        self,
+        settings: Settings,
+        api: InternalApi,
+        queue: JobQueue,
+        graph: CompiledStateGraph,
+        gateway: Gateway | None = None,
+    ):
+        self.settings = settings
+        self.api = api
+        self.queue = queue
+        self.graph = graph
+        self.gateway = gateway or Gateway(api, settings)
+        self.current: Job | None = None
+        self._reconciled_at: float | None = None
+
+    def reconcile_if_due(self) -> None:
+        """Settle pending usage on startup and every ten minutes. Failures wait for the next."""
+        now = self.gateway.clock()
+        if self._reconciled_at is not None and now - self._reconciled_at < RECONCILE_S:
+            return
+        self._reconciled_at = now
+        try:
+            tenants = self.queue.tenants()
+        except Exception as e:
+            log.warning("usage reconciliation failed: %s", e, exc_info=True)
+            return
+        for tenant in tenants:
+            try:
+                reconcile_tenant(self.api, self.gateway, tenant)
+            except Exception as e:
+                log.warning("reconciliation of tenant %s failed: %s", tenant, e, exc_info=True)
+
+    def beat(self) -> None:
+        """Report liveness and keep the current lease. Failures are retried next beat."""
+        try:
+            job = self.current
+            if job and not self.queue.renew(job):
+                log.warning("lease of job %s was lost", job.job_id)
+            self.api.heartbeat(self.settings.worker_id, self.settings.provider)
+        except Exception as e:
+            log.warning("heartbeat failed: %s", e, exc_info=True)
+
+    def run_once(self) -> bool:
+        """Process at most one job. False when none was available."""
+        job = self.queue.lease_next()
+        if job is None:
+            return False
+        self.current = job
+        try:
+            if job.kind == "model.check":
+                run_check(self.api, self.gateway, self.queue, job)
+                self.queue.complete(job)
+            elif execute_job(self.graph, job) == "defer":
+                self.queue.fail(job, "waiting for an earlier step of the run", 5.0)
+            else:
+                self.queue.complete(job)
+        except BadJob as e:
+            log.error("job %s failed: %s", job.job_id, e)
+            self.queue.fail(job, str(e), None)
+        except Exception as e:
+            log.exception("job %s (%s) failed", job.job_id, job.kind)
+            self.queue.fail(job, f"{type(e).__name__}: {e}", float(2**job.lease_epoch))
+        finally:
+            self.current = None
+        return True
+
+
+def provider_mode(name: str) -> Literal["fixture", "profile"]:
+    """`live` is an alias of `profile`: each role profile picks its own adapter."""
+    return "fixture" if name == "fixture" else "profile"
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="research-worker")
+    p.add_argument("--provider", choices=["fixture", "profile", "live"], required=True)
+    p.add_argument("--once", action="store_true", help="process at most one job, then exit")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # request URLs add nothing to the job log
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    settings = replace(load_settings(), provider=provider_mode(args.provider))
+    api = InternalApi(settings.api_url, settings.service_token)
+    stop = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: stop.set())
+    try:
+        with (
+            ConnectionPool(settings.db_dsn, min_size=1, max_size=3) as pool,
+            open_checkpointer(settings.db_dsn) as saver,
+        ):
+            gateway = Gateway(api, settings)
+            queue = JobQueue(pool, settings.worker_id, settings.lease_s)
+            graph = compiled(saver, api=api, gateway=gateway)
+            worker = Worker(settings, api, queue, graph, gateway)
+            finished = threading.Event()
+
+            def heartbeat() -> None:
+                while not finished.wait(HEARTBEAT_S):
+                    worker.beat()
+
+            worker.beat()
+            thread = threading.Thread(target=heartbeat, name="heartbeat", daemon=True)
+            thread.start()
+            try:
+                while not stop.is_set():
+                    worker.reconcile_if_due()
+                    try:
+                        worked = worker.run_once()
+                    except Exception:
+                        if args.once:
+                            raise
+                        log.exception("job queue unavailable")
+                        worked = False
+                    if args.once:
+                        break
+                    if not worked:
+                        stop.wait(settings.poll_interval_s)
+            finally:
+                finished.set()
+                thread.join(timeout=HEARTBEAT_S)
+    finally:
+        api.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

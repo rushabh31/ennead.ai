@@ -1,0 +1,4 @@
+{
+  "$comment": "Hand-authored from Alpaca's public Trading API docs (one element of GET /v2/positions). Not a captured response; synthetic values.",
+  "body": { "asset_id": "00000000-0000-4000-8000-0000000000b1", "symbol": "KITE", "exchange": "NASDAQ", "asset_class": "us_equity", "qty": "40", "avg_entry_price": "50.03", "side": "long" }
+}

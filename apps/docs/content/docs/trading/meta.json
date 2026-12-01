@@ -1,0 +1,15 @@
+{
+  "title": "Trading engine",
+  "icon": "ChartCandlestick",
+  "pages": [
+    "index",
+    "strategies",
+    "candidate-ranking",
+    "risk-and-mandates",
+    "execution",
+    "brokers",
+    "supervisor",
+    "reconciliation",
+    "market-data"
+  ]
+}

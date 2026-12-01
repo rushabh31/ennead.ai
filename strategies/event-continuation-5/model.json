@@ -1,0 +1,31 @@
+{
+  "strategy_version_id": "event-continuation@5",
+  "lambda": "0.10",
+  "reserved_capital": "2000.00",
+  "rows": [
+    {
+      "instrument_id": "SYN:KITE",
+      "strategy_version": "event-continuation@5",
+      "ev_net": "12.80",
+      "lower_bound": "7.20",
+      "es95": "36.00",
+      "sample_size": 412,
+      "effective_sample": 138,
+      "model_support": true,
+      "capacity_ok": true,
+      "stress_ok": true
+    },
+    {
+      "instrument_id": "SYN:MRDN",
+      "strategy_version": "event-continuation@5",
+      "ev_net": null,
+      "lower_bound": null,
+      "es95": null,
+      "sample_size": 0,
+      "effective_sample": 0,
+      "model_support": true,
+      "capacity_ok": true,
+      "stress_ok": true
+    }
+  ]
+}

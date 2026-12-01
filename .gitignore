@@ -1,0 +1,26 @@
+target/
+node_modules/
+.venv/
+dist/
+secrets/
+*.local
+.env
+deploy/.env
+__pycache__/
+*.tsbuildinfo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+test-results/
+playwright-report/
+.DS_Store
+tests/ui-parity/results/
+
+# local run state and machine-specific settings
+.stack-state/
+.claude/settings.local.json
+.impeccable/hook.cache.json
+apps/docs/.next/
+apps/docs/.source/
+next-env.d.ts
+*.zip

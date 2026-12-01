@@ -1,0 +1,144 @@
+---
+title: "Brokers"
+description: "The BrokerAdapter trait, the simulator and its faults, Alpaca paper, gated Alpaca live, the read-only Robinhood MCP adapter and the conformance suite."
+---
+
+`crates/brokers` is the only code that talks to a venue. Every venue implements one trait; the rest of the desk sees capabilities, typed outcomes and execution facts, never a venue's wire format.
+
+<Callout type="warn" title="What has and has not been exercised">
+
+Only the simulator is `paper_tested`. Alpaca paper was built from Alpaca's public documentation and tested against local mock servers only. Alpaca live has never been exercised against the real service, and live Target 2 has never run against real Alpaca. Robinhood live is refused and its tool names are unverified placeholders. The capability flags say so: `certified_against_mocks_only`, `never_exercised_against_real_service`, `unverified_tool_manifest`.
+
+</Callout>
+
+## The trait
+
+```rust
+#[async_trait]
+pub trait BrokerAdapter: Send + Sync {
+    fn kind(&self) -> GatewayKind;
+    async fn capabilities(&self, q: &CapabilityQuery) -> Result<Capabilities, BrokerError>;
+    async fn read_account(&self) -> Result<AccountSnapshot, BrokerError>;
+    async fn list_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError>;
+    async fn list_open_orders(&self) -> Result<Vec<BrokerOrder>, BrokerError>;
+    async fn get_order(&self, l: &OrderLookup) -> Result<Option<BrokerOrder>, BrokerError>;
+    async fn list_fills(&self, cursor: Option<String>) -> Result<FillPage, BrokerError>;
+    async fn preview(&self, r: &OrderRequest) -> Result<OrderPreview, BrokerError>;
+    async fn submit(&self, r: &OrderRequest, deadline: Duration) -> CommandOutcome;
+    async fn cancel(&self, r: &CancelRequest, deadline: Duration) -> CommandOutcome;
+    async fn replace(&self, r: &ReplaceRequest, deadline: Duration) -> CommandOutcome;
+    async fn subscribe_events(&self, from: Option<String>)
+        -> Result<BoxStream<'static, BrokerEvent>, BrokerError>;
+    async fn reconcile(&self) -> Result<ReconcileSnapshot, BrokerError>;
+}
+```
+
+Writes return a `CommandOutcome`, never an error: `Accepted { broker_order_id, native_status, response_digest }`, `Rejected { error, response_digest }` or `Unknown { reason, response_digest }`. Anything that does not prove acceptance or refusal is `Unknown`, and the order reducer then moves to `submission_unknown` ([execution](/docs/trading/execution)). Reads return `BrokerError`: `Rejected`, `Throttled`, `AuthExpired`, `RetryableRead`, `UnknownWrite`, `Unsupported`, `SchemaDrift`, `Scope`.
+
+A fill (`BrokerFill`) carries `execution_id`, optional `client_order_id`, side, `qty`, `price`, `fee` (all Decimal), `venue_time` and a `raw_digest`. `FillPage` adds `fee_corrections` and `unreadable` activities (a fill the adapter could not key is listed with its order's owner and never booked). A fee correction can be negative (a rebate) or `canceled`, which reverses a booked charge.
+
+## Capabilities
+
+`capabilities_for(kind, env)` returns the static defaults the API serves at `GET /v1/connections/{connectionId}/capabilities`. The schema is `contracts/schemas/broker-capabilities.v1.json`; `fractional_increment` is null because this release trades whole shares only.
+
+| | Simulator | Alpaca paper / live | Robinhood MCP |
+|---|---|---|---|
+| `support_status` | `paper_tested` | `proposed` | `proposed` |
+| Order types | market, limit, stop | market, limit, stop, stop_limit | market, limit |
+| Time in force | day | day, gtc, ioc, fok | day |
+| Native stop, replace, preview | yes | stop and replace yes, preview no | no |
+| `idempotent_client_order_id` | true | true (documented, mock-checked) | false |
+| History lookback | 1 day | 90 days | 30 days |
+| Rate limit per minute | 6000 | 200 | 60 |
+| Reconciliation delay | 0 | 30 s | 10 s |
+| `degraded_flags` | `simulated_fills` | `certified_against_mocks_only` | `unverified_tool_manifest` |
+
+For `(AlpacaLive, Live)` the flag `never_exercised_against_real_service` is added. A live entry for any other gateway gets `live_disabled`. `AlpacaLive` on paper gets `venue_environment_mismatch`.
+
+A strategy with `requires_native_protection` is ineligible on a venue with neither `brackets_oco` nor `native_stop`. No venue here offers brackets, so protection is always a separate native stop order.
+
+## Selecting a venue
+
+A worker serves one gateway, set by `DESK_GATEWAY` (`services/account-worker/src/lib.rs`):
+
+| Value | Notes |
+|---|---|
+| `simulator` | Per-run persisted simulators under `DESK_SIM_STATE_DIR` |
+| `alpaca-paper` | Keys from `DESK_ALPACA_KEY_ID_FILE` and `DESK_ALPACA_SECRET_FILE`; optional `DESK_ALPACA_SYMBOL_MAP` |
+| `alpaca-live` | Refused unless `DESK_LIVE_TRADING=enabled`, and refused with `DESK_READ_ONLY=1`. Keys from `DESK_ALPACA_LIVE_KEY_ID_FILE` and `DESK_ALPACA_LIVE_SECRET_FILE` |
+| `robinhood-mcp` | Only allowed with `DESK_READ_ONLY=1` |
+
+A command whose intent names a different gateway than the worker's is refused locally (`local:gateway_unavailable`); the worker never switches venues silently. A user picks where an account's orders go with the connections API (`PUT /v1/connections/{connectionId}`, `POST /v1/connections/{connectionId}/activate`) or `deskctl connection`; see [deskctl](/docs/operations/deskctl).
+
+## Simulator
+
+`crates/sim/src/exchange.rs` is a deterministic paper venue for one fixture session, wrapped by `crates/brokers/src/simulator.rs` (`SimulatorAdapter`), which saves its state file before reporting any change, so a failed write discards the change.
+
+Fill model (all fills are simulated):
+
+- Nothing fills on the bar an order is acknowledged (`ack_bar_offset` from the fixture).
+- Entry limit buys follow the fixture's `fill_schedule` and never go through their limit. In the earnings session: E1 16 shares at 50.00 one bar after the ack, E2 24 at 50.05 two bars after, with E2 delivered twice as a dedupe drill.
+- Market orders fill in full at the close of the next processed bar.
+- Other limit orders fill in full at the first later close that satisfies the limit.
+- Sell stops trigger when a later bar low is at or below the trigger and fill at `min(trigger, open)`.
+- Fee per execution comes from the fixture (0.10).
+
+Rejections by the simulator: `invalid_quantity`, `invalid_price`, `no_market_data` (wrong instrument), `stop_rejected` (see faults). A known client order id returns the original outcome, so resubmitting never doubles an order. Its only randomness source is a seeded `SplitMix64` that the current model does not draw from; two seed-42 replays produce identical economic events.
+
+### Faults
+
+`DESK_SIM_FAULTS` is a comma list parsed by `parse_faults`:
+
+| Fault | Effect |
+|---|---|
+| `drop_ack_once` | The first acknowledgement is lost, leaving a submission unknown |
+| `reject_stop_after_partial` | After any entry partially fills, every protective stop submit or replace is rejected |
+| `fill_after_cancel` | A cancel loses a race to a fill of the remainder |
+| `conflicting_duplicate` | Each repeated scheduled delivery arrives with price +0.05 |
+| `late_fee_after_close=<usd>` | An extra fee on the closing execution once flat |
+| `disconnect_at_bar=<bar>` | That bar is processed but none of its reports delivered |
+
+## Alpaca paper
+
+`crates/brokers/src/alpaca.rs`, `AlpacaPaperAdapter` over REST v2 and the `trade_updates` stream. Behaviours:
+
+- The paper adapter always refuses the live host and any host other than `paper-api.alpaca.markets` (a test flag allows a loopback mock). Redirects are never followed; `AlpacaConfig` and credentials never print in `Debug`.
+- A write is sent once. A `204` to a cancel means the venue took the request; the order ends on its `canceled` report.
+- A replacement is a new venue order. The adapter follows the `replaces` and `replaced_by` chain and reports it under the original client order id.
+- A second order under a client order id the venue already holds is refused with "client order id must be unique". The adapter answers that with a lookup, so a resend cannot double an order.
+- An execution's key is `<venue order id>:<cumulative filled quantity>` on both the activity and stream channels. A fill that is not whole shares is skipped and logged; a whole-share fill that cannot be keyed is listed in `FillPage.unreadable`.
+- Fee activities (regulatory SEC and TAF fees, which name the sold symbol) have their own history, read with the first page of a fill listing and with `reconcile`.
+- Desk instrument ids (for example `SYN:KITE`) are translated through the symbol map; a synthetic instrument without an entry is never sent to the venue.
+- Symbol-map env vars: `DESK_ALPACA_SYMBOL_MAP` (paper) and `DESK_ALPACA_LIVE_SYMBOL_MAP` (live), each a JSON object from desk symbol to venue symbol.
+
+Unverified assumptions are listed at the top of the source file (for example that a FILL activity carries `cum_qty`). They have been checked against mocks only.
+
+## Alpaca live (gated)
+
+The same adapter type with `AlpacaVenue::Live` (`AlpacaPaperAdapter::new_live`, `AlpacaLiveConfig`). It only makes sure it talks to `api.alpaca.markets` with live-tagged credentials; `AlpacaCredentials` carries a venue tag so paper keys never reach the live host and live keys never reach the paper host. Whether an order may go out is decided before the adapter is called, by the live gate, and is read fresh for every command:
+
+1. Operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker (the worker only has the live gateway when started with it).
+2. The five live-access steps completed and GO LIVE typed.
+3. The live authority has not expired and has not been revoked.
+4. The account's active connection is Alpaca live.
+
+Plus for entries: a strategy version approved for live ([strategies](/docs/trading/strategies#approval-for-live-entries)), and a binding that still names the venue account the live keys were verified to reach. Any missing or unreadable condition means `LIVE_DISABLED`. Agents and the research worker can never unlock live, change live limits or widen authority. Worker sweeps re-read the live venue's status and no-shorting setting and release the live lease if the keys reach another Alpaca account. See [live trading](/docs/live-trading).
+
+## Robinhood MCP
+
+`crates/brokers/src/robinhood_mcp.rs` speaks JSON-RPC 2.0 over streamable HTTP to an MCP server. Live execution is refused:
+
+- The tool names, argument shapes and result shapes are unverified placeholders, matched only by the mock server.
+- `writes_permitted(server_url)` is true only for loopback servers. Against any other server the adapter is read-only.
+- The server URL must be TLS, carry no credentials, and the config needs an `account_scope`; every result is filtered to that scope and rows without a matching `account_id` are dropped.
+- A `CertifiedManifest` pins each tool's name, schema SHA-256, access and the operation it maps to; a drifted manifest is a `SchemaDrift`.
+- There is no event feed: `list_fills` reads executions of the scoped orders with a `<executed_at>|<execution_id>` cursor.
+- The worker only starts this gateway with `DESK_READ_ONLY=1`.
+
+## Conformance suite
+
+`crates/brokers/src/conformance.rs` runs one scenario list against every adapter through a `ScenarioDriver` that makes the venue misbehave. A scenario the venue cannot express appears in neither list: `endpoint_discovery`, `account_reads`, `submit_and_lookup`, `partial_fills`, `cancel_fill_race`, `unknown_write`, `reconnect`, `throttling`, `fee_correction`, `tenant_isolation`, `unsupported_operations`, and `expired_auth` last because it leaves the adapter unauthorised. Corporate actions are not covered.
+
+## Where fills go next
+
+The worker pulls fills (`booking::sync_fills`, and `sync_shared` for a shared broker account), deduplicates by execution id, and books each exactly once into the ledger: see [booking](/docs/economics/booking). The Alpaca trade-update stream in `services/account-worker/src/feed.rs` applies fills and venue-side order changes as they happen; the periodic sweep covers whatever the stream misses.

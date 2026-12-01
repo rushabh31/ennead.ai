@@ -1,0 +1,100 @@
+---
+title: "Trace"
+description: "The per-run, append-only event log: envelope, gap-free sequencing, idempotent producers, the tape display block and streaming."
+---
+
+Every run, role step, risk decision, approval, order, fill, correction and receipt is one event in `desk.trace_event`. The trace is the audit story of a run; the ledger is the money story. Both are append-only, and they are written in the same transactions, so a booked fill and its `fill.booked` event commit or roll back together.
+
+The contract is `contracts/schemas/event-envelope.v1.json`. The writer is `storage::trace::append` in `crates/storage/src/trace.rs`.
+
+## Envelope
+
+| Field | Notes |
+|---|---|
+| `schema_version` | Constant `1` |
+| `event_id` | UUID, unique per tenant |
+| `type` | One of the 43 event types below (`EventType` in `crates/domain/src/events.rs`) |
+| `seq` | Per-run integer starting at 1, assigned inside the append transaction |
+| `tenant_id`, `account_id`, `run_id`, `decision_id` | Scope. `decision_id` is nullable |
+| `environment` | `paper` or `live` |
+| `parent_event_ids` | Strings pointing at earlier events (for example role events a decision was built from) |
+| `correlation_id` | Always the run id |
+| `causation_id` | Optional UUID of the cause |
+| `producer` | One of `research.<role>`, `account.gateway`, `account.supervisor`, `account.admission`, `account.settlement`, `api`, `market.resolve`, `strategy.baseline` (a pattern in the schema) |
+| `occurred_at` | Event time: sim time for fixture runs, venue time for fills |
+| `recorded_at` | Wall-clock ingestion time. Excluded from replay equality |
+| `strategy_version`, `evidence_refs` | Provenance |
+| `summary` | One user-visible sentence, at most 400 characters, never raw model reasoning |
+| `payload` | Typed per event; money as decimal strings |
+| `display` | The tape block (below), or `null` |
+| `tape` | `true` marks the candle-tape track |
+
+### Event types
+
+| Group | Types |
+|---|---|
+| Run and research | `run.created`, `snapshot.pinned`, `evidence.verified`, `features.checked`, `payoff.estimated`, `strategy.selected`, `stress.tested`, `challenge.raised`, `proposal.created`, `run.abstained` |
+| Approval | `approval.requested`, `approval.granted`, `approval.declined`, `approval.rejected`, `approval.expired` |
+| Risk and orders | `risk.reserved`, `risk.rejected`, `order.submitted`, `order.acknowledged`, `order.rejected`, `order.unknown`, `order.cancel_requested`, `order.canceled` |
+| Fills | `fill.booked`, `fill.duplicate`, `fill.conflict` |
+| Position | `protection.updated`, `protection.uncovered`, `position.opened`, `position.reviewed`, `exit.triggered`, `position.closed` |
+| Economics | `receipt.published`, `usage.recorded`, `budget.exhausted` |
+| Control | `invalidation.opened`, `pause.applied`, `pause.released`, `flatten.planned`, `reconciliation.break`, `writer.fenced`, `clock.changed`, `break.dispositioned` |
+
+## Appending
+
+`append(tx, tenant, NewEvent)` runs in the caller's transaction and does four things:
+
+1. Locks the run row (`SELECT ... FOR UPDATE` on `desk.workflow_run`). A missing run is `NotFound`.
+2. Looks up `(tenant_id, run_id, producer, producer_key)`. If it exists, returns the stored `seq` and `event_id` with `replayed: true` and writes nothing.
+3. Otherwise increments `workflow_run.last_seq` and uses the new value as `seq`. The lock makes the sequence gap free.
+4. Inserts the row, and, for a tape event whose bar the run clock has reached, writes the activity line.
+
+The unique constraint `UNIQUE (tenant_id, run_id, producer, producer_key)` is the idempotency contract: a producer chooses a logical key (for example `receipt:2` for the settlement producer, or `fill.duplicate:<intent id>:<execution id>` for the gateway) and can retry safely. Because `desk.trace_event` has `REVOKE UPDATE` for the app roles (migration `0006`), a stored event is final.
+
+## Who appends what
+
+The producers present in code are:
+
+| Producer | Appends |
+|---|---|
+| `research.<role>` | Role output events from the research worker, through `POST /internal/v1/runs/{runId}/events` (validated against `role-outputs.v1.json`, with optional `tool_calls`, `reasoning_tokens`, `evidence`) |
+| `api` | User-driven steps such as run creation and approvals |
+| `market.resolve` | Market run resolution |
+| `account.admission` | The T1 admission gate (risk reservation and rejection) |
+| `account.gateway` | Order and fill facts: `order.*`, `fill.booked`, `fill.duplicate`, `fill.conflict` |
+| `account.supervisor` | Position supervision (position, protection and exit events) |
+| `account.settlement` | `receipt.published` |
+
+Event order across producers is not economically meaningful (the research worker and the account worker append concurrently). The replay digest therefore sorts by event time and producer, keeping each producer's own `seq` order; see [receipts](/docs/economics/receipts).
+
+## The tape display block
+
+`display` drives the Agent Room candle tape. It has `bar`, `role` (`-1` for the paper gateway, `0..8` for crew roles), `kind` (`Observe`, `Decision`, `Order`, `Buy`, `Sell`, `Gate`, `Review`), `title`, `detail`, `qty` (signed share delta for fills) and `price` (a decimal string). A tape event must have the display fields set (a `CHECK` in migration `0006`).
+
+`bar` is a minute index. On a fixture run it is `0..23`; bar *i* is `2026-11-20T15:00:00Z + i min`. A Market run is on the wall clock, so migration `0015_market_runs.sql` widened the check to `0..389` (minutes of the regular session). Wire prices are normalized by `display_price`: `0`, otherwise at least two decimals.
+
+When the tape event is appended, if the run clock has already reached its bar, `write_activity` adds one `Paper trace` line to `desk.activity`: `<display_id> · <HH:MM> ET · <title>`. It skips the instant seed phase (`pace_mode = 'seed'`, bars up to 10) and de-duplicates by message. `activity_for_bar` back-fills lines when the clock advances past events appended earlier.
+
+Reads respect the clock: `list_after` with `visible_bar = Some(b)` returns events without a display block or with `display.bar <= b`, so a paced run does not show the future.
+
+## Streaming
+
+`desk.trace_event` has an `AFTER INSERT` trigger that calls `pg_notify('desk_trace', '<tenant>:<run>:<seq>')`. The API fans that out as Server-Sent Events:
+
+```http
+GET /v1/runs/{runId}/events?after=0
+Accept: text/event-stream
+```
+
+Details from `services/desk-api/src/routes/sse.rs`: it requires scope `trace:read`; `Last-Event-ID` wins over `?after=` on reconnect; `?format=json` returns `{"items": [...], "last_seq": N}` (page of 1000) instead of a stream; `?environment=` selects the book and a run of another tenant or environment is `NotFound`. The stream batches 500 events at a time, polls on a 1 second tick as a safety net and sends a keep-alive every 15 seconds. See [events](/docs/api/events) and [authentication](/docs/api/authentication).
+
+## Traces and the ledger
+
+The trace never stores balances; it points at them. `receipt.published` carries `revision`, `status`, `receipt_kind` and `net_contribution` (a string). The `desk.receipt_revision` row of an adjustment stores that event's id in `adjusting_event_id`, so a later correction of a final receipt can be traced to the event that announced it. Booking events carry `execution_id`, `intent_id`, `quantity` and `price` as strings, and the journal rows carry `run_id`, so a run's money can be joined to its trace by run and execution.
+
+## Related
+
+- [Booking](/docs/economics/booking) for the fill events.
+- [Concepts: determinism](/docs/concepts/determinism) for why `recorded_at` is excluded from comparisons.
+- [Research graph](/docs/research/graph) for the role events.

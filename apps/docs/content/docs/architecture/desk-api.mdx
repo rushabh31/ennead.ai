@@ -1,0 +1,145 @@
+---
+title: "desk-api"
+description: "Module-by-module tour of the Axum service that serves /v1, /internal/v1, the SSE stream and the built web app."
+---
+
+`services/desk-api` is the only HTTP surface of the desk. It connects to PostgreSQL as the `desk_api` role, resolves every request to a tenant, and delegates all SQL to `crates/storage`. It contains no business rules of its own beyond request validation, authorisation scopes and shaping responses: scoring, sizing, gates and the money transactions live in `crates/risk`, `crates/strategy` and `crates/storage`.
+
+## Source layout
+
+```text
+services/desk-api/src/
+  lib.rs            AppState, router(), serve(), SPA fallback
+  config.rs         ApiConfig::from_env
+  error.rs          ApiErrorResponse, correlation-id middleware
+  extract.rs        Principal, ServiceAuth, ServicePrincipal, IdempotencyKey, IfMatch, ApiJson
+  ratelimit.rs      per-tenant token buckets
+  sse.rs            SseHub: one LISTEN on desk_trace, per-run broadcast
+  models.rs         SessionKeyStore (provider keys, memory only)
+  routes/           one module per area, merged in routes/mod.rs
+  research/ trading/ economics/ platform/   area helpers (tests and shared helpers)
+  testkit.rs        test harness, behind the `testkit` feature
+```
+
+## Application state and the router
+
+`AppState` (`lib.rs`) is cloned into every handler:
+
+| Field | Purpose |
+|---|---|
+| `pool` | `sqlx::PgPool`, connected as `desk_api` (`storage::connect(url, 10)`) |
+| `cfg` | `Arc<ApiConfig>` |
+| `clock` | `Arc<dyn Clock>`, `SystemClock` in production, injectable in tests |
+| `sse` | the `SseHub` |
+| `session_keys` | `SessionKeyStore`: provider API keys entered for this session, held in memory only, never logged or stored |
+| `platform` | `PlatformState`: the research-worker heartbeat, rate-limit buckets and the session-to-tenant cache |
+| `scoring` | `Arc<dyn ScoringSource>`; always `NoCalibration` in production (no calibrated model exists for real symbols and none is read from files or configuration) |
+
+`router(state)` builds the application in this order:
+
+1. `routes::routes()` merges every area router (`routes/mod.rs`).
+2. A fallback: unknown paths under `/v1` or `/internal` answer with the JSON `NOT_FOUND` error; every other path serves the built UI from `DESK_WEB_DIR` with an `index.html` SPA fallback (when the variable is set).
+3. `ratelimit::apply` wraps the router in the per-tenant limiter.
+4. `error::correlation` is the outermost layer.
+
+`serve(cfg, shutdown)` binds `DESK_LISTEN`, serves with graceful shutdown, and cancels the SSE hub on shutdown so open streams end.
+
+## Configuration
+
+`ApiConfig::from_env` reads:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_LISTEN` | `127.0.0.1:8080` | bind address |
+| `DESK_DATABASE_URL` or `DESK_DB_HOST` / `DESK_DB_NAME` / `DESK_DB_USER` | name `desk`, user `desk_api` | connection; with the host form the password is read from the `db_api` secret file |
+| `DESK_MODE` | `paper` | `Environment` the API process serves |
+| `DESK_WEB_DIR` | unset | directory of the built UI |
+| `DESK_FIXTURES_DIR`, `DESK_STRATEGIES_DIR` | `fixtures`, `strategies` | reference data |
+| `DESK_SERVICE_TOKEN_FILE` | unset | file holding the `/internal/v1` bearer token; empty means every service call is rejected |
+| `DESK_COOKIE_SECURE` | off | `1` or `true` marks the session cookie `Secure` |
+| `DESK_LIVE_TRADING` | off | only the exact value `enabled` turns the operator flag on |
+
+`ApiConfig`'s `Debug` output never prints the database URL or the service token. See [Configuration](/docs/getting-started/configuration) for the full variable list.
+
+## Request pipeline
+
+```text
+ request
+   |
+   v
+ correlation        X-Correlation-Id (UUID) taken or created; echoed on the response and in error bodies
+   |
+ ratelimit          /v1 only, per tenant, reads and writes budgeted separately
+   |
+ extractors         Principal (session)  |  ServicePrincipal (service token + X-Desk-Tenant)
+   |                IdempotencyKey, IfMatch, ApiJson
+ handler            scope check -> storage call -> DTO
+   |
+   v
+ ApiResult<T>       StorageError / DomainError / ApiError -> ApiErrorResponse (contract Error body)
+```
+
+### Authentication and scopes (`extract.rs`)
+
+- **Human sessions.** `Principal` takes the token from the `Authorization: Bearer` header first, then from the `desk_session` cookie, hashes it with SHA-256 and calls the `desk.resolve_session` function (a narrow `SECURITY DEFINER` lookup, see [Data model](/docs/architecture/data-model)). The tenant, user and scopes come from the session row, never from the request. `Principal::require(scope)` answers `FORBIDDEN` when a scope is missing.
+- **Service calls.** `ServiceAuth` compares the bearer token with `DESK_SERVICE_TOKEN_FILE` over SHA-256 digests (constant time). `ServicePrincipal` additionally requires an `X-Desk-Tenant` UUID header: the research worker acts for the tenant of the job it holds, and RLS applies to everything it touches.
+- **Scopes in use**: `research:read`, `research:run`, `trace:read`, `trade:approve`, `risk:pause`, `risk:cancel`, `risk:flatten`, `mandate:write`, `mandate:activate`, `models:write`, `models:test`, `connection:read`, `connection:write`, `strategy:evaluate`, `workspace:write`, `admin:operate`, `dev:clock`.
+- **Protocol headers.** `Idempotency-Key` (8 to 200 characters; `required()` for commands that need it), `If-Match` (a revision as `3`, `"3"` or `W/"3"`), and `ApiJson`, whose rejection is the contract's `VALIDATION` error (422).
+
+See [Authentication](/docs/api/authentication).
+
+### Errors (`error.rs`)
+
+`ApiErrorResponse` wraps `domain::error::ApiError`. `?` works on `ApiError`, `StorageError` and `DomainError`. The HTTP status comes from the error code, and the body always carries `correlation_id`. See [Errors](/docs/api/errors).
+
+### Rate limiting (`ratelimit.rs`)
+
+A token bucket per tenant, applied to `/v1` requests that carry a session. The numbers are constants in the file:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `PER_MINUTE` | 300 | the tenant-wide ceiling |
+| `READS_PER_MINUTE` | 240 | budget of GET and HEAD (also the burst size) |
+| `WRITES_PER_MINUTE` | 60 | budget of every other method |
+
+Reads and writes are separate lanes so background polling can never starve a person's action. A refusal is `429 RATE_LIMITED` with `Retry-After` and retry class `safe`: the refused request never reached a handler, so repeating it (a write with the same idempotency key) is safe. Commands that reduce risk are exempt from the bucket: decline a decision, pause an account or mandate, cancel an order, cancel working orders, flatten and its preview, live revoke, and withdrawing a strategy approval. Approve and resume add risk and stay limited. The exemptions skip only the bucket; each call still goes through its own authorisation. The session-to-tenant lookup is cached for 60 seconds (at most 10,000 sessions) so limiting does not query on every request.
+
+### SSE hub (`sse.rs`)
+
+`SseHub` owns one `PgListener` on the `desk_trace` channel, started lazily on the first `subscribe(run)`. Each notification payload is `tenant:run:seq`; the hub forwards the new `seq` to a `tokio::sync::broadcast` channel per run (capacity 1024) and drops channels nobody watches. The listener reconnects with exponential backoff from 250 ms to 10 s. A notification carries no data: `routes/sse.rs` (`streamRunEvents`, `GET /v1/runs/{runId}/events`) re-reads from storage under the caller's tenant, so a missed notification only delays delivery. Streams also tick every second and send a keep-alive every 15 seconds; they accept `after` for resume and a `format` query for a JSON page instead of a stream. See [Events](/docs/api/events).
+
+## Route modules
+
+`routes/mod.rs` merges these modules. Public routes are under `/v1`, service routes under `/internal/v1`. For the complete route list see [Public API](/docs/api/public-v1) and [Internal API](/docs/api/internal-v1).
+
+| Module | Area | Routes (abridged) |
+|---|---|---|
+| `identity.rs` | setup, session, principal | `/v1/auth/setup`, `/v1/auth/logout`, `/v1/me`, `/setup` |
+| `workspace.rs` | preferences, activity log | `/v1/activity`, `/v1/activity/export` |
+| `mandates.rs` | mandate activate and pause | `/v1/mandates/{mandateId}/activate`, `.../pause` |
+| `research.rs` | run start, opportunities, strategy registry, evaluations | `/v1/mandates/{mandateId}/runs`, `/v1/runs/{runId}/opportunities`, `/v1/strategy-versions`, `/v1/evaluations` |
+| `runs_read.rs` | run read models | `/v1/accounts/{accountId}/runs`, `/v1/runs/{runId}`, `.../snapshot`, `.../evidence` |
+| `sse.rs` | run event stream | `/v1/runs/{runId}/events` |
+| `trading.rs` | decisions, account commands, orders, clock | `/v1/decisions/{decisionId}/approve`, `.../decline`, `.../requote`, `/v1/accounts/{accountId}/pause`, `.../resume`, `.../orders`, `.../flatten`, `/v1/orders/{intentId}/cancel`, `/v1/runs/{runId}/clock` |
+| `guards.rs` | automatic guards, bulk cancel of working entries | account guard and cancel-working routes |
+| `economics.rs` | summary, receipts, performance, attention | `/v1/accounts/{accountId}/summary`, `/v1/runs/{runId}/receipt`, `.../receipt/export`, `/v1/accounts/{accountId}/receipts`, `/v1/trades/{tradeId}/receipt`, `.../performance`, `.../attention` |
+| `models.rs` | providers, capabilities, role profiles, model checks | `/v1/providers`, `/v1/model-profiles`, `/v1/model-checks/{checkId}` |
+| `model_routing.rs` | model routing screen | `/v1/model-catalog`, `/v1/model-routing/summary`, `.../presets`, `.../discard`, `.../publish` |
+| `connections.rs` | broker connection tiles, drafts, read-only checks | `/v1/connections`, `/v1/connections/{connectionId}`, `.../test` |
+| `market.rs` | per-connection symbol universe, feed diagnostics, requote | `/v1/connections/{connectionId}/market-feed`, `/v1/runs/{runId}/requote` |
+| `live_access.rs` | live access: five steps, GO LIVE, revoke | `/v1/live-access`, `.../broker`, `.../limits`, `.../authority`, `.../unlock`, `.../revoke` |
+| `strategy_approval.rs` | approve or withdraw a strategy version for live entries | `/v1/strategy-approvals` |
+| `admin.rs` | health, reconcile, egress, breaks, research heartbeat | `/v1/health`, `/v1/admin/health-report`, `/v1/accounts/{accountId}/breaks`, `/internal/v1/heartbeat` |
+| `internal_research.rs` | research worker reads and role events | `/internal/v1/runs/{runId}/context`, `.../score`, `.../size-preview`, `/internal/v1/scenarios/evaluate`, `/internal/v1/runs/{runId}/events` |
+| `internal_trading.rs` | proposals and abstentions | `/internal/v1/runs/{runId}/proposals`, `.../abstain` |
+| `internal_usage.rs` | model spend control and outcome review | `/internal/v1/usage/reservations` and the attempt routes |
+
+`live_access.rs` and `strategy_approval.rs` take only a `Principal` (a signed-in person): none of their routes is under `/internal`, the service token is refused, and the storage functions refuse an actor who is not a user of the tenant. The research worker can never unlock live, change live limits or widen authority. Live trading is off by default; every live request is refused unless `DESK_LIVE_TRADING=enabled` is set and the rest of the live gate passes. Alpaca live has never been exercised against the real service.
+
+The helper modules `research/`, `trading/`, `economics/` and `platform/` hold shared validation (`optional_body`, `check_clock_request`, `path_id`, `revision`, `page_limit`), the mandate preview text builder (`platform::add_previews`, which sizes a sample entry with `risk::size_long`), and the area tests. The area word in each module path (`research`, `trading`, `economics`, `platform`) is what the filtered test commands in [Testing](/docs/development/testing) match.
+
+## What the API never does
+
+- It never sends an order. Approval inserts rows (T1); the account worker sends.
+- It never decides from model text. The research worker posts proposals; T1 recomputes sizing and gates on current state before reserving cash.
+- It never serves a tenant's data without an RLS-scoped transaction (`storage::tx::scoped` or `scoped_read`). See [Tenancy](/docs/concepts/tenancy).

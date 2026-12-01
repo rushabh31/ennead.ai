@@ -1,0 +1,35 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "id": "msg_rec_1",
+  "type": "message",
+  "role": "assistant",
+  "model": "rec-anthropic-model",
+  "content": [
+   {
+    "type": "thinking",
+    "thinking": "",
+    "signature": "x"
+   },
+   {
+    "type": "text",
+    "text": "{\"ok\": true}"
+   }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+   "input_tokens": 1200,
+   "cache_read_input_tokens": 300,
+   "cache_creation_input_tokens": 100,
+   "output_tokens": 250
+  }
+ },
+ "expected_normalized": {
+  "uncached_input": 1200,
+  "cached_input": 300,
+  "cache_write": 100,
+  "output": 250,
+  "reasoning": 0,
+  "reasoning_billing": "none"
+ }
+}

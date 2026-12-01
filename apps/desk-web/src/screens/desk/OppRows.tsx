@@ -1,0 +1,72 @@
+/** Mock `oppRows(list, compact)`: ranked candidate rows with the score bar. */
+import type { CandidateX } from '../../api/types';
+import { openDialog } from '../../shell/dialog';
+import { moneyStr } from '../../ui/format';
+import { Badge, Btn, Pair, Pill } from '../../ui/primitives';
+import { CandidateDialog } from './CandidateDialog';
+import { bp } from './data';
+
+export const openCandidate = (c: CandidateX): void => openDialog(c.sym + ' · ' + c.name, <CandidateDialog sym={c.sym} />);
+
+/** Score bar geometry: the only place a score is a number (pixels). */
+function bar(score: string | null) {
+  const s = score == null ? null : Number(score);
+  const w = s == null ? 0 : (Math.abs(s) / 25) * 100;
+  const left = s == null ? 20 : s >= 0 ? 20 : 20 - w;
+  return { s, w, left };
+}
+
+export function OppRows({ list, compact = false }: { list: readonly CandidateX[]; compact?: boolean }) {
+  return (
+    <div className="opps">
+      {list.map((c, i) => {
+        const { s, w, left } = bar(c.score);
+        return (
+          <div className={'opp' + (compact ? ' c' : '')} key={c.sym}>
+            <span className="rank" aria-hidden="true">
+              {i + 1}
+            </span>
+            <div className="listrow o-inst">
+              <Badge t={c.sym.slice(0, 2)} i={i} />
+              <Pair name={c.sym} sub={c.name} />
+            </div>
+            <div className="o-strat">
+              <span className="lab">Best strategy</span>
+              {c.strategy + ' v' + c.v}
+            </div>
+            <div className="o-score">
+              <span className="lab">
+                {'Score · '}
+                {c.score == null ? (
+                  'excluded'
+                ) : (
+                  <b className="mono" style={{ color: 'var(--text)' }}>
+                    {(s! > 0 ? '+' : '') + bp(c.score) + ' bp'}
+                  </b>
+                )}
+              </span>
+              <div className="scorebar" style={{ marginTop: 7 }}>
+                <i style={{ left: left + '%', width: w + '%', background: s! > 0 ? 'var(--green)' : 'var(--red)' }} />
+              </div>
+            </div>
+            <div className="o-n1">
+              <span className="lab">Net edge</span>
+              <span className="numv">{c.edge == null ? '—' : moneyStr(c.edge)}</span>
+            </div>
+            <div className="o-n2">
+              <span className="lab">Tail loss</span>
+              <span className="numv">{c.tail == null ? '—' : moneyStr(c.tail)}</span>
+            </div>
+            <div className="o-valid dim" style={{ fontSize: 12.5 }}>
+              {c.valid_until ?? ''}
+            </div>
+            <Pill cl={c.state === 'Eligible' ? 'mint' : ''}>{c.state}</Pill>
+            <div className="o-act">
+              <Btn label="Inspect" action="candidate" style_="sm" arg={c.sym} onClick={() => openCandidate(c)} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}

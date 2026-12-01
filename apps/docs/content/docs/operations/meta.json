@@ -1,0 +1,13 @@
+{
+  "title": "Operations",
+  "icon": "Terminal",
+  "pages": [
+    "index",
+    "deskctl",
+    "database",
+    "deployment",
+    "fixtures-and-replay",
+    "backup-and-restore",
+    "troubleshooting"
+  ]
+}

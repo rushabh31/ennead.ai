@@ -1,0 +1,139 @@
+---
+title: "Storage and transactions"
+description: "Scoped transactions, retry rules, trace append, idempotency and the T1 to T4 money transactions in crates/storage."
+---
+
+`crates/storage` is the only code in the workspace that contains SQL. Everything that moves money or changes order state happens in a small number of named transactions, each of which locks rows in a fixed order, re-checks what it depends on, and never makes a network call while open.
+
+## Transaction primitives (`tx.rs`)
+
+Every private table is under row-level security keyed on the transaction-local setting `desk.tenant_id`. `crates/storage/src/tx.rs` opens each transaction, sets its isolation level, and then runs `SELECT set_config('desk.tenant_id', <tenant>, true)`.
+
+| Function | Isolation | Use |
+|---|---|---|
+| `scoped(pool, tenant)` | `SERIALIZABLE` | every write and every money transaction |
+| `scoped_read(pool, tenant)` | `READ COMMITTED` | read-only projections |
+| `scoped_snapshot(pool, tenant)` | `REPEATABLE READ, READ ONLY` | one consistent snapshot across several reads |
+| `with_retry(pool, tenant, f)` | `SERIALIZABLE` | runs the closure, commits, and retries on a retryable failure |
+
+`with_retry` retries up to 5 times (`MAX_RETRIES`) when the error is `StorageError::Retryable`, with a delay of `10 << n` milliseconds plus up to 9 ms of jitter. `StorageError::from(sqlx::Error)` classifies SQLSTATE `40001` (serialization failure) and `40P01` (deadlock) as retryable. Because the closure runs again from the start, **it must re-read everything it checks**; the closure's error is returned unchanged and the transaction is rolled back.
+
+`StorageError` has these variants: `Sqlx`, `Retryable`, `NotFound`, `Conflict`, `Fenced`, `Api(ApiError)` and `Domain`. Converting to `ApiError` maps `NotFound` to `NOT_FOUND`, `Conflict` to `CONFLICT`, `Fenced` to `FENCED`, and anything else to `INTERNAL` with the database detail logged, never returned. A retryable failure surfaces as retry class `safe`.
+
+<Callout type="info" title="Tests run as the application roles">
+
+RLS only proves something when handlers run as `desk_api` or `desk_worker`, never as the superuser. Rust DB tests use `#[sqlx::test(migrator = "storage::MIGRATOR")]`, which gives each test a fresh database.
+
+</Callout>
+
+## Row-lock order
+
+Deadlocks are avoided by taking locks in one order. T1 locks, in sequence (`decisions::lock_admission`, `lock_run`): `desk.account`, `desk.mandate_allocation`, `desk.mandate`, then the `decision` row, then `desk.run_clock` and `desk.workflow_run`. Other transactions lock a subset in the same relative order. The account row is the serialisation point for everything that touches an account's cash: T1, T3, lease takeover (`storage::lease`), live-access unlock and revoke all lock it `FOR UPDATE`.
+
+## Trace append (`trace.rs`)
+
+Every state change a person might want to see is a `trace_event`. `trace::append(tx, tenant, NewEvent)`:
+
+1. Locks the `workflow_run` row `FOR UPDATE`, so `seq` is gap free.
+2. Looks up `(run, producer, producer_key)`; if it exists returns the existing `seq` with `replayed: true`. Producers are therefore idempotent.
+3. Increments `workflow_run.last_seq` and inserts the event with the new `seq`, its causal links (`parent_event_ids`, `causation_id`), `evidence_refs` and an optional `TapeDisplay` (bar, role, kind, title, detail, qty, price).
+4. When the event is a tape event whose display bar the run clock has already reached, writes the activity line (`<display_id> · <HH:MM> ET · <title>`) immediately. Lines for earlier-appended events are written later by `activity_for_bar`.
+
+The `desk.trace_event` table is append-only for the application roles, and an `AFTER INSERT` trigger calls `pg_notify('desk_trace', tenant:run:seq)`, which feeds the SSE hub in [desk-api](/docs/architecture/desk-api). `list_after(seq, visible_bar)` reads events for streams and exports. See [Trace](/docs/economics/trace).
+
+## Idempotency (`idempotency.rs`)
+
+`desk.idempotency_record` is keyed `(tenant_id, scope, idem_key)`. `lookup` returns `Miss`, `Hit { status, body }` (same request hash) or `Conflict` (same key, different hash, which becomes `IDEMPOTENCY_CONFLICT`). `request_hash` is the canonical digest of the request body, so key order and whitespace do not matter. Keys are 8 to 200 characters, enforced by a database CHECK and by the `Idempotency-Key` extractor. T1 uses scope `POST /v1/decisions/{id}/approve`.
+
+## T1: accept a proposal (`admission.rs`)
+
+**Entry points**: `accept`, `accept_acknowledged`, `accept_with_plan` and `accept_gated`, all through `accept_inner` and `accept_in_tx`. Triggered by `POST /v1/decisions/{decisionId}/approve` (a person) or by a mandate-authorised submission (`mandate_authority = true`). One `SERIALIZABLE` transaction in `with_retry`.
+
+Before the transaction: the idempotency key length is validated and `decisions::record_loss_state` updates the loss-limit state for the mandate.
+
+Inside the transaction, in order:
+
+1. **Idempotent replay.** A stored response for the same hash returns the prior disposition with `replayed = true`. A different hash is `IDEMPOTENCY_CONFLICT`. A decision already approved returns its disposition (two tabs, reloads).
+2. **Operator flag.** If the decision or request is live and `gate.operator_enabled` is false, `LIVE_DISABLED`. `accept` (without a gate) uses `LiveGate::off()`, so it refuses every live decision.
+3. **Locks** in the order above (`lock_admission`, the decision `FOR UPDATE`, `lock_run`).
+4. **Live gate** (live decisions only): `live_access::check_entry(tx, account, operator_enabled, now, run_source, mandate_authority)` evaluates the pure gate `domain::live::live_gate` on facts read under the same account lock that unlock and revoke take: the operator flag, the five-step live access unlocked and not revoked, the authority unexpired at the wall clock, the account's connection being Alpaca live, and the kind of run and review the entry needs. Any missing or unreadable condition is `LIVE_DISABLED`. A live approval from a person also needs the real-money acknowledgement (`LIVE_ACK_MESSAGE`) or it is a 422 before anything else is read. Exits, protective orders, cancels and flattens are checked separately and are never held back by authority expiry or revocation.
+5. **Verify the decision.** Digest, account, environment and expiry must match what the person saw. Status must be `pending_approval`; `expired` is refused; `superseded` is `REQUOTE_REQUIRED`; the authority must match (`approval_required` for a person, `mandate_authorized` for the desk); the run must not be terminal.
+6. **Decision expiry (run clock).** `run.now_at(gate.now) >= decision.expires_at` marks the decision `expired`, appends a trace event and returns `EXPIRED`. For a fixture run the clock is simulated session time; for a Market run it is the injected wall clock. This is the decision expiry, checked only here. See [Two expiries](/docs/concepts/two-expiries).
+7. **Plan override** (a person only, approval-required decisions only): validated on the grid by `risk::negotiate`, `terms_digest` must match, and a blocking loss issue is refused with the loss-limit gate message. A point equal to the crew point is no override.
+8. **Gates and mandate.** `decisions::gate_live` and the mandate's authority; the strategy manifest and the gateway of the account's connection (`connections::gateway_for_account`); a Market run cannot route to the simulator; native protection must be supported by the gateway's capabilities.
+9. **Recompute.** `decisions::recompute_run` recomputes sizing and gates on current state with `risk::size_long`. If the quantity or cash reservation differs from the proposal, the answer is `REQUOTE_REQUIRED` ("The sized terms changed since this decision. Requote it.").
+10. **Market-data checks** (Market runs): an executable quote must exist now (`QUOTE_STALE` otherwise), an indicative IEX quote must be within the mandate's quote-age limit, and open Market lots without a fresh mark block entries (`DAILY_LOSS_LATCHED`, loss limits unevaluable).
+11. **Live-only limits**: `live_access::check_strategy` (only an approved, reviewed strategy version opens live risk) and `limits::check_live_account` (the live allocation and daily ceiling shared by every live mandate of the account).
+12. **Amendment.** If a plan override survived, insert `desk.decision_amendment` immediately before the reservation, in the same transaction.
+13. **Reserve.** `SELECT desk.reserve_entry(...)` with `p_expiry` = the **intent expiry (wall clock)**: `wall + 24 h` for simulated-clock runs, `wall + (decision.expires_at - now)` (never negative) for wall-clock runs. The SQL function (migration `0004`) raises `invalid or expired terms`, `account admission failed` or `mandate allocation exceeded`; `reservation_error` maps these. On success it atomically moves cash from `available_usd` to `reserved_usd` on the account (only while `writer_epoch` matches, `entry_enabled`, not `paused`, `egress_enabled` and funds suffice) and on the mandate allocation, and inserts the `order_intent` (state `ready`), the `risk_reservation` (`held`) and the `outbox` row `entry.ready`.
+14. **Record the approval.** Insert `desk.approval` (`approved` or `mandate_authorized`), update the decision (`approved` or `auto_authorized`), append trace `approval.granted` and `risk.reserved`, and store the idempotency response.
+15. **Resume the run.** For a person's approval of a fixture run: enqueue the research job `run.resume`, set run status `Accepted` and `run_clock.bar = GREATEST(bar, approval_resume_bar)`, `awaiting = NULL`, `pace_mode = 'stream'`. For mandate authority the clock is left to the session driver. A Market run has no resume bar and is accepted at once.
+
+T1 never calls the venue. The worker's T2 claims the intent later and may still refuse it (revoked, paused, expired, live gate).
+
+## T2: dispatch (`dispatch.rs`)
+
+Run by the account worker. Claim, send and record are separate steps so that no transaction is open during the venue call.
+
+1. **Claim** (`claim_next_skipping`, one `with_retry` transaction): `lease::check(tx, account, epoch)` locks the account row and verifies the epoch. Select unpublished `outbox` rows for the account whose lease is free, expired or from an older epoch, ordered by `seq`, `FOR UPDATE SKIP LOCKED`. For each: a flatten order with no run joins the run holding the position; a cancel queued before the entry was ever sent is applied locally (`cancel_locally`); an account with `egress` off claims nothing; an entry that is expired is claimed anyway so the recheck can dispose of it; a fixture entry is claimable only once the clock reaches the approval resume bar; entries are skipped while blocked (`entry_blocked`) and sells while frozen (`sell_frozen`). The claim inserts a `dispatch_attempt` (`in_flight`, with the `client_order_id`), moves the intent to `submitting` and commits.
+2. **Recheck** (`recheck`, outside the venue call): revocation, pause, intent expiry (wall clock) and the egress flag. A refused or disposed command never reaches the venue. The worker adds its own preflight (gateway, live gate, market data) before this, in [account-worker](/docs/architecture/account-worker).
+3. **Send**: `adapter.submit`, `cancel` or `replace` with a deadline, outside any transaction.
+4. **Record** (`record_outcome`, a new transaction fenced by the epoch). `Accepted` becomes `acknowledged` plus the trace event. `Rejected`: a transient error (`transient:throttled`, `transient:auth_expired`, `transient:retryable`) is retried up to `ENTRY_TRANSIENT_CAP` (5) times for entries, then `transient:exhausted`; otherwise the order is rejected and the reservation released. `Unknown` becomes `submission_unknown`: the reservation is held, a break `unknown_submission` opens and overlapping actions are frozen. A command whose fate is unknown is never sent again without a venue lookup (`resend_allowed`), and only with the same `client_order_id` when the venue's capabilities report idempotent client order ids.
+5. **Lookup and recovery**: `unresolved`, `working_orders` and `apply_lookup` resolve unknown orders from `get_order` and `list_open_orders`. `abandon_in_flight(account, epoch)` turns the attempts of a replaced writer into unknown. On shutdown the worker marks its own in-flight attempts unknown.
+
+## T3: book an execution (`booking.rs`)
+
+`book_execution(pool, tenant, account, env, fill, run_bar)` and its fenced variants (`book_execution_fenced`, `book_fee_correction_fenced`, `reverse_venue_fee_fenced`) book one broker execution exactly once, returning `BookOutcome::{Booked, Duplicate, Conflict, External}`.
+
+1. Lock the `account` row; verify the writer epoch for the fenced variants.
+2. Resolve the intent by `client_order_id`.
+3. **Inbox.** Key `inbox(consumer 'broker.executions', message_key)` with the payload digest. Same key and same digest: `Duplicate`, trace `fill.duplicate` (non-tape). Same key and a different digest: critical break `conflicting_execution` and `Conflict`.
+4. **No local intent**: an order the desk never sent. The cash it moved is journalled as `external_activity`, a critical break is opened so an operator dispositions it before new exposure, and the outcome is `External`.
+5. **Apply** `execution::apply` to the order view (filled quantity can never decrease).
+6. **Insert** the `desk.execution` row.
+7. **Post** through the single ledger entry point `ledger::post_execution`: an entry fill (journal, lot and fee) or a FIFO exit (journal, `lot_match` and fee). Journals are idempotent by `source_key` (`journal_transaction.source_key UNIQUE` per tenant); balance per currency is enforced by the deferred constraint trigger `posting_balanced`. Postings come from the pure `crates/ledger`.
+8. **Cash and reservation.** Consume the reservation by `qty * price + fee`, update the account and mandate-allocation `available_usd` and `reserved_usd`. At a terminal disposition of an entry the remaining reservation is released.
+9. **Positions.** Update the `position_episode` and the desired protection, and append the tape event from the gateway tape templates.
+10. **Receipt.** `settlement::settle_receipt` is called inside the booking transaction for a closing fill, so the next receipt revision is published atomically.
+
+After commit, `latch_after_fill` latches a loss limit this fill breached, without waiting for the next decision. Its failure is only logged: a fill is never lost to a risk reading, and every new entry evaluates the breakers again.
+
+## T4: settle a receipt (`settlement.rs`)
+
+`settle_receipt(tx, tenant, run)` returns the new revision number, if one was written. It does nothing unless the run is declined, abstained, or has a closed position, and nothing when nothing changed since the last revision. Triggered on position close (provisional) and by `submit_review` and usage settlement (final).
+
+1. Load the run, the position episode and the decision. A fixture run uses its session's economics (allocations, evidence, marks, embedded at build time through `include_str!`); a Market run gets the same receipt from its own facts (real model charges, fills, ledger, vendor evidence) and no invented allocations.
+2. Fixture economics are stamped in simulated time at the moment the run ended, so a late charge never depends on the bar the clock has reached.
+3. Match usage attempts to the decision and post `model_charge` journals.
+4. Apply allocations with `ledger::allocate` and post `allocation` journals.
+5. `ledger::project_receipt` computes the projection; insert a `receipt_revision`. A revision is final only when no usage attempt is `pending` or `in_flight` and, for `full_team` runs, the outcome review is in.
+6. Append `receipt.published`. A late fee or correction posts a compensating journal and a new revision linked through `adjusting_event_id`.
+
+See [Receipts](/docs/economics/receipts) and [Booking](/docs/economics/booking).
+
+## Other transaction families
+
+| Module | Transaction |
+|---|---|
+| `lease.rs` | `try_acquire`, `renew`, `check`, `verify`: the writer lease and epoch |
+| `clock.rs` | run clock moves: `advance_if`, `settle_bar`, `market_tick`, controls |
+| `decisions.rs` | proposal submission, abstain, decline, requote (`submit_proposal`, `abstain`, `decline`, `requote`) |
+| `orders.rs` | the order journal, pause, cancel and flatten (`pause_account`, `request_cancel`, `preview_flatten`, `execute_flatten`) |
+| `live_access.rs` | the five steps, unlock, revoke, `check_entry`, `check_send_intent`, `withdraw_expired_entries`; each write is one serializable transaction that locks the live account row, as T1 does |
+| `reconcile.rs` | `compare_venue`, `record_broker_read`, breaks |
+
+## Invariants these transactions protect
+
+- **Exactly-once booking.** Inbox key plus `journal_transaction.source_key UNIQUE`.
+- **Balanced postings.** Per-currency balance checked in the database and by `ledger::is_balanced`.
+- **Append-only audit.** `activity`, `trace_event`, `pause_event`, `journal_transaction`, `posting` and `lot_match` have `UPDATE` revoked from the application roles; corrections are new rows or reversal journals.
+- **Fencing.** Every claim, outcome and booking checks `writer_epoch`.
+- **Money as Decimal.** Columns are `numeric(24,8)`; wire amounts at 2 dp, half-even.
+
+See [Invariants](/docs/concepts/invariants) and the [data model](/docs/architecture/data-model).
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

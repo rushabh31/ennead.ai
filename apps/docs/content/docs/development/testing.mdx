@@ -1,0 +1,147 @@
+---
+title: "Testing"
+description: "Every test layer in the repo, the exact commands to run each, database-per-test rules and how golden vectors are used."
+---
+
+The machine is shared with other agents. Run only the layer your change touches, `cargo check` before `cargo test`, and never `cargo test --workspace` or `make ci` unless you are the sole builder.
+
+## Layers at a glance
+
+| Layer | Where | Command |
+|---|---|---|
+| Rust unit and crate tests | `crates/*/src`, `crates/*/tests` | `cargo test -p <crate> --locked` |
+| Storage DB tests | `crates/storage/tests/*.rs` | `cargo test -p storage --locked` |
+| desk-api area tests | `services/desk-api/src/{research,trading,economics,platform}/**`, `services/desk-api/tests` | `cargo test -p desk-api --locked <area>` |
+| account-worker | `services/account-worker` | `cargo test -p account-worker --locked` |
+| Contract validation | `tests/contract/validate_contracts.py` | `make contracts` |
+| OpenAPI conformance | `tests/contract/openapi_conformance.py` | after `cargo test -p acceptance` |
+| Acceptance (end to end) | `tests/acceptance` | `cargo test -p acceptance --locked` |
+| Python research worker | `services/research-worker/tests` | see below |
+| Web unit tests | `apps/desk-web/src/**/*.test.{ts,tsx}` | `cd apps/desk-web && pnpm test && pnpm typecheck` |
+| UI parity (Playwright) | `apps/desk-web/e2e`, `tests/ui-parity` | `pnpm exec playwright test --project=<name>` |
+
+`make check`, `make test-rust`, `make test-py`, `make test-web`, `make contracts` and `make ci` wrap these. `make ci` runs contracts, then `cargo check --workspace --locked`, `cargo test --workspace --locked`, the Python tests and the web tests. It is heavy.
+
+## Rust
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2
+export DATABASE_URL=${DATABASE_URL:-postgres://localhost:5432/desk_dev}
+export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+
+cargo check  -p risk --locked
+cargo clippy -p risk --locked -- -D warnings
+cargo test   -p risk --locked
+```
+
+Pure crates (`domain`, `market`, `features`, `strategy`, `risk`, `execution`, `sim`, `ledger`) test without a database. After editing a shared file (`crates/domain/**`, or storage `lib`, `tx`, `trace`), also run `cargo check --workspace --locked` so dependents still compile.
+
+### Database tests: one fresh DB per test
+
+Rust tests that need Postgres use sqlx's per-test database:
+
+```rust
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn tenant_cannot_read_other_tenants_rows(pool: PgPool) { /* ... */ }
+```
+
+`storage::MIGRATOR` applies every file in `db/migrations` to a freshly created database, so a broken migration fails the whole storage suite. Rules:
+
+- Nothing writes to `desk_dev` except `scripts/dev-db.sh`.
+- Run handlers as the `desk_api` and `desk_worker` roles, never the superuser. RLS does not apply to the superuser, so a superuser test proves nothing about tenancy. The helpers in `crates/storage/src/testkit.rs` (`seeded`, `role_pool`, `second_tenant`) build a seeded tenant, a pool for a named role and a second tenant for cross-tenant assertions.
+- `services/desk-api/src/testkit.rs` provides `TestApp` (`new`, `get`, `post`, `internal_get`) that drives the router in-process.
+- Anything that listens binds `127.0.0.1:0` so the OS picks a free port.
+
+### desk-api area words
+
+desk-api tests live in module trees named after the four areas. The area word must appear in the module path so the filter picks the test up:
+
+```bash
+cargo test -p desk-api --locked research
+cargo test -p desk-api --locked trading
+cargo test -p desk-api --locked economics
+cargo test -p desk-api --locked platform
+```
+
+Examples of where they live: `services/desk-api/src/trading/tests.rs`, `services/desk-api/src/research/**`. A test whose path contains none of the four words is invisible to the area commands. Integration files in `services/desk-api/tests/` (`skeleton.rs`, `fix_loss_reset.rs`) run with the whole package.
+
+## Golden test vectors
+
+`contracts/test-vectors/` holds the values the code asserts against. Do not re-derive them in a test.
+
+| File | Covers |
+|---|---|
+| `numeric.json` | Scoring, sizing and canonical digest cases |
+| `accounting.json` | Ledger and booking |
+| `exit-rules.json` | Exit rules |
+| `earnings-session.json`, `earnings-session-t2.json`, `wide-spread-session.json` | Fixture sessions and expected receipts |
+| `plan-negotiation.json`, `room.json` | Trade plan negotiation and Agent Room projection |
+| `live-access.json` | Live-access steps |
+
+Some digest fields hold the literal `PINNED_FROM_IMPL` until the owning slice's first green run records them (see `contracts/test-vectors/README.md`). A test that reads a pinned field must fail while the placeholder remains and must not skip silently. After pinning, a change that moves the value is a regression unless intended and announced. `earnings-session.json` and the `canonical_digest` section of `numeric.json` are never edited.
+
+## TDD for reducers, gates, scorers and the ledger
+
+Write the failing test first, watch it fail for the right reason, then implement. This is mandatory for reducers, gates, scorers, the ledger and anything with a test vector. Confirm any new golden value comes from the spec, not from current code output.
+
+## Contracts
+
+```bash
+make contracts      # python3 tests/contract/validate_contracts.py
+```
+
+The script validates the OpenAPI and AsyncAPI documents, the JSON Schemas, the test vectors against their schemas, canonical digests, strategy manifest content digests, fixtures against the contracts and the earnings receipt. It needs Python with `jsonschema`, `referencing` and `PyYAML`, and prints `contracts ok` or the failures.
+
+`tests/contract/openapi_conformance.py` validates responses recorded by an acceptance run (`target/acceptance-responses/*.jsonl`) against the OpenAPI documents. Run it after `cargo test -p acceptance`, and delete that directory first to check a single run.
+
+## Acceptance
+
+```bash
+cargo test -p acceptance --locked
+```
+
+`tests/acceptance/tests/` holds end-to-end suites such as `journeys.rs`, `api_surface.rs`, `drills.rs`, `plan_replay.rs` and `market_proofs.rs`. Each run builds a throwaway database named `desk_it_<uuid>`, starts the API in-process as `desk_api` and a worker process on the simulator, then removes everything. It needs a running PostgreSQL. The `journeys` suite pins replay determinism: two seed-42 replays must produce identical economic events.
+
+<Callout type="warn" title="What the acceptance suite does not prove">
+
+No automated test reaches a real Alpaca host. Alpaca paper is covered with mocks, and Alpaca live (including live Target 2) has never been exercised against the real service. LLM providers are covered by the fixture provider and hand-written recordings only.
+
+</Callout>
+
+## Python research worker
+
+```bash
+cd services/research-worker
+uv run --frozen ruff check .
+uv run --frozen mypy src
+uv run --frozen pytest -q
+```
+
+`services/research-worker/tests/conftest.py` mocks the internal API with `respx` and creates a throwaway Postgres database named `desk_research_test_<pid>`. The worker's model gateway uses the fixture provider by default, so tests need no network or API key. `services/research-worker/tests/test_no_public_api.py` guards that the worker only reaches state through `/internal/v1`. Edited `.py` files under `services/research-worker` are auto-formatted by the `format-file.sh` hook if `.venv/bin/ruff` exists.
+
+## Web
+
+```bash
+cd apps/desk-web
+pnpm typecheck      # tsc -b --noEmit
+pnpm test           # vitest run, jsdom, src/**/*.test.{ts,tsx}
+pnpm build          # tsc -b && vite build
+```
+
+`src/__tests__/ennead8-css.test.ts` checks that `ennead8.css` still matches the reference by sha256. After a contract change, regenerate types first (`scripts/gen-contract-types.sh`, which runs `pnpm gen:api`).
+
+### UI parity (Playwright)
+
+```bash
+cd apps/desk-web
+pnpm exec playwright test --project=normalizer
+pnpm exec playwright test --project=structure     # reference vs app, 17 routes x 2 themes x 2 envs x 6 widths
+pnpm exec playwright test --project=flows-app
+pnpm exec playwright test --project=a11y-app
+```
+
+The app runs on Vite in mock mode (`VITE_MOCK=1`), so no database or worker is needed. Servers bind ephemeral ports on 127.0.0.1 and results land in `tests/ui-parity/results`. To drive the real backend, `tests/ui-parity/stack.sh` builds a throwaway stack with a fresh `desk_ui_<pid>_<n>` database; `stack.sh test` runs the suite in a phase with the operator flag unset and a phase with `DESK_LIVE_TRADING=enabled`, each on a fresh stack. That live phase runs against the simulator gateway, not a real broker.
+
+## Reporting results
+
+For each command report the command, PASS or FAIL and the counts (`test result: ok. N passed; M failed; K ignored`). Quote the first real error for each failure and list every `#[ignore]` or skipped test with its reason. If PostgreSQL is down (`pg_isready` fails), start it with `brew services start postgresql@16` rather than skipping database tests.

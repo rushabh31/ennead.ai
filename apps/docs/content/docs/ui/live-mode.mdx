@@ -1,0 +1,112 @@
+---
+title: "Live mode"
+description: "How the UI presents the gated live book: the amber accent, the live strip, the locked banner, the five-step live-access stepper and typing GO LIVE."
+---
+
+<Callout type="warn" title="Live trading is off by default and gated">
+
+An order reaches Alpaca live only when all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker; the user completed all five live-access steps and unlocked by typing GO LIVE; the live authority has not expired or been revoked; and the account's active connection is Alpaca live. Robinhood live is refused. The UI never enforces any of this. It reflects the server's verdict, which is checked again on every request (DB check, T1 gate `LIVE_DISABLED`, API 403, worker gateway allowlist). Failing closed is the rule: any missing or unreadable condition shows as locked.
+
+**Alpaca live, and live Target 2, have never been exercised against the real service.** The browser test stack in `apps/desk-web/e2e/stack/81-live-on.spec.ts` states this: with the operator flag on and no Alpaca host reachable, the unlock must fail closed, and recorded sessions in the live book never produce an order. See [Live trading](/docs/live-trading) for the server side.
+
+</Callout>
+
+## The Paper / Live switch
+
+The switch in the top bar selects the book. Its position lives in `apps/desk-web/src/theme/book.ts` and survives a reload of the tab through `sessionStorage` under `ennead-book` (a new tab starts on paper). It is separate from the theme.
+
+The switch position and the lock are deliberately two different things:
+
+| State | Source | Meaning |
+|---|---|---|
+| `env` (`paper` or `live`) | The user's choice, `setEnv` | Which book's data the screens read; whether `body.is-live` is set |
+| `liveArmed` | The server's `live_ready`, set by `BookBridge` (`src/theme/BookBridge.tsx`) | Whether the live book can trade. Starts false; "Nothing here enables trading: the server decides that on every request" (comment in `book.ts`) |
+
+`liveArmed` is never set from user input. Until the server says otherwise the live book shows as locked.
+
+## What changes in the live book
+
+### The amber accent
+
+`App.tsx` toggles `document.body.classList` with `is-live` whenever `env === 'live'`. `ennead8.css` re-points the accent variables, so every accent usage turns amber with no markup change (values in [Design system](/docs/ui/design-system)): `#F5B544` (hover `#F9CB78`, ink `#1F1400`) in dark and `#B25E09` (hover `#C26A0F`) in light. The dark page glow also changes from violet and green to amber and red.
+
+### The live strip
+
+`LiveStrip` in `apps/desk-web/src/shell/Nav.tsx` renders a hazard-striped strip above the top bar while the live book is selected. It reads "LIVE" and "You are in the live book. Orders you approve here go to your live broker account once live access is unlocked." When the book is armed and the authority has an expiry, the strip appends "Live authority expires" followed by the time (for example "16:00 ET", or "Dec 2, 16:00 ET" for a later day) so an expiring authority is visible before it locks the book.
+
+This sentence differs from the reference, which said no real order could be sent; the difference is a recorded deviation (`shell-live-strip` in `apps/desk-web/e2e/deviations.ts`).
+
+### The locked banner
+
+`LockedBanner` shows an attention item above every screen except Live access whenever the live book is selected and not armed.
+
+| Situation | Banner body |
+|---|---|
+| Ordinary, not yet set up | "Every screen works the same here, but nothing can be started or approved until you finish live access setup." with a "Set up live access" button to `#golive` |
+| Something concrete holds the book shut (operator flag off, revoked, expired authority, a connection that is not Alpaca live) | The server's `blocked_reason` text |
+| Live access not yet read, or the read failed | A message that the state is unknown; it never asks you to finish a setup that may already be done, and the shell retries the read within seconds |
+
+### Other live-only behaviour
+
+- **Safety controls**: the guards `stale_data`, `uncovered` and `authority_expiry` are shown checked and disabled, because the server answers 422 when they are switched off in the live book. A "Revoke live authority" slab calls `POST /v1/live-access/revoke`; revoke stays possible after the authority expired, and after a revoke there is nothing left to revoke.
+- **Agent Room**: Approve opens "Review live order" (`components/ReviewDialog.tsx`), which shows the final terms and requires an acknowledgement before "Approve live order". A recorded-session run in the live book never routes an order; only Market (wall-clock) runs can. The new-run dialog says so.
+- **Strategies**: only an approved strategy version may trade live; approval is a typed `APPROVE <strategy_version_id>` confirmation recorded against the content digest. Approval is separate from the allowlist the server enforces.
+- **Performance and Activity log**: the live book drops the "simulated results" wording, because live results are not simulated (recorded deviations `performance-subtitle-live`, `audit-subtitle-live`).
+
+## Keeping the lock current
+
+Live access can expire or be revoked in another tab, so the tab does not trust a stale read:
+
+- `useLiveWatch` (`src/state/liveWatch.ts`) sets a timer for the authority's expiry plus one second and re-reads `me` and `liveAccess` then. Delays beyond the `setTimeout` ceiling (about 24.8 days) are left to the poll.
+- The shell polls `me` and `liveAccess` every 15 seconds while the live book is on screen (`LIVE_POLL_MS` in `App.tsx`).
+- The client calls a registered listener on every `LIVE_DISABLED` answer (`onLiveDisabled` in `src/api/client.ts`), so a server refusal triggers an immediate re-read.
+
+## The live-access stepper (`#golive`)
+
+`apps/desk-web/src/screens/golive.tsx` and `screens/admin/Stepper.tsx` render the five steps. Each is saved to the server as you go (`GET /v1/live-access` to read; the writes below). The screen header offers "Switch to Live" once the book is unlocked and you are on paper. If a concrete block applies (operator flag off, revoked, or an unlock that no longer carries), a warning notice shows the server's reason.
+
+<Steps>
+
+<Step>
+
+**Connect a broker.** Pick Alpaca or Robinhood MCP, an account alias and a credential reference of the form `vault:...`. The key itself never enters the browser or reaches a model. Saved with `PUT /v1/live-access/broker`. Choosing Robinhood does not make live possible: Robinhood live stays refused and `live_ready` stays false.
+
+</Step>
+
+<Step>
+
+**Prove it on paper.** Not a form. Close at least one paper trade and reconcile its receipt first; the step then shows the count of closed paper trades and the net result. It is computed by the server.
+
+</Step>
+
+<Step>
+
+**Set live limits.** Live allocation, planned loss per trade, gap stress limit and daily loss ceiling, all in USD and all Decimal strings (`type="number"` inputs with `step="0.01"`; the browser sends the text). The server owns the cross-field rule and answers with its message. Saved with `PUT /v1/live-access/limits`.
+
+</Step>
+
+<Step>
+
+**Choose authority.** What the crew may do (review every proposal, or the wider automatic option) and when the authority expires (session by default, with fixed choices). Expired authority drops the crew to research only. Saved with `PUT /v1/live-access/authority`.
+
+</Step>
+
+<Step>
+
+**Unlock.** "Type GO LIVE to unlock the live book." The "Unlock live trading" button stays disabled until the field, trimmed and upper-cased, equals `GO LIVE`. Pressing it calls `POST /v1/live-access/unlock` (idempotent). The step text says it is yours alone: agents cannot unlock live trading. A server refusal (for example, the Alpaca live account still allows shorting) is shown on the step and not only in a toast.
+
+</Step>
+
+</Steps>
+
+A later step is shown dimmed and "Locked" until the earlier ones are done. Broker, limits and authority can be edited after they are done; Unlock cannot, it can only be revoked.
+
+<Callout type="info" title="Typing is only a UI confirmation">
+
+Typing GO LIVE only enables a button. The server decides whether the unlock is allowed, evaluating the steps, the operator flag and the venue read in order, and returns the first refusal as `blocked_reason`. Unlocking does not by itself send an order: each live order still needs a Market run, an approved strategy version and the live gate on every request. Agents and the research worker can never unlock live, change live limits or widen authority; the research worker has no broker token at all.
+
+</Callout>
+
+## Revoking
+
+Revoke is on Safety controls, not on the stepper (the Unlock step says "Revoke any time from Safety controls"). It stops all agent authority in the live book and locks it again. Positions are not sold; paper is unaffected. After a revoke the locked banner shows the server's reason ("Live trading was revoked. Unlock again to trade live."). Server-side expiry and revocation are covered in [Revocation and expiry](/docs/live-trading/revocation-and-expiry); the five steps from the API's side are in [Live-access steps](/docs/live-trading/live-access-steps), and enabling the operator flag in [Enabling](/docs/live-trading/enabling).

@@ -1,0 +1,137 @@
+---
+title: "Agent crew"
+description: "The nine research roles in fixed order, what each one reads, which tools it holds and the typed output it must return."
+---
+
+The crew has nine roles. Their order is fixed (plan section 0 glossary, `ROLE_ORDER` in `services/research-worker/src/research_worker/graph/build.py`) and drives the tape, the crew mark in the UI and the order trace events are appended in. Index `-1` on the tape is the "Paper gateway", which is not a model role.
+
+| Index | Role key | Chip | Graph node | Runs when |
+|---|---|---|---|---|
+| 0 | `coordinator` | <Agent name="coordinator">Coordinator</Agent> | `plan` | start of research |
+| 1 | `news_analyst` | <Agent name="news">News analyst</Agent> | `collect` | after the plan, in parallel |
+| 2 | `technical_analyst` | <Agent name="technical">Technical analyst</Agent> | `collect` | after the plan, in parallel |
+| 3 | `quant_researcher` | <Agent name="quant">Quant researcher</Agent> | `collect` | after the plan, in parallel |
+| 4 | `strategy_selector` | <Agent name="selector">Strategy selector</Agent> | `select` | after the challenge |
+| 5 | `challenger` | <Agent name="challenger">Challenger</Agent> | `challenge` | after the three collectors |
+| 6 | `portfolio_planner` | <Agent name="planner">Portfolio planner</Agent> | `select` | after the selector |
+| 7 | `position_monitor` | <Agent name="monitor">Position monitor</Agent> | `watch` | after the entry first fills |
+| 8 | `outcome_reviewer` | <Agent name="reviewer">Outcome reviewer</Agent> | `review` | after the position closes |
+
+The `challenger` event is posted after the `strategy_selector` event even though its node runs first. The trace order is a presentation contract, not an execution order (tape bars 8 and 9 in the earnings fixture).
+
+## Typed hand-offs
+
+Every role returns the same envelope, validated against `contracts/schemas/role-outputs.v1.json` and mirrored by `RoleOutput` in `models.py`:
+
+```json
+{
+  "schema_version": 1,
+  "role": "challenger",
+  "run_id": "00000000-0000-0000-0000-000000000000",
+  "logical_invocation": "challenger:challenge:1",
+  "summary": "at most 400 characters",
+  "display": { "bar": 9, "kind": "Observe", "title": "...", "detail": "...", "tape": true },
+  "output": { "kind": "challenger", "...": "role specific fields" }
+}
+```
+
+`output.kind` must equal `role` or the gateway rejects the reply. The model fills only `summary`, `display` and `output`; the gateway fills `schema_version`, `role`, `run_id` and `logical_invocation`. `display.bar` is bounded 0 to 389 and, on a fixture run, places the event on the simulated session clock. On a Market run the desk stamps wall-clock time itself.
+
+`logical_invocation` is `role:node:round`, for example `quant_researcher:collect:1`. It is the dedupe key for stored results and usage reservations.
+
+## Roles
+
+### Coordinator
+
+<Agent name="coordinator">Coordinator</Agent> schedules the bounded research. It reads the mandate summary and the frozen snapshot, and holds the tools `snapshot.read` and `run.plan` in the fixture profile.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `work_plan` | list of `{role, evidence_types, depends_on}` | which roles collect what |
+| `required_roles` | list of role keys | roles the plan asks for |
+| `deadline_ms` | integer, at least 1 | research envelope the model asks for |
+
+The model may shorten the envelope, never extend it: `plan` uses `min(deadline_ms, DEFAULT_DEADLINE_MS)` where `DEFAULT_DEADLINE_MS` is 45000. Before calling the coordinator, the `plan` node reserves the worst-case spend for every required role that has no stored result yet.
+
+### News analyst
+
+<Agent name="news">News analyst</Agent> validates release timing and novelty (tools `news.read`, `source.resolve`).
+
+| Field | Meaning |
+|---|---|
+| `claim` | the event claim |
+| `novelty` | one of `new_information`, `already_known`, `commentary`, `ambiguous` |
+| `evidence_ids` | at least one pinned evidence ref |
+| `observed_at` | first-seen time |
+| `contradiction_ids`, `missing_inputs` | conflicting refs and gaps |
+
+Every cited id (`evidence_ids` and `contradiction_ids`) must be in the snapshot's `evidence_refs`, otherwise the reply fails validation (see the repair rule in [model gateway](/docs/research/model-gateway#validation-and-the-one-repair)). On a Market run this is the only role that calls a model.
+
+### Technical analyst
+
+<Agent name="technical">Technical analyst</Agent> measures trend and liquidity from the versioned feature service (`features.read`, `quotes.read`). Output: `computation_ids` (at least one), `horizon`, `invalidation_level` (decimal string) and `spread_ok` (boolean). Feature values are served by `GET /internal/v1/snapshots/{snapshotId}/features`.
+
+### Quant researcher
+
+<Agent name="quant">Quant researcher</Agent> estimates payoff and downside (`scenario.evaluate`, `model.read`). Before its model call the `collect` node calls the Rust tools itself: `POST /runs/{r}/score`, `POST /runs/{r}/size-preview` and `POST /scenarios/evaluate`, and hands the model the scenario result as "Tool results". Output: `scenario_ids` (at least one), `sample_support` (integer, 0 or more), `calibration_ok` and `cost_sensitivity_note`.
+
+### Strategy selector
+
+<Agent name="selector">Strategy selector</Agent> explains the ranking (`strategy.read`, `scores.read`). Rust has already ranked the pairs; the selector only reports.
+
+| Field | Meaning |
+|---|---|
+| `ranking_id` | must equal the id the `score` tool returned, otherwise the reply is rejected |
+| `selected` | the chosen pair key or `null` |
+| `exclusions` | list of `{instrument_id, strategy_version, code}` |
+
+### Challenger
+
+<Agent name="challenger">Challenger</Agent> looks for what breaks the trade (`evidence.read`, `scenario.evaluate`).
+
+| Field | Meaning |
+|---|---|
+| `objections` | list of `{type, claim, evidence_ids}`; `type` is `stale_data`, `weak_sample`, `regime_break`, `correlated_exposure` or `gap_risk` |
+| `severity` | `none`, `minor`, `material` or `hard` |
+| `requests_evidence` | asks for one targeted evidence refresh |
+| `scenario_id` | optional, must equal the scenario tool result if present |
+
+Behaviour in the graph (`Nodes.challenge`):
+
+1. `severity == "hard"` appends the challenger event and abstains the run with `HARD_OBJECTION`, using the objection claims as the message.
+2. `requests_evidence` with a non-hard severity triggers at most **one** second round (`round_=2`): the evidence for the cited ids is refetched and the challenger is called again. Its attempt ids from both rounds are merged on the one trace event.
+3. A failed collector branch (recorded in `conflicts`) abstains the run with that branch's code before the challenger runs.
+
+### Portfolio planner
+
+<Agent name="planner">Portfolio planner</Agent> builds the sized proposal narrative (`risk.preview`, `account.read`). Output: `sizing_id` (must equal the `size_preview` tool result), `explanation` and `citations` (at least one pinned evidence ref). The numbers in the proposal do not come from this output. They come from the sizing tool. See [proposals](/docs/research/proposals).
+
+### Position monitor
+
+<Agent name="monitor">Position monitor</Agent> explains an open position (`position.read`, `exits.read`). It runs only for the `full_team` variant after the entry first fills (the `run.watch` job). Output: `explanation` and `requested_action` (`none`, `tighten_protection` or `exit_review`). Protective stops, scale-outs and exits are executed by the Rust supervisor, never by this role. If the call cannot be made (for example budget exhausted) the node logs it and continues, because an open position is supervised by Rust regardless.
+
+### Outcome reviewer
+
+<Agent name="reviewer">Outcome reviewer</Agent> reconciles the outcome (`ledger.read`, `usage.read`) after the position closes (the `run.review` job). Output: `cause_hypotheses`, `forecast_error_note` and `research_ticket` (string or `null`). The ticket is sent to `POST /runs/{r}/review`. If the review is skipped for `BUDGET_EXHAUSTED` or `PROFILE_REVOKED` the run ends and the receipt stays provisional; other failures are retried by the job queue.
+
+## Tool names in a profile
+
+A pinned profile (`contracts/schemas/model-profile.v1.json`) lists tools from this closed enum: `snapshot.read`, `run.plan`, `news.read`, `source.resolve`, `features.read`, `quotes.read`, `scenario.evaluate`, `model.read`, `strategy.read`, `scores.read`, `evidence.read`, `risk.preview`, `account.read`, `position.read`, `exits.read`, `ledger.read`, `usage.read`. In the fixed graph these are a statement of the role's permitted data; the worker itself calls the Rust tools (`score`, `size_preview`, `scenario`) and passes results to the model as context, and the trace records them as `tool_calls`.
+
+## Fixture cost and tokens
+
+The earnings fixture records per-role usage (`roles` in `fixtures/earnings-session/session.json`). The total of the nine roles is 0.72 USD.
+
+| Role | Input tokens | Output tokens | Cost (USD) |
+|---|---|---|---|
+| `coordinator` | 420 | 95 | 0.04 |
+| `news_analyst` | 1360 | 210 | 0.12 |
+| `technical_analyst` | 680 | 80 | 0.06 |
+| `quant_researcher` | 1120 | 230 | 0.13 |
+| `strategy_selector` | 750 | 120 | 0.05 |
+| `challenger` | 1480 | 305 | 0.14 |
+| `portfolio_planner` | 720 | 190 | 0.06 |
+| `position_monitor` | 830 | 135 | 0.07 |
+| `outcome_reviewer` | 650 | 175 | 0.05 |
+
+These are illustrative fixture numbers. Costs are decimal strings on the wire.

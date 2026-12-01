@@ -1,0 +1,78 @@
+Providers & API
+
+Manage model endpoints and credential references used by the harness.
+
+Add provider
+Connections are stored by the local desk. Use a vault reference or a temporary session key held in server memory. Connection checks validate the fixture configuration offline.
+OP
+Fixture verified
+OpenAI fixture
+OpenAI
+Model catalog
+1 models
+Assigned roles
+3
+Credential
+Built-in fixture
+Edit connection
+Check fixture
+AN
+Fixture verified
+Anthropic fixture
+Anthropic
+Model catalog
+1 models
+Assigned roles
+1
+Credential
+Built-in fixture
+Edit connection
+Check fixture
+GO
+Fixture verified
+Google fixture
+Google
+Model catalog
+1 models
+Assigned roles
+1
+Credential
+Built-in fixture
+Edit connection
+Check fixture
+OP
+Fixture verified
+OpenRouter fixture
+OpenRouter
+Model catalog
+1 models
+Assigned roles
+1
+Credential
+Built-in fixture
+Edit connection
+Check fixture
+OL
+Fixture verified
+Ollama fixture
+Ollama
+Model catalog
+1 models
+Assigned roles
+2
+Credential
+Built-in fixture
+Edit connection
+Check fixture
+GR
+Fixture verified
+Groq fixture
+Groq
+Model catalog
+1 models
+Assigned roles
+1
+Credential
+Built-in fixture
+Edit connection
+Check fixture

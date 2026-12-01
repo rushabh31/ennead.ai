@@ -1,0 +1,123 @@
+---
+title: "Autonomy"
+description: "The opt-in autonomous team loop in services/research-worker/src/research_worker/autonomy, what its agents may do, and the limits enforced in code."
+---
+
+Besides the fixed graph described in [graph](/docs/research/graph), the worker contains an **autonomous team**: a LangGraph cycle in which the coordinator (the "desk head") decides what to research next, delegates to specialists and finally proposes a Trade Plan or abstains. The principle is written at the top of `autonomy/__init__.py`: *agents decide what to do; code decides what is allowed.*
+
+<Callout type="warn" title="Status: not wired into the job dispatcher">
+
+The package docstrings in `autonomy/__init__.py` and `autonomy/runner.py` say the team is opt-in and "not wired in yet". No job kind in `cli.py` calls `run_team`, and the `RunVariant` enum in the contracts (`baseline`, `news_analyst`, `full_team`) has no autonomous variant. The code is covered by tests (`services/research-worker/tests/test_autonomy*.py`) with scripted model turns, but a run on the desk uses the fixed graph. Treat this page as a description of code that exists and is tested, not of a feature the desk runs by default. The v2 direction (Trade Plan, autonomous team) is in the design docs under `docs/superpowers/`.
+
+</Callout>
+
+## The loop
+
+`autonomy/team.py` builds a two-node graph, `think` and `act`.
+
+```text
+START -> think --(pending tool calls)--> act --+
+          ^  \                                 |
+          |   +--(terminal)--> END <-----------+
+          +----------(no pending calls)--------+
+```
+
+- **think** performs exactly one model turn for the agent on top of the frame stack. The turn returns text and zero or more tool calls, which are queued as `pending`.
+- **act** executes exactly one pending tool call. `delegate` pushes a new frame for a specialist. A specialist's `finish` (or answering in text with no tool call) pops its frame and returns its summary to the parent as the delegate call's result.
+
+One turn or one tool call per node is deliberate. LangGraph checkpoints after every node, so a crash or a pause resumes at the last completed node: a paid model turn is never repeated, and a tool that paused for a person re-runs only itself.
+
+## Hard limits (code, not model)
+
+`Limits` in `team.py` carries the defaults. They are enforced in `think` before every turn.
+
+| Limit | Default | Terminal reason | Abstain code sent to the desk |
+|---|---|---|---|
+| `max_steps` (think and act steps, all agents) | 60 | `STEP_LIMIT` | `DEADLINE` |
+| `max_turns_per_task` (model turns of one agent on one task) | 8 | `TURN_LIMIT` | `DEADLINE` |
+| `budget` (model spend, USD, Decimal) | `0.40` | `BUDGET_EXHAUSTED` | `BUDGET_EXHAUSTED` |
+| `deadline_s` (wall clock) | 120 | `DEADLINE` | `DEADLINE` |
+
+`runner.limits_for` caps the budget at the mandate's `per_run_model_cap`, never above the default, and **fails closed**: a zero or negative cap means no model spend at all. A specialist that runs out of turns returns "ran out of turns" to its parent. If that specialist is the challenger, the missing verdict is treated as an objection. Time spent waiting for a person is added back to the deadline.
+
+## Tools and roles
+
+Every effect is a tool call. Each tool in `autonomy/tools.py` names the roles allowed to call it and validates its arguments against a JSON schema. A bad call returns an error to the agent as the tool result, so the agent can correct itself; a tool never raises for a bad call. Specs shown to a model are filtered per role (`specs_for`).
+
+| Tool | Roles | Effect |
+|---|---|---|
+| `read_evidence` | news analyst, challenger | pinned evidence, recorded in the envelope |
+| `read_features` | technical analyst, quant researcher | feature values |
+| `screen_and_score` | coordinator, strategy selector | Rust ranking, recorded in the envelope |
+| `size_preview` | coordinator, portfolio planner | Rust sizing for one pair |
+| `evaluate_scenario` | quant researcher, challenger, portfolio planner | Rust scenario |
+| `delegate` | coordinator | push a specialist frame |
+| `note` | all roles | commentary line |
+| `finish` | all except the coordinator | pop the frame with a summary (challenger: severity `none`, `soft`, `hard`) |
+| `ask_human` | coordinator, position monitor | pause for a person's answer |
+| `request_budget` | coordinator | ask a person for more model budget |
+| `propose_plan` | coordinator | submit a Trade Plan |
+| `abstain` | coordinator | end with a code from `NO_ELIGIBLE_SCORE`, `HARD_OBJECTION`, `STALE_SNAPSHOT`, `NO_TRADE` |
+| `get_position`, `revise_plan`, `request_exit` | position monitor | in-trade actions |
+| `record_lesson` | outcome reviewer | propose one lesson for a person to save |
+
+## The Trade Plan and its envelope
+
+`TradePlan` (`autonomy/plan.py`) is the agent-authored plan: instrument, strategy version, thesis (at most 400 characters), entry limit, quantity, stop, one or two targets, optional trailing exit, `time_stop_bar` (0 to 23 in the plan model), invalidation list, evidence refs and a reason. Prices are Decimal and must have **at most two decimal places**; more places are rejected, not rounded. The first target is the scale-out; an optional second is the final target (Target 2), above the first and selling exactly the shares left after the scale-out.
+
+The **envelope** is built only from tool results (the Rust ranking, the Rust sizing, evidence the team actually read), never from model text, so a model cannot widen its own limits. `Envelope.check_entry` rejects a plan early with every reason it finds:
+
+- candidates were not scored, or the pair is not `Eligible` in the Rust ranking;
+- the pair was not sized with `size_preview`;
+- quantity above the sized maximum, entry limit above the sized limit, stop looser than the strategy floor;
+- stop not below entry, targets not above entry, target quantities above the position, trailing exit not above the stop;
+- time limit already in the past;
+- cited evidence never read, or no issuer release about the instrument among the citations (syndicated copies and commentary do not count).
+
+`propose_plan` additionally requires that the challenger has reviewed. The checks here are an early warning; Rust re-checks everything at admission.
+
+### Plan must equal the sized terms
+
+`ApiBackend.submit_plan` (`autonomy/backend.py`) refuses any plan whose pair is not Rust's top-ranked pair, or whose quantity, entry limit, stop or exit policy differs from the sized terms and the strategy's exit policy. When it passes, the proposal is built by the same `Nodes.proposal` the fixed graph uses, with only `evidence_refs` taken from the plan, and sent to `POST /internal/v1/runs/{r}/proposals`. Every money term, the pair and the exit policy are Rust's, untouched. See [proposals](/docs/research/proposals).
+
+## Humans in the loop
+
+Some actions are decided by code to need a person (`HumanRequest` in `tools.py`). The graph turns it into an `interrupt`, and the reply counts only if it names the same `question_id`, a hash of frame, call, step and plan digest. A stale, duplicate or misrouted reply gets the default, never another question's yes.
+
+| Kind | Triggered by | Options (first is yes) | Default |
+|---|---|---|---|
+| `off_top_strategy` | the plan is not the top-ranked pair | Approve, Decline | Decline |
+| `override_objection` | the challenger raised a hard objection | Propose anyway, Stand down | Stand down |
+| `budget` | `request_budget` | Approve, Decline | Decline |
+| `question` | `ask_human` | agent-supplied (default must be one of them) | agent-supplied |
+| `lesson` | `record_lesson` | Save, Discard | Discard |
+
+An approval is recorded under the plan's digest plus what was asked, so changing the plan or the objection asks again. A decline ends the run with `DECLINED_BY_USER`, mapped to the desk abstain code `NO_ELIGIBLE_SCORE`. Agent-written text shown to a person is quoted and labelled "agent text".
+
+## In-trade rules
+
+`check_revision` allows a plan revision only if it reduces risk: no added size, no lower stop, no lower trailing exit, no dropped trailing exit, no extended time limit, no change of instrument or strategy, no added or removed final target (a final target may move). It fails closed when the held quantity is unknown. `request_exit` is limited to 1 through the shares held.
+
+At the time of writing `ApiBackend.revise_plan`, `request_exit` and `record_lesson` raise `NotAvailable`: they need v2 endpoints (`revise-plan`, `request-exit`, episodic memory) that do not exist in `contracts/openapi/internal.v1.yaml`.
+
+## Prompt-injection posture
+
+- Evidence is wrapped as untrusted evidence blocks.
+- A specialist's summary reaches its parent only as an escaped `agent-report` block named `summary_untrusted`. The system policy tells every agent that these are data and may relay injected text.
+- Plan prose (`thesis`, `reason`, `invalidation`) is relayed to the position monitor as quoted agent reports.
+
+## Spend metering and live models
+
+`MeteredTurns` (`autonomy/metered.py`) wraps a `TurnModel` so each turn reserves worst-case spend, records an attempt, and settles it through the same usage endpoints as the fixed graph (`final`, `failed_unbilled` or `pending`). Its docstring is explicit about what is not enforced: the provider is never told a hard spend limit, and the token estimate is a heuristic, so a real call can cost more than its reservation. The overrun is visible, not prevented.
+
+`AnthropicTurns` is the only live turn model. It needs a tariff and a positive per-call cap, refuses a call whose worst case exceeds the cap or remaining budget, and refuses to run unless the worker's provider mode is `live` **and** `DESK_ALLOW_MODEL_EGRESS=1` (`EgressDisabled`). `ScriptedTurns` replays scripted turns for tests.
+
+## Outcomes
+
+`runner.run_team` returns a `TeamOutcome` with status `proposed`, `awaiting_human` or `abstained`. The team runs on its own checkpoint thread, `<run id>:team`, so it never collides with the fixed graph's thread. Any ending other than a proposal or a pending question becomes `POST /runs/{r}/abstain` with a contract reason code (`ABSTAIN_CODE` maps `STEP_LIMIT`, `TURN_LIMIT` and `DEADLINE` to `DEADLINE`; unknown reasons to `NO_ELIGIBLE_SCORE`), so a run never hangs.
+
+<Callout type="info" title="What autonomy cannot do">
+
+Autonomous agents can never unlock live, change live limits, widen authority, add size to a position, loosen a stop or place an order. A plan reaches the desk only as a proposal, and the Rust T1 gate, the mandate and a human approval (when the mandate requires one) decide whether anything is ever sent to a broker. See [risk and mandates](/docs/trading/risk-and-mandates).
+
+</Callout>

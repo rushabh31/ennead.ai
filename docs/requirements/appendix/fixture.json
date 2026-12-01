@@ -1,0 +1,79 @@
+{
+  "case_id": "earnings-session-v1",
+  "environment": "paper",
+  "currency": "USD",
+  "opening_broker_cash": "2050.00",
+  "strategy_version": "event-continuation@3",
+  "decision_at": "2026-11-20T15:10:00Z",
+  "source_versions": [
+    {
+      "id": "release-v1",
+      "known_at": "2026-11-20T15:09:41Z"
+    },
+    {
+      "id": "release-v2",
+      "known_at": "2026-11-20T15:12:00Z"
+    }
+  ],
+  "limit_price": "50.05",
+  "planned_quantity": 40,
+  "entry_fee_buffer": "1.00",
+  "events": [
+    {
+      "execution_id": "E1",
+      "side": "buy",
+      "quantity": 16,
+      "price": "50.00",
+      "fee": "0.10"
+    },
+    {
+      "execution_id": "E2",
+      "side": "buy",
+      "quantity": 24,
+      "price": "50.05",
+      "fee": "0.10"
+    },
+    {
+      "execution_id": "E2",
+      "side": "buy",
+      "quantity": 24,
+      "price": "50.05",
+      "fee": "0.10"
+    },
+    {
+      "execution_id": "X1",
+      "side": "sell",
+      "quantity": 25,
+      "price": "50.80",
+      "fee": "0.10"
+    },
+    {
+      "execution_id": "X2",
+      "side": "sell",
+      "quantity": 15,
+      "price": "50.60",
+      "fee": "0.10"
+    }
+  ],
+  "llm_direct": "0.72",
+  "llm_allocated": "0.12",
+  "other_allocated": "0.16",
+  "expected_receipt": {
+    "environment": "paper",
+    "currency": "USD",
+    "strategy_version": "event-continuation@3",
+    "evidence_at_decision": [
+      "release-v1"
+    ],
+    "unique_executions": 4,
+    "open_quantity": 0,
+    "entry_reservation": "2003.00",
+    "entry_basis": "2001.20",
+    "exit_proceeds": "2029.00",
+    "gross_realized": "27.80",
+    "broker_fees": "0.40",
+    "broker_cash_after_fills": "2077.40",
+    "llm_total": "0.84",
+    "net_contribution": "26.40"
+  }
+}

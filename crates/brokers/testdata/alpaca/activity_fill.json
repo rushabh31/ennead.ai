@@ -1,0 +1,4 @@
+{
+  "$comment": "Hand-authored from Alpaca's public docs (one element of GET /v2/account/activities/FILL). Not a captured response. ASSUMPTION to verify against paper: the part of `id` after '::' equals the trade_updates `execution_id`.",
+  "body": { "id": "20261120101200000::00000000-0000-4000-8000-0000000000e1", "activity_type": "FILL", "transaction_time": "2026-11-20T15:12:00Z", "type": "partial_fill", "price": "50.00", "qty": "16", "side": "buy", "symbol": "KITE", "leaves_qty": "24", "order_id": "00000000-0000-4000-8000-0000000000c1", "cum_qty": "16", "order_status": "partially_filled" }
+}

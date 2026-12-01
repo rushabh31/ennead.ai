@@ -1,0 +1,16 @@
+# Build the images from this checkout instead of using released ones:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+# One service builds the shared desk image; the others only use it.
+services:
+  migrate:
+    image: desk:local
+    build: {context: .., dockerfile: Dockerfile.desk}
+  api:
+    image: desk:local
+    pull_policy: never
+  account-worker:
+    image: desk:local
+    pull_policy: never
+  research:
+    image: desk-research:local
+    build: {context: .., dockerfile: Dockerfile.research}

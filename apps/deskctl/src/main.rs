@@ -1,0 +1,570 @@
+//! `deskctl`: serve, worker, migrate and health run in the containers; init, doctor, replay,
+//! receipt, reconcile, connection, breaks, backup and restore run on the host against the local
+//! Compose stack.
+mod api;
+mod compose;
+mod init;
+mod migrate;
+
+use anyhow::{bail, Context};
+use clap::{Parser, Subcommand};
+use compose::Compose;
+use domain::enums::RunVariant;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "deskctl", version, about = "Agent Trading Desk control")]
+struct Cli {
+    /// Directory holding compose.yaml, release.lock, .env and secrets (host commands).
+    #[arg(long, global = true, env = "DESK_DEPLOY_DIR", default_value = "deploy")]
+    deploy_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the API and web UI.
+    Serve {
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+    },
+    /// Run the account worker.
+    Worker {
+        #[arg(long, value_parser = ["simulator", "alpaca-paper", "robinhood-mcp"])]
+        gateway: Option<String>,
+    },
+    /// Apply migrations and optionally load data.
+    Migrate {
+        /// Create the application roles with the passwords in the secret files.
+        #[arg(long)]
+        bootstrap_roles: bool,
+        /// Stop after the roles (restore).
+        #[arg(long, requires = "bootstrap_roles")]
+        roles_only: bool,
+        #[arg(long)]
+        load_reference: bool,
+        #[arg(long)]
+        seed: bool,
+        /// Store this file's content as the one-use setup token (with --seed).
+        #[arg(long, requires = "seed")]
+        setup_token_file: Option<PathBuf>,
+        /// Owner connection.
+        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+        database_url: Option<String>,
+    },
+    /// Check the API.
+    Health {
+        #[arg(long)]
+        local: bool,
+    },
+    /// Generate secrets and configuration for a new local installation.
+    Init {
+        #[arg(long, default_value = "paper")]
+        mode: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+    },
+    /// Show the health report; non-zero exit on any unhealthy item.
+    Doctor,
+    /// Replay a fixture session unattended and print its economic event digest.
+    Replay {
+        fixture_dir: PathBuf,
+        #[arg(long, default_value_t = 42)]
+        seed: i64,
+        #[arg(long, default_value = "baseline")]
+        variant: RunVariant,
+        /// Answer the decision as the operator: approve at this stop (an exact plan grid point;
+        /// the replay mandate then reviews every proposal). Omitted: the crew stop.
+        #[arg(long, value_name = "PRICE")]
+        approve_stop: Option<domain::Decimal>,
+        /// With the approval, this Target 2 (an exact grid point). Omitted: the crew target.
+        #[arg(long, value_name = "PRICE")]
+        approve_target2: Option<domain::Decimal>,
+    },
+    /// Export a run receipt.
+    Receipt {
+        /// The newest finished run (the default).
+        #[arg(long, conflicts_with = "run")]
+        latest: bool,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, value_parser = ["json"], default_value = "json")]
+        format: String,
+    },
+    /// Reconcile the paper account; --confirm enables broker egress.
+    Reconcile {
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Resume new entries on a paused paper account.
+    Resume {
+        /// The account (default: the only enabled paper account).
+        #[arg(long)]
+        account: Option<String>,
+        /// Why entries may start again.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        reason: String,
+    },
+    /// Choose where the paper account's orders go.
+    Connection {
+        #[command(subcommand)]
+        action: ConnectionAction,
+    },
+    /// List reconciliation breaks, or resolve one.
+    Breaks {
+        /// Limit to this account (default: every paper account).
+        #[arg(long, global = true)]
+        account: Option<String>,
+        /// Include resolved breaks.
+        #[arg(long)]
+        all: bool,
+        #[command(subcommand)]
+        action: Option<BreaksAction>,
+    },
+    /// Real market data (BE-MARKET): the universe and feed status of an Alpaca connection, and
+    /// one ingest poll. Nothing here places an order.
+    Market {
+        #[command(subcommand)]
+        action: MarketAction,
+    },
+    /// Back up the database and the evidence volume.
+    Backup { dir: PathBuf },
+    /// Restore a backup into a new stack, with egress disabled.
+    Restore { dir: PathBuf },
+    #[command(hide = true)]
+    SessionToken,
+    #[command(hide = true)]
+    RegisterSetupToken {
+        file: PathBuf,
+        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+        database_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectionAction {
+    /// Switch between the local simulator and the set-up Alpaca paper connection. Refused while
+    /// positions, orders, reservations or critical breaks are open.
+    Switch {
+        #[arg(long, value_parser = ["simulator", "alpaca"])]
+        to: String,
+        /// Why (10 to 500 characters).
+        #[arg(long, value_parser = reason)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MarketAction {
+    /// The symbols a connection may ingest and trade in Market runs.
+    Universe {
+        #[command(subcommand)]
+        action: UniverseAction,
+    },
+    /// Per-feed poll status of a connection (diagnostics; entries check freshness themselves).
+    Status {
+        /// The connection (default: the paper account's Alpaca connection).
+        #[arg(long)]
+        connection: Option<String>,
+    },
+    /// One ingest poll of the worker's market connections, with the worker's configuration
+    /// (`DESK_MARKET_DATA`, the venue's data credential files, `DESK_LIVE_TRADING` for live).
+    PollOnce {
+        #[arg(long, value_parser = ["alpaca-paper", "alpaca-live"], default_value = "alpaca-paper")]
+        gateway: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UniverseAction {
+    /// Replace the connection's allowlist of venue symbols.
+    Set {
+        #[arg(required = true)]
+        symbols: Vec<String>,
+        #[arg(long)]
+        connection: Option<String>,
+        /// Quote age beyond which the data counts as stale.
+        #[arg(long)]
+        max_quote_age_ms: Option<i32>,
+    },
+    /// Show the connection's allowlist.
+    Show {
+        #[arg(long)]
+        connection: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BreaksAction {
+    /// Resolve an open break by operator decision.
+    Dispose {
+        break_id: uuid::Uuid,
+        #[arg(long, value_parser = ["acknowledged", "booked_correction", "venue_confirmed", "written_off"])]
+        disposition: String,
+        /// Why (10 to 500 characters).
+        #[arg(long, value_parser = reason)]
+        reason: String,
+    },
+}
+
+fn reason(text: &str) -> Result<String, String> {
+    if text.trim().chars().count() >= 10 && text.chars().count() <= 500 {
+        Ok(text.to_owned())
+    } else {
+        Err("must be 10 to 500 characters".into())
+    }
+}
+
+/// Cancelled on SIGINT or SIGTERM.
+fn shutdown_token() -> anyhow::Result<CancellationToken> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let token = CancellationToken::new();
+    let mut term = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        cancel.cancel();
+    });
+    Ok(token)
+}
+
+/// Ready means the process answers and its database is migrated.
+async fn health() -> anyhow::Result<()> {
+    let res = reqwest::Client::new()
+        .get("http://127.0.0.1:8080/v1/health")
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await?;
+    if res.status() != reqwest::StatusCode::OK {
+        bail!("unhealthy: HTTP {}", res.status());
+    }
+    let body: serde_json::Value = res.json().await?;
+    if body["ready"] != true {
+        bail!("not ready: {body}");
+    }
+    println!("ready (schema {})", body["schema_version"]);
+    Ok(())
+}
+
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let compose = Compose {
+        deploy_dir: cli.deploy_dir,
+    };
+    let passed = |ok: bool| {
+        if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    };
+    match cli.command {
+        Command::Serve { listen } => {
+            let mut cfg = desk_api::ApiConfig::from_env()?;
+            if let Some(listen) = listen {
+                cfg.listen = listen;
+            }
+            desk_api::serve(cfg, shutdown_token()?).await?;
+        }
+        Command::Worker { gateway } => {
+            let cfg = account_worker::WorkerConfig::from_env_for(gateway.as_deref())?;
+            account_worker::run(cfg, shutdown_token()?).await?;
+        }
+        Command::Migrate {
+            bootstrap_roles,
+            roles_only,
+            load_reference,
+            seed,
+            setup_token_file,
+            database_url,
+        } => {
+            migrate::migrate(migrate::MigrateOptions {
+                bootstrap_roles,
+                roles_only,
+                load_reference,
+                seed,
+                setup_token_file,
+                database_url,
+            })
+            .await?;
+        }
+        Command::Health { local: true } => health().await?,
+        Command::Health { local: false } => bail!("only `health --local` is available"),
+        Command::Init { mode, bind } => {
+            let url = init::init(&compose.deploy_dir, &mode, &bind)?;
+            println!("installation created in {}", compose.deploy_dir.display());
+            println!("After `docker compose up`, sign in once (valid 24 h):");
+            println!("{url}");
+        }
+        Command::Doctor => {
+            let api = api::Api::connect(&compose)?;
+            let ok = api::doctor(&api).await;
+            api.close().await;
+            return Ok(passed(ok?));
+        }
+        Command::Replay {
+            fixture_dir,
+            seed,
+            variant,
+            approve_stop,
+            approve_target2,
+        } => {
+            let plan =
+                (approve_stop.is_some() || approve_target2.is_some()).then_some(api::PlanChoice {
+                    stop: approve_stop,
+                    target2: approve_target2,
+                });
+            let api = api::Api::connect(&compose)?;
+            let result = api::replay(&api, &fixture_dir, seed, variant, plan).await;
+            api.close().await;
+            result?;
+        }
+        Command::Receipt { run, .. } => {
+            let api = api::Api::connect(&compose)?;
+            let result = api::receipt(&api, run).await;
+            api.close().await;
+            result?;
+        }
+        Command::Reconcile { confirm } => {
+            let api = api::Api::connect(&compose)?;
+            let ok = api::reconcile(&api, confirm).await;
+            api.close().await;
+            return Ok(passed(ok?));
+        }
+        Command::Resume { account, reason } => {
+            let api = api::Api::connect(&compose)?;
+            let result = api::resume(&api, account, &reason).await;
+            api.close().await;
+            result?;
+        }
+        Command::Connection {
+            action: ConnectionAction::Switch { to, reason },
+        } => {
+            let api = api::Api::connect(&compose)?;
+            let result = api::switch_connection(&api, &to, &reason).await;
+            api.close().await;
+            result?;
+        }
+        Command::Breaks {
+            account,
+            all,
+            action,
+        } => {
+            let api = api::Api::connect(&compose)?;
+            let result = match action {
+                None => api::breaks(&api, account, all).await,
+                Some(BreaksAction::Dispose {
+                    break_id,
+                    disposition,
+                    reason,
+                }) => api::dispose_break(&api, account, break_id, &disposition, &reason).await,
+            };
+            api.close().await;
+            result?;
+        }
+        Command::Market {
+            action: MarketAction::PollOnce { gateway },
+        } => {
+            let cfg = account_worker::WorkerConfig::from_env_for(Some(gateway.as_str()))?;
+            for (connection, report) in account_worker::market_poll_once(&cfg).await? {
+                println!("{connection}: {report:?}");
+            }
+        }
+        Command::Market { action } => {
+            let api = api::Api::connect(&compose)?;
+            let result = match action {
+                MarketAction::Universe {
+                    action:
+                        UniverseAction::Set {
+                            symbols,
+                            connection,
+                            max_quote_age_ms,
+                        },
+                } => api::set_universe(&api, connection, symbols, max_quote_age_ms).await,
+                MarketAction::Universe {
+                    action: UniverseAction::Show { connection },
+                } => api::show_universe(&api, connection).await,
+                MarketAction::Status { connection } => api::market_status(&api, connection).await,
+                MarketAction::PollOnce { .. } => unreachable!("handled above"),
+            };
+            api.close().await;
+            result?;
+        }
+        Command::Backup { dir } => compose::backup(&compose, &dir)?,
+        Command::Restore { dir } => compose::restore(&compose, &dir)?,
+        Command::SessionToken => migrate::session_token().await?,
+        Command::RegisterSetupToken { file, database_url } => {
+            migrate::register_setup_token(&file, database_url).await?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    match run(Cli::parse()).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        Cli::try_parse_from([&["deskctl"], args].concat()).map(|cli| cli.command)
+    }
+
+    #[test]
+    fn market_subcommands_parse() {
+        assert!(matches!(
+            parse(&["market", "universe", "set", "AAPL", "MSFT"]),
+            Ok(Command::Market { action: MarketAction::Universe {
+                action: UniverseAction::Set { symbols, connection: None, max_quote_age_ms: None }
+            } }) if symbols == ["AAPL", "MSFT"]
+        ));
+        assert!(parse(&["market", "universe", "set"]).is_err());
+        assert!(matches!(
+            parse(&["market", "universe", "show", "--connection", "c1"]),
+            Ok(Command::Market { action: MarketAction::Universe {
+                action: UniverseAction::Show { connection: Some(c) }
+            } }) if c == "c1"
+        ));
+        assert!(matches!(
+            parse(&["market", "status"]),
+            Ok(Command::Market {
+                action: MarketAction::Status { connection: None }
+            })
+        ));
+        assert!(matches!(
+            parse(&["market", "poll-once"]),
+            Ok(Command::Market { action: MarketAction::PollOnce { gateway } }) if gateway == "alpaca-paper"
+        ));
+        assert!(parse(&["market", "poll-once", "--gateway", "simulator"]).is_err());
+    }
+
+    #[test]
+    fn breaks_lists_open_breaks_by_default() {
+        assert!(matches!(
+            parse(&["breaks"]),
+            Ok(Command::Breaks {
+                account: None,
+                all: false,
+                action: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["breaks", "--account", "a1", "--all"]),
+            Ok(Command::Breaks { account: Some(a), all: true, action: None }) if a == "a1"
+        ));
+    }
+
+    #[test]
+    fn a_connection_switch_names_a_paper_venue_and_a_reason() {
+        let full = |to, reason| parse(&["connection", "switch", "--to", to, "--reason", reason]);
+        for venue in ["simulator", "alpaca"] {
+            assert!(matches!(
+                full(venue, "Trade at this venue."),
+                Ok(Command::Connection { action: ConnectionAction::Switch { to, .. } }) if to == venue
+            ));
+        }
+        for venue in ["live", "alpaca-live", "robinhood_mcp"] {
+            assert!(full(venue, "Trade at this venue.").is_err(), "{venue}");
+        }
+        assert!(full("alpaca", "short").is_err());
+        assert!(parse(&["connection", "switch", "--to", "alpaca"]).is_err());
+    }
+
+    #[test]
+    fn resume_needs_a_reason() {
+        assert!(matches!(
+            parse(&["resume", "--reason", "Books checked."]),
+            Ok(Command::Resume { account: None, reason }) if reason == "Books checked."
+        ));
+        assert!(matches!(
+            parse(&["resume", "--account", "a1", "--reason", "Books checked."]),
+            Ok(Command::Resume { account: Some(a), .. }) if a == "a1"
+        ));
+        assert!(parse(&["resume"]).is_err());
+        assert!(parse(&["resume", "--reason", ""]).is_err());
+    }
+
+    #[test]
+    fn breaks_dispose_needs_a_known_disposition_and_a_reason() {
+        let id = "00000000-0000-4000-8000-000000000030";
+        let full = |disposition, reason| {
+            parse(&[
+                "breaks",
+                "dispose",
+                id,
+                "--disposition",
+                disposition,
+                "--reason",
+                reason,
+            ])
+        };
+        let Ok(Command::Breaks {
+            action:
+                Some(BreaksAction::Dispose {
+                    break_id,
+                    disposition,
+                    reason,
+                }),
+            ..
+        }) = full("venue_confirmed", "Venue statement matches.")
+        else {
+            panic!("dispose did not parse");
+        };
+        assert_eq!(break_id.to_string(), id);
+        assert_eq!(disposition, "venue_confirmed");
+        assert_eq!(reason, "Venue statement matches.");
+        assert!(full("ignored", "Venue statement matches.").is_err());
+        assert!(full("acknowledged", "short").is_err());
+        assert!(full("acknowledged", &"x".repeat(501)).is_err());
+        assert!(parse(&["breaks", "dispose", id, "--disposition", "acknowledged"]).is_err());
+        assert!(parse(&[
+            "breaks",
+            "dispose",
+            "not-an-id",
+            "--disposition",
+            "acknowledged",
+            "--reason",
+            "Venue statement matches."
+        ])
+        .is_err());
+        assert!(matches!(
+            parse(&[
+                "breaks",
+                "dispose",
+                id,
+                "--account",
+                "a1",
+                "--disposition",
+                "written_off",
+                "--reason",
+                "Written off after review."
+            ]),
+            Ok(Command::Breaks {
+                account: Some(_),
+                ..
+            })
+        ));
+    }
+}

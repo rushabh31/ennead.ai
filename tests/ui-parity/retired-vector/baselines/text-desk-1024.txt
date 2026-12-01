@@ -1,0 +1,90 @@
+Desk overview
+
+Friday, November 20, 2026 · Synthetic market session
+
+View candle traces
+New research run
+Account equity
+$25,884.60
+Paper account · USD
+Available cash
+$25,884.60
+$0.00 reserved
+Net trade contribution
+$0.00
+0 closed fixture trades
+Active mandates
+1
+Of 1 configured
+Account equity
+History · USD
+1W
+1M
+3M
+Oct 22
+Nov 05
+Nov 20
+Paper account equity
+Opportunity radar
+View all
+Instrument	Strategy	Score	Decision	
+
+KI
+KITE
+Kite Systems
+	
+Event continuation
+	
+18 bp
+	
+Eligible
+	
+Inspect
+
+
+OR
+ORLN
+Orlin Networks
+	
+Range breakout
+	
+6 bp
+	
+Eligible
+	
+Inspect
+
+
+VL
+VLTA
+Volta Instruments
+	
+Trend following
+	
+-2 bp
+	
+Skipped
+	
+Inspect
+Featured opportunity
+KITE · Kite Systems
+Event continuation · Version 3
+Strategy score
+18 bp
+Stress loss
+$46.60
+Inspect opportunity
+Agent activity
+N
+News analyst
+Release verified
+Done
+T
+Technical analyst
+Spread checked
+Done
+Q
+Quant researcher
+Payoff scored
+Done
+View candle traces

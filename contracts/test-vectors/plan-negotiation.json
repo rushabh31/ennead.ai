@@ -1,0 +1,3431 @@
+{
+  "$comment": "Ennead_8 plan negotiation golden values (A-data-contracts.md §4.2, §5.1). crates/risk negotiate::grid on the earnings fixture proposal (@5 / earnings-session-t2: quantity 40, limit 50.05, crew stop 49.50, T1 50.75 x 25, T2 51.10, trailing 50.60, time stop bar 23 = 10:23 ET) under the seed mandate limits. Every number is hand-derived in Decimal, 2 dp half-even (risk_reward 1 dp half-even). terms_digest values are PINNED_FROM_IMPL: recorded by the first green run of crates/risk, then frozen. Issue order within a point: PLANNED_LOSS_OVER_LIMIT, DAILY_LOSS_OVER_LIMIT, STRESS_OVER_LIMIT, GATE, STOP_INSIDE_RECENT_RANGE, TARGET2_BELOW_MODEL, TARGET2_BEYOND_MODEL. The mock chip 'Move the stop to 49.60' raises STOP_INSIDE_RECENT_RANGE here (recent-range low 49.54, a recorded deviation).",
+  "inputs": {
+    "proposal": {
+      "quantity": 40,
+      "limit_price": "50.05",
+      "stop_trigger": "49.50",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "exit_policy": {
+        "protective_stop": {
+          "trigger": "49.50",
+          "order_type": "stop",
+          "native_required": true
+        },
+        "scale_out": {
+          "trigger_close_gte": "50.75",
+          "quantity": 25
+        },
+        "trailing_exit": {
+          "after_scale_out": true,
+          "trigger_close_lte": "50.60"
+        },
+        "review_after_entry_bars": 2,
+        "time_stop_bar": 23,
+        "final_target": {
+          "trigger_close_gte": "51.10"
+        }
+      }
+    },
+    "entry_ref": "50.03",
+    "mandate": {
+      "planned_loss": "25.00",
+      "stress_limit": "55.00",
+      "daily_loss": "100.00"
+    },
+    "recent_range_low": "49.54",
+    "recent_range_rule": "lowest low of the 10 bars ending at the proposal bar (fixture bars 1..10)",
+    "time_limit_label": "10:23 ET"
+  },
+  "constants": {
+    "step_rule": "max(0.01, round_half_even(limit_price * 0.0010, 2))",
+    "stop_min_rule": "crew_stop - 3*step, floored so the stress exit stays above 0",
+    "stop_max_rule": "min(limit_price - 2*step, trailing - step)",
+    "target2_min_rule": "max(crew_t2 - 4*step, scale_out.trigger_close_gte + step)",
+    "target2_max_rule": "crew_t2 + 3*step"
+  },
+  "gap_offset": "0.60",
+  "bounds": {
+    "stop": {
+      "min": "49.35",
+      "max": "49.95",
+      "step": "0.05"
+    },
+    "target2": {
+      "min": "50.90",
+      "max": "51.25",
+      "step": "0.05"
+    }
+  },
+  "grid_shape": {
+    "stops": 13,
+    "targets": 8,
+    "points": 104,
+    "order": "stop ascending, then target2 ascending"
+  },
+  "crew": {
+    "stop_trigger": "49.50",
+    "target2": "51.10",
+    "planned_loss": "24.80",
+    "stress_exit_price": "48.90",
+    "stress_loss": "46.60",
+    "reward_target1": "18.00",
+    "reward_target2": "16.05",
+    "reward_rest": "16.05",
+    "rest_kind": "target2",
+    "reward_total": "34.05",
+    "risk_reward": "1.4",
+    "risk_reward_label": "1.4 to 1",
+    "issues": [],
+    "blocking": false,
+    "is_crew": true,
+    "terms_digest": "PINNED_FROM_IMPL"
+  },
+  "crew_terms_digest": "PINNED_FROM_IMPL",
+  "points": [
+    {
+      "stop_trigger": "49.35",
+      "target2": "50.90",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.0",
+      "risk_reward_label": "1.0 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "50.95",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.0",
+      "risk_reward_label": "1.0 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.00",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.05",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.10",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.15",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.20",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.35",
+      "target2": "51.25",
+      "planned_loss": "30.80",
+      "stress_exit_price": "48.75",
+      "stress_loss": "52.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.35 means a planned loss of $30.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "50.90",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "50.95",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.00",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.05",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.10",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.15",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.20",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.40",
+      "target2": "51.25",
+      "planned_loss": "28.80",
+      "stress_exit_price": "48.80",
+      "stress_loss": "50.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.40 means a planned loss of $28.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "50.90",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "50.95",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.00",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.05",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.2",
+      "risk_reward_label": "1.2 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.10",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.15",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.20",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.45",
+      "target2": "51.25",
+      "planned_loss": "26.80",
+      "stress_exit_price": "48.85",
+      "stress_loss": "48.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "PLANNED_LOSS_OVER_LIMIT",
+          "role": 6,
+          "blocking": true,
+          "gate": "LOSS_LIMIT",
+          "text": "A stop at $49.45 means a planned loss of $26.80, over your $25.00 per-trade limit. This cannot be sent."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": true,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "50.90",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "50.95",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.00",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.05",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.3",
+      "risk_reward_label": "1.3 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.10",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [],
+      "blocking": false,
+      "is_crew": true,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.15",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.20",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.50",
+      "target2": "51.25",
+      "planned_loss": "24.80",
+      "stress_exit_price": "48.90",
+      "stress_loss": "46.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "50.90",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "50.95",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.00",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.4",
+      "risk_reward_label": "1.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.05",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.10",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.15",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.20",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.6",
+      "risk_reward_label": "1.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.55",
+      "target2": "51.25",
+      "planned_loss": "22.80",
+      "stress_exit_price": "48.95",
+      "stress_loss": "44.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.6",
+      "risk_reward_label": "1.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.55 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "50.90",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "50.95",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.5",
+      "risk_reward_label": "1.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.00",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.6",
+      "risk_reward_label": "1.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.05",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.6",
+      "risk_reward_label": "1.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.10",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.6",
+      "risk_reward_label": "1.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.15",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.20",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.60",
+      "target2": "51.25",
+      "planned_loss": "20.80",
+      "stress_exit_price": "49.00",
+      "stress_loss": "42.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.60 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "50.90",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "50.95",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.00",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.7",
+      "risk_reward_label": "1.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.05",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "1.8",
+      "risk_reward_label": "1.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.10",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "1.8",
+      "risk_reward_label": "1.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.15",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "1.9",
+      "risk_reward_label": "1.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.20",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "1.9",
+      "risk_reward_label": "1.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.65",
+      "target2": "51.25",
+      "planned_loss": "18.80",
+      "stress_exit_price": "49.05",
+      "stress_loss": "40.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "1.9",
+      "risk_reward_label": "1.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.65 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "50.90",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "1.8",
+      "risk_reward_label": "1.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "50.95",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "1.9",
+      "risk_reward_label": "1.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.00",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "1.9",
+      "risk_reward_label": "1.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.05",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "2.0",
+      "risk_reward_label": "2.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.10",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "2.0",
+      "risk_reward_label": "2.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.15",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "2.1",
+      "risk_reward_label": "2.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.20",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "2.1",
+      "risk_reward_label": "2.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.70",
+      "target2": "51.25",
+      "planned_loss": "16.80",
+      "stress_exit_price": "49.10",
+      "stress_loss": "38.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "2.2",
+      "risk_reward_label": "2.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.70 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "50.90",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "2.1",
+      "risk_reward_label": "2.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "50.95",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "2.1",
+      "risk_reward_label": "2.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.00",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "2.2",
+      "risk_reward_label": "2.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.05",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "2.2",
+      "risk_reward_label": "2.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.10",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "2.3",
+      "risk_reward_label": "2.3 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.15",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "2.4",
+      "risk_reward_label": "2.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.20",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "2.4",
+      "risk_reward_label": "2.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.75",
+      "target2": "51.25",
+      "planned_loss": "14.80",
+      "stress_exit_price": "49.15",
+      "stress_loss": "36.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "2.5",
+      "risk_reward_label": "2.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.75 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "50.90",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "2.4",
+      "risk_reward_label": "2.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "50.95",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "2.5",
+      "risk_reward_label": "2.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.00",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "2.5",
+      "risk_reward_label": "2.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.05",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "2.6",
+      "risk_reward_label": "2.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.10",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "2.7",
+      "risk_reward_label": "2.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.15",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "2.7",
+      "risk_reward_label": "2.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.20",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "2.8",
+      "risk_reward_label": "2.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.80",
+      "target2": "51.25",
+      "planned_loss": "12.80",
+      "stress_exit_price": "49.20",
+      "stress_loss": "34.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "2.8",
+      "risk_reward_label": "2.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.80 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "50.90",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "2.9",
+      "risk_reward_label": "2.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "50.95",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "2.9",
+      "risk_reward_label": "2.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.00",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "3.0",
+      "risk_reward_label": "3.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.05",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "3.1",
+      "risk_reward_label": "3.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.10",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "3.2",
+      "risk_reward_label": "3.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.15",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "3.2",
+      "risk_reward_label": "3.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.20",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "3.3",
+      "risk_reward_label": "3.3 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.85",
+      "target2": "51.25",
+      "planned_loss": "10.80",
+      "stress_exit_price": "49.25",
+      "stress_loss": "32.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "3.4",
+      "risk_reward_label": "3.4 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.85 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "50.90",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "3.5",
+      "risk_reward_label": "3.5 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "50.95",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "3.6",
+      "risk_reward_label": "3.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.00",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "3.7",
+      "risk_reward_label": "3.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.05",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "3.8",
+      "risk_reward_label": "3.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.10",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "3.9",
+      "risk_reward_label": "3.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.15",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "4.0",
+      "risk_reward_label": "4.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.20",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "4.0",
+      "risk_reward_label": "4.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.90",
+      "target2": "51.25",
+      "planned_loss": "8.80",
+      "stress_exit_price": "49.30",
+      "stress_loss": "30.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "4.1",
+      "risk_reward_label": "4.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.90 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "50.90",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.05",
+      "reward_rest": "13.05",
+      "rest_kind": "target2",
+      "reward_total": "31.05",
+      "risk_reward": "4.6",
+      "risk_reward_label": "4.6 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.90 gives up $3.00 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "50.95",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "13.80",
+      "reward_rest": "13.80",
+      "rest_kind": "target2",
+      "reward_total": "31.80",
+      "risk_reward": "4.7",
+      "risk_reward_label": "4.7 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $50.95 gives up $2.25 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.00",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "14.55",
+      "reward_rest": "14.55",
+      "rest_kind": "target2",
+      "reward_total": "32.55",
+      "risk_reward": "4.8",
+      "risk_reward_label": "4.8 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.00 gives up $1.50 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.05",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "15.30",
+      "reward_rest": "15.30",
+      "rest_kind": "target2",
+      "reward_total": "33.30",
+      "risk_reward": "4.9",
+      "risk_reward_label": "4.9 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BELOW_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.05 gives up $0.75 of modelled reward."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.10",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.05",
+      "reward_rest": "16.05",
+      "rest_kind": "target2",
+      "reward_total": "34.05",
+      "risk_reward": "5.0",
+      "risk_reward_label": "5.0 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.15",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "16.80",
+      "reward_rest": "16.80",
+      "rest_kind": "target2",
+      "reward_total": "34.80",
+      "risk_reward": "5.1",
+      "risk_reward_label": "5.1 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.15 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.20",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "17.55",
+      "reward_rest": "17.55",
+      "rest_kind": "target2",
+      "reward_total": "35.55",
+      "risk_reward": "5.2",
+      "risk_reward_label": "5.2 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.20 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    },
+    {
+      "stop_trigger": "49.95",
+      "target2": "51.25",
+      "planned_loss": "6.80",
+      "stress_exit_price": "49.35",
+      "stress_loss": "28.60",
+      "reward_target1": "18.00",
+      "reward_target2": "18.30",
+      "reward_rest": "18.30",
+      "rest_kind": "target2",
+      "reward_total": "36.30",
+      "risk_reward": "5.3",
+      "risk_reward_label": "5.3 to 1",
+      "issues": [
+        {
+          "code": "STOP_INSIDE_RECENT_RANGE",
+          "role": 2,
+          "blocking": false,
+          "gate": null,
+          "text": "A stop at $49.95 sits inside the range of the last ten candles. Ordinary noise could trigger it before the thesis plays out."
+        },
+        {
+          "code": "TARGET2_BEYOND_MODEL",
+          "role": 3,
+          "blocking": false,
+          "gate": null,
+          "text": "A final target of $51.25 is beyond the move the model supports. It may not fill before the 10:23 ET time limit."
+        }
+      ],
+      "blocking": false,
+      "is_crew": false,
+      "terms_digest": "PINNED_FROM_IMPL"
+    }
+  ],
+  "no_final_target": {
+    "$comment": "A proposal without final_target (@3): bounds.target2 null, one point per stop (13), target2/reward_target2 null, rest_kind trailing_exit, reward_rest = rest * (trail - entry_ref).",
+    "bounds_target2": null,
+    "points": 13,
+    "crew": {
+      "stop_trigger": "49.50",
+      "target2": null,
+      "reward_target1": "18.00",
+      "reward_target2": null,
+      "reward_rest": "8.55",
+      "rest_kind": "trailing_exit",
+      "reward_total": "26.55",
+      "risk_reward": "1.1",
+      "risk_reward_label": "1.1 to 1"
+    }
+  },
+  "off_grid": [
+    {
+      "plan_override": {
+        "stop_trigger": "49.52",
+        "target2": "51.10"
+      },
+      "expect": {
+        "code": "VALIDATION",
+        "field": "plan_override.stop_trigger"
+      }
+    },
+    {
+      "plan_override": {
+        "stop_trigger": "49.30",
+        "target2": "51.10"
+      },
+      "expect": {
+        "code": "VALIDATION",
+        "field": "plan_override.stop_trigger"
+      }
+    },
+    {
+      "plan_override": {
+        "stop_trigger": "49.50",
+        "target2": "51.12"
+      },
+      "expect": {
+        "code": "VALIDATION",
+        "field": "plan_override.target2"
+      }
+    },
+    {
+      "plan_override": {
+        "stop_trigger": "49.50",
+        "target2": "51.30"
+      },
+      "expect": {
+        "code": "VALIDATION",
+        "field": "plan_override.target2"
+      }
+    }
+  ]
+}

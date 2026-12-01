@@ -1,0 +1,13 @@
+{
+  "title": "Core concepts",
+  "icon": "Lightbulb",
+  "pages": [
+    "index",
+    "trade-lifecycle",
+    "invariants",
+    "money-and-decimals",
+    "determinism",
+    "two-expiries",
+    "tenancy"
+  ]
+}

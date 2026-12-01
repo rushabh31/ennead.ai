@@ -1,0 +1,287 @@
+{
+  "$comment": "Ennead_8 exit-rule precedence (A-data-contracts.md §5.2, §5.4): execution::exits::next_exit(policy, ExitState, bar, close, open) where open = held - pending (pending = working sell orders). Exactly one rule per bar close, in the order ScaleOut, FinalTarget, Trailing, TimeStop. scale_out_filled = scale_out_submitted && !scale_out_working (scale_out_submitted = position_episode.scale_out_done, set when the scale-out order is inserted). FinalTarget needs scale_out_filled; Trailing (after_scale_out) needs scale_out_submitted only, as today. If open <= 0 nothing fires. expect = {rule, qty, close = the triggering bar close, trigger = the rule's level (T1 50.75, T2 51.10, trailing 50.60; the close itself for the time stop), which is what next_exit returns and what the tape prints in {trigger}} or null for no exit. Hand-derived; case 9's closes are fixtures/earnings-session bars 19-22.",
+  "policies": {
+    "t2": {
+      "protective_stop": {
+        "trigger": "49.50",
+        "order_type": "stop",
+        "native_required": true
+      },
+      "scale_out": {
+        "trigger_close_gte": "50.75",
+        "quantity": 25
+      },
+      "trailing_exit": {
+        "after_scale_out": true,
+        "trigger_close_lte": "50.60"
+      },
+      "review_after_entry_bars": 2,
+      "time_stop_bar": 23,
+      "final_target": {
+        "trigger_close_gte": "51.10"
+      }
+    },
+    "no_t2": {
+      "protective_stop": {
+        "trigger": "49.50",
+        "order_type": "stop",
+        "native_required": true
+      },
+      "scale_out": {
+        "trigger_close_gte": "50.75",
+        "quantity": 25
+      },
+      "trailing_exit": {
+        "after_scale_out": true,
+        "trigger_close_lte": "50.60"
+      },
+      "review_after_entry_bars": 2,
+      "time_stop_bar": 23
+    }
+  },
+  "precedence": [
+    "ScaleOut",
+    "FinalTarget",
+    "Trailing",
+    "TimeStop"
+  ],
+  "rule_names": {
+    "ScaleOut": "scale_out",
+    "FinalTarget": "final_target",
+    "Trailing": "trailing",
+    "TimeStop": "time_stop"
+  },
+  "cases": [
+    {
+      "case": 1,
+      "name": "close above T1, nothing submitted",
+      "policy": "t2",
+      "bar": 19,
+      "close": "50.76",
+      "held": 40,
+      "pending": 0,
+      "open": 40,
+      "state": {
+        "scale_out_submitted": false,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "ScaleOut",
+        "qty": 25,
+        "close": "50.76",
+        "trigger": "50.75"
+      }
+    },
+    {
+      "case": 2,
+      "name": "close above T2 while the scale-out is working (unfilled)",
+      "policy": "t2",
+      "bar": 20,
+      "close": "51.12",
+      "held": 40,
+      "pending": 25,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": true
+      },
+      "expect": null
+    },
+    {
+      "case": 3,
+      "name": "close above T2, scale-out partially filled 10/25",
+      "policy": "t2",
+      "bar": 21,
+      "close": "51.15",
+      "held": 30,
+      "pending": 15,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": true
+      },
+      "expect": null
+    },
+    {
+      "case": 4,
+      "name": "close above T2 after the scale-out filled",
+      "policy": "t2",
+      "bar": 21,
+      "close": "51.12",
+      "held": 15,
+      "pending": 0,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "FinalTarget",
+        "qty": 15,
+        "close": "51.12",
+        "trigger": "51.10"
+      }
+    },
+    {
+      "case": 5,
+      "name": "close above T2 with nothing submitted: the scale-out only",
+      "policy": "t2",
+      "bar": 19,
+      "close": "51.20",
+      "held": 40,
+      "pending": 0,
+      "open": 40,
+      "state": {
+        "scale_out_submitted": false,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "ScaleOut",
+        "qty": 25,
+        "close": "51.20",
+        "trigger": "50.75"
+      }
+    },
+    {
+      "case": 6,
+      "name": "close at or below trailing while the scale-out is working",
+      "policy": "t2",
+      "bar": 21,
+      "close": "50.58",
+      "held": 40,
+      "pending": 25,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": true
+      },
+      "expect": {
+        "rule": "Trailing",
+        "qty": 15,
+        "close": "50.58",
+        "trigger": "50.60"
+      }
+    },
+    {
+      "case": 7,
+      "name": "close at or below trailing after the scale-out filled",
+      "policy": "t2",
+      "bar": 22,
+      "close": "50.58",
+      "held": 15,
+      "pending": 0,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "Trailing",
+        "qty": 15,
+        "close": "50.58",
+        "trigger": "50.60"
+      }
+    },
+    {
+      "case": 8,
+      "name": "scale-out rejected (flag set, no working order, held 40), close above T2",
+      "policy": "t2",
+      "bar": 21,
+      "close": "51.12",
+      "held": 40,
+      "pending": 0,
+      "open": 40,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "FinalTarget",
+        "qty": 40,
+        "close": "51.12",
+        "trigger": "51.10"
+      }
+    },
+    {
+      "case": 9,
+      "name": "no final target (@3): today's sequence on the fixture closes",
+      "policy": "no_t2",
+      "sequence": [
+        {
+          "bar": 19,
+          "close": "50.76",
+          "held": 40,
+          "pending": 0,
+          "state": {
+            "scale_out_submitted": false,
+            "scale_out_working": false
+          },
+          "expect": {
+            "rule": "ScaleOut",
+            "qty": 25,
+            "close": "50.76",
+            "trigger": "50.75"
+          }
+        },
+        {
+          "bar": 20,
+          "close": "50.80",
+          "held": 40,
+          "pending": 25,
+          "state": {
+            "scale_out_submitted": true,
+            "scale_out_working": true
+          },
+          "expect": null
+        },
+        {
+          "bar": 21,
+          "close": "50.72",
+          "held": 15,
+          "pending": 0,
+          "state": {
+            "scale_out_submitted": true,
+            "scale_out_working": false
+          },
+          "expect": null
+        },
+        {
+          "bar": 22,
+          "close": "50.59",
+          "held": 15,
+          "pending": 0,
+          "state": {
+            "scale_out_submitted": true,
+            "scale_out_working": false
+          },
+          "expect": {
+            "rule": "Trailing",
+            "qty": 15,
+            "close": "50.59",
+            "trigger": "50.60"
+          }
+        }
+      ]
+    },
+    {
+      "case": 10,
+      "name": "time stop bar with 15 held",
+      "policy": "t2",
+      "bar": 23,
+      "close": "50.70",
+      "held": 15,
+      "pending": 0,
+      "open": 15,
+      "state": {
+        "scale_out_submitted": true,
+        "scale_out_working": false
+      },
+      "expect": {
+        "rule": "TimeStop",
+        "qty": 15,
+        "close": "50.70",
+        "trigger": "50.70"
+      }
+    }
+  ]
+}

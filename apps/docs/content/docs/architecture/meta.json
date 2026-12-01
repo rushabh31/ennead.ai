@@ -1,0 +1,13 @@
+{
+  "title": "Architecture",
+  "icon": "Boxes",
+  "pages": [
+    "index",
+    "crates",
+    "desk-api",
+    "account-worker",
+    "research-worker",
+    "storage-and-transactions",
+    "data-model"
+  ]
+}

@@ -1,0 +1,25 @@
+Workspace settings
+
+Preferences for this workspace.
+
+General
+Workspace name
+Activity timezone
+UTC
+America/New_York
+Europe/London
+Asia/Kolkata
+Table density
+Comfortable
+Compact
+Show open-exposure alerts
+Save preferences
+Developer tools
+Schema
+Fixture v1
+Data store
+Local PostgreSQL
+Workspace events
+1
+Export activity
+Activity log

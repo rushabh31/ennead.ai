@@ -1,0 +1,84 @@
+---
+title: "Supervisor"
+description: "How the position supervisor decides exits (stop, scale-out, Target 2, trailing, time stop, session close), keeps protection in step with the position and handles Market runs."
+---
+
+The supervisor is deterministic and has no model in it. Pure rules live in `crates/execution/src/exits.rs`; the transaction that applies them is `crates/storage/src/positions.rs` (`supervise_fenced`, `supervise_market_fenced`); the worker wrapper is `services/account-worker/src/supervisor.rs`. In the agent crew's vocabulary this is the Monitor lane's mechanical half.
+
+## One loop
+
+`supervisor::run` runs up to 4 rounds (`ROUNDS`). Each round does one supervision transaction, then `dispatch::drain` sends whatever it queued, and stops when a round queues and sends nothing. The extra rounds exist because stop placement, its single retry and an exit unblocked by a cancel all follow one another. A fenced writer drops the account and returns `Fenced`; it queues nothing.
+
+Inside the transaction (`supervise_tx`), in this order:
+
+1. Lock the account, check the writer epoch.
+2. Market runs: cancel entries past their intent expiry.
+3. Load the position episode (`position_episode`: `held_qty`, `scale_out_done`, the pinned `exit_policy`). No episode means nothing to supervise.
+4. Review and invalidations while shares are held (see below).
+5. If any non-entry order has `submission_unknown`, **freeze**: queue nothing until reconciliation resolves it.
+6. `clamp_exits`: keep working exit and flatten orders within the shares still held.
+7. Pick at most one exit for this bar close.
+8. If an exit fires, cancel working entries so nothing buys while the position is being sold.
+9. `protect`: plan the protective stop so stop and exit never sell the same shares.
+10. Insert the exit order and emit `exit.triggered`.
+
+## Exit rules and precedence
+
+`execution::next_exit(policy, state, bar, close, open)` where `open = held - pending` (shares in working sell orders). Exactly one rule fires per bar close, in this order:
+
+| # | Rule (`ExitRule`) | Condition | Quantity | Reported trigger |
+|---|---|---|---|---|
+| 1 | `scale_out` | scale-out not yet submitted and `close >= scale_out.trigger_close_gte` | `min(scale_out.quantity, open)` | T1 level |
+| 2 | `final_target` (Target 2) | policy has a final target, the scale-out has **filled**, and `close >= final_target.trigger_close_gte` | all of `open` | T2 level |
+| 3 | `trailing` | (scale-out submitted, or the trailing exit is not `after_scale_out`) and `close <= trailing_exit.trigger_close_lte` | all of `open` | trailing level |
+| 4 | `time_stop` | `bar >= time_stop_bar` | all of `open` | the close |
+
+If `open <= 0` nothing fires. `ExitState` has two flags: `scale_out_submitted` (`position_episode.scale_out_done`, set when the scale-out order is inserted, so a rejected scale-out still counts as submitted) and `scale_out_working` (a scale-out exit intent is live). `scale_out_filled` is submitted and not working.
+
+Consequences, from the vector `contracts/test-vectors/exit-rules.json` (hand-derived, ten cases) and the unit tests:
+
+- A close above T2 with nothing submitted fires the **scale-out** only; Target 2 is evaluated again at the next close.
+- A close above T2 while the scale-out is still working, or partly filled, sells nothing: Target 2 waits for the scale-out to fill.
+- After the scale-out filled, a close at or above T2 sells all remaining shares.
+- If the scale-out was rejected, `scale_out_done` is still set and nothing is working, so Target 2 sells everything held.
+- Trailing does not wait for the scale-out fill; it sells `held - pending`.
+- The protective stop is not a bar-close rule: it is a native stop order resting at the venue.
+
+Exits are `market` orders with time in force `day`, quantity as above. The tape names are `exit.scale_out`, `exit.final_target`, `exit.trailing` with `{trigger}`, `{qty}` and `{close}`; the time stop, session close and stop breach have no tape template.
+
+### Target 2
+
+`final_target` is optional in a policy. `event-continuation@5` (fixture, `earnings-session-t2`) and `event-continuation@6` (Market) carry it at 51.10 (fixture) or +213.87 bp from the entry (Market). The levels must satisfy `stop < trailing < scale-out < final target` ([strategies](/docs/trading/strategies#final-target-validation)). A person can move Target 2 in the plan negotiation grid before approving, and a held position may move it up or down but not add or remove it ([risk](/docs/trading/risk-and-mandates#revising-a-held-position)).
+
+Live Target 2 has never been exercised against the real Alpaca service.
+
+## Protection
+
+The protective stop is a native stop order for the held quantity minus shares an open exit is already selling. `plan_protection(held, confirmed, pending_exit)` yields `Place`, `Replace` or `Cancel`; the supervisor issues one command at a time and waits for the venue to answer the previous one.
+
+- Stops are only ever **raised**. A Market position re-resolves its exits at each entry fill and keeps the higher stop; `raise_stop` replaces a working stop at the venue with the new trigger, and an unsent stop is edited in place. A raise is asked once per (order, trigger), so a refused raise is not retried in a loop.
+- After 2 refused protection attempts (`MAX_PROTECTION_REJECTIONS`) the supervisor stops asking, except that a stop which cannot be made smaller is cancelled so the exit can go.
+- A venue that holds fewer shares than the books (`venue_stop_target`) shrinks the target; the stop is never cancelled for a refused shrink while the venue holds shares.
+- Time in force is `gtc` for a Market position on a venue that offers it, otherwise `day`.
+- Uncovered shares raise an `uncovered_quantity` break ([reconciliation](/docs/trading/reconciliation)).
+
+Failing a stop after a partial entry fill is exercised by the simulator fault `reject_stop_after_partial` ([brokers](/docs/trading/brokers#faults)).
+
+## Market runs
+
+`supervise_market_fenced` takes the wall clock. `market_exit` checks, before the pinned rules:
+
+1. **Session close.** At the wall-clock bar `market_flatten_bar(last_bar)`, which is the last full bar before the session close (`last_full_bar(session_close_bar) = close - 1`), every held position is sold (`session_close`). A Market position is never carried overnight (V-13). Entries whose time stop would pass that bar are refused at submission and in T1. A position still held at or after the close opens a critical `position_mismatch` break ("A Market position is still held after the session close."), which blocks new exposure, pages the operator and resolves itself once nothing is held; the exit keeps being retried every minute.
+2. **Stop breached.** An entry filled at or below an amended stop, or a fresh executable bid at or below the stop trigger, is sold at once (`stop_breached`) rather than left behind a stop the venue would refuse or trigger on arrival.
+3. The pinned rules above, on the latest stored closed bar. If no bar data exists, the time stop is still due on the wall clock.
+
+Exit orders on a Market run are deduplicated per wall-clock minute, so a refused exit is tried again in the next minute, also after the close. The `closed_bar` the rules read is the last real closed bar. An entry that outlives its intent expiry is cancelled on the wall clock.
+
+On a live account whose authority has expired but is not yet re-locked, `withdraw_if_expired` queues the cancel of working entries without waiting for an API read. Stops, exits and flatten still run.
+
+## Review and invalidations
+
+- **Review.** Once entry fills have stopped and `review_after_entry_bars` bars have passed, `release_watch` lets the research worker's `run.watch` job proceed so the Monitor can write its position review.
+- **Invalidation.** On fixture runs, a correction that became known after the decision cutoff for a held instrument opens one `invalidation.opened` event. The decision keeps the evidence it saw. Market news has no correction feed.
+
+Neither changes the position; the exit rules do.

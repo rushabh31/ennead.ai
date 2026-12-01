@@ -1,0 +1,77 @@
+---
+title: "API reference"
+description: "Overview of the desk's two HTTP surfaces, the run event stream and the contracts they conform to."
+---
+
+The desk exposes one Rust process (`services/desk-api`, an Axum server) with two HTTP surfaces and one event stream. Everything the Ennead UI, `deskctl` and the Python research worker do goes through them. There is no other way in: the UI never talks to the database or a broker, and the research worker has no broker token or cash access.
+
+| Surface | Prefix | Caller | Auth | Contract |
+|---|---|---|---|---|
+| Public API | `/v1` | `apps/desk-web`, `apps/deskctl`, scripts | Session cookie `desk_session` or `Authorization: Bearer <session token>` | `contracts/openapi/desk-api.v1.yaml` |
+| Internal API | `/internal/v1` | `services/research-worker` only | `Authorization: Bearer <service token>` plus `X-Desk-Tenant` | `contracts/openapi/internal.v1.yaml` |
+| Run event stream | `GET /v1/runs/{runId}/events` | `apps/desk-web` | Same as the public API | `contracts/asyncapi/events.v1.yaml` |
+
+The public contract describes 94 operations and the internal one 22. Both live in the same process and the same router (`services/desk-api/src/routes/mod.rs` merges one router per area), but they are separate trust zones: the service token can read snapshots, call the Rust scorer and sizer, append role trace events, reserve and settle model spend and submit a typed proposal. It cannot approve, dispatch an order, touch cash, read broker credentials or change anything about live access.
+
+## Conventions that hold on every `/v1` operation
+
+These come from the header of `contracts/openapi/desk-api.v1.yaml` and are enforced in `services/desk-api/src/extract.rs`, `error.rs` and `ratelimit.rs`.
+
+| Convention | Behaviour |
+|---|---|
+| Tenancy | Tenant and user come from the session only. A tenant id in a body is ignored. A path id that the tenant cannot see is `404 NOT_FOUND`. |
+| Money | Decimal strings (`defs.v1.json#/$defs/Decimal`), never JSON numbers. Timestamps are RFC 3339 UTC. |
+| Errors | JSON body of `defs.v1.json#/$defs/Error`, and an `X-Correlation-Id` header on every response. See [Errors](/docs/api/errors). |
+| Idempotency | Operations that create effects take `Idempotency-Key` (8 to 200 characters). Same key and same canonical body returns the original response. Same key and a different body is `409 IDEMPOTENCY_CONFLICT`. |
+| Revisions | Mutable resources return an `ETag` carrying the revision. `PATCH` and activate need `If-Match` (`3`, `"3"` and `W/"3"` are all accepted); a stale value is `412 PRECONDITION_FAILED`. |
+| Pagination | Opaque `cursor` plus `limit` (default 50, max 200); the response carries `next_cursor`, `null` at the end. |
+| Books | Run reads take `environment=paper` or `live` (default: the process `DESK_MODE`). A run that belongs to the other book is `404`. |
+| Rate limit | Per tenant, 300 requests a minute split into 240 reads and 60 writes. Risk-reducing calls are exempt. See [Errors](/docs/api/errors#rate-limits). |
+
+<Callout type="warn" title="Live trading is gated, off by default and untested against the real service">
+
+Every live mutation returns `403 LIVE_DISABLED` unless all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. Robinhood live is refused. `/internal/v1` has no live-access route, so agents and the research worker can never unlock live, change live limits or widen authority. Alpaca live, and live Target 2, have never been exercised against the real service.
+
+</Callout>
+
+## Where to start
+
+<Cards>
+  <Card title="Authentication" href="/docs/api/authentication">
+    Setup token exchange, session cookies and bearer tokens, scopes, and the service token for `/internal/v1`.
+  </Card>
+  <Card title="Public API (v1)" href="/docs/api/public-v1">
+    Every `/v1` route grouped by area, with request fields, responses, scopes and curl examples.
+  </Card>
+  <Card title="Internal API (v1)" href="/docs/api/internal-v1">
+    The narrow service surface the research worker uses: context, scoring, sizing, trace events, usage and proposals.
+  </Card>
+  <Card title="Run event stream" href="/docs/api/events">
+    The SSE channel: `trace`, `clock` and `run` messages, the event envelope, resume and gap fill.
+  </Card>
+  <Card title="Contracts" href="/docs/api/contracts">
+    What lives in `contracts/`, the rule that code conforms to it, and how test vectors and generated types work.
+  </Card>
+  <Card title="Errors" href="/docs/api/errors">
+    The error envelope, every error code and its HTTP status, retry classes and the rate limiter.
+  </Card>
+</Cards>
+
+## A first request
+
+With the stack up and a bearer token in `$DESK_SESSION_TOKEN` (see [Authentication](/docs/api/authentication)):
+
+```bash
+# liveness plus readiness flags, no auth needed
+curl -s http://127.0.0.1:8080/v1/health
+
+# who am I: user, workspace, scopes, accounts
+curl -s http://127.0.0.1:8080/v1/me \
+  -H "Authorization: Bearer $DESK_SESSION_TOKEN"
+```
+
+The default listen address is `127.0.0.1:8080` (`DESK_LISTEN`). The same process serves the built web UI when `DESK_WEB_DIR` is set; unknown paths under `/v1` and `/internal` always answer with the JSON `NOT_FOUND` error, never the SPA fallback.
+
+## Generated types and the typed client
+
+`apps/desk-web/src/api/schema.d.ts` is generated from the OpenAPI file (`scripts/gen-contract-types.sh`), and `apps/desk-web/src/api/client.ts` exposes one function per `operationId` (`api.getMe`, `api.approveDecision`, ...). It sets `credentials: 'same-origin'`, adds `Idempotency-Key` automatically for operations that need it, waits out a `429 Retry-After` before repeating reads, and treats a `401` as "signed out" for the whole tab.

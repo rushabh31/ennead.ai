@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/strategy-manifest.v1.json",
+  "title": "Strategy release manifest v1 (spec ch. 6)",
+  "description": "strategies/<name>/manifest.json. content_digest = canonical_digest(manifest without the content_digest and signature fields). Strategies are compiled-in Rust implementations selected by `implementation`; WASM/DSL plugins and real signatures are deferred (signature is the literal 'unsigned-local' in this release).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "strategy_uuid", "strategy_version_id", "name", "semver", "version", "implementation", "source_commit", "build_toolchain", "feature_dependencies", "instrument_class", "horizon", "parameters", "warmup_bars", "session_rules", "cost_assumptions", "sizing", "exit_policy", "requires_native_protection", "training_window", "validation_window", "calibration_artifact", "monitoring_rules", "capacity", "status", "reviewer", "content_digest", "signature"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "strategy_uuid": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "strategy_version_id": { "$ref": "defs.v1.json#/$defs/StrategyVersionId" },
+    "name": { "type": "string", "description": "Prototype display name: 'Event continuation' | 'Range breakout' | 'Trend following'." },
+    "semver": { "type": "string" },
+    "version": { "type": "integer", "minimum": 1 },
+    "implementation": { "type": "string", "enum": ["event_continuation", "range_breakout", "trend_following"] },
+    "source_commit": { "type": "string" },
+    "build_toolchain": { "type": "string" },
+    "feature_dependencies": { "type": "array", "items": { "type": "string" } },
+    "instrument_class": { "const": "us_equity_long_only_cash" },
+    "horizon": { "type": "string", "examples": ["Intraday"] },
+    "parameters": {
+      "type": "object",
+      "description": "Bounded parameter values; each entry {value, min, max, unit}.",
+      "additionalProperties": {
+        "type": "object", "required": ["value", "min", "max", "unit"], "additionalProperties": false,
+        "properties": { "value": { "$ref": "defs.v1.json#/$defs/Decimal" }, "min": { "$ref": "defs.v1.json#/$defs/Decimal" }, "max": { "$ref": "defs.v1.json#/$defs/Decimal" }, "unit": { "type": "string" } }
+      }
+    },
+    "warmup_bars": { "type": "integer", "minimum": 0 },
+    "session_rules": { "type": "object", "required": ["regular_session_only"], "properties": { "regular_session_only": { "type": "boolean" } } },
+    "cost_assumptions": {
+      "type": "object", "required": ["fee_per_execution", "adverse_execution_per_share"], "additionalProperties": false,
+      "properties": { "fee_per_execution": { "$ref": "defs.v1.json#/$defs/Decimal" }, "adverse_execution_per_share": { "$ref": "defs.v1.json#/$defs/Decimal" } }
+    },
+    "sizing": {
+      "type": "object", "required": ["method", "lot_size", "sizing_ceiling_qty"], "additionalProperties": false,
+      "properties": { "method": { "const": "min_of_caps" }, "lot_size": { "type": "integer", "minimum": 1 }, "sizing_ceiling_qty": { "type": "integer", "minimum": 1 } }
+    },
+    "exit_policy": { "$ref": "#/$defs/ExitPolicy" },
+    "requires_native_protection": { "type": "boolean" },
+    "training_window": { "type": "string" },
+    "validation_window": { "type": "string" },
+    "calibration_artifact": { "type": "string", "description": "Path to the frozen statistical artifact (fixture: precomputed payoff table)." },
+    "monitoring_rules": { "type": "array", "items": { "type": "string" } },
+    "capacity": { "type": "object", "required": ["max_participation_pct", "max_qty"], "properties": { "max_participation_pct": { "$ref": "defs.v1.json#/$defs/Decimal" }, "max_qty": { "type": "integer" } } },
+    "status": { "type": "string", "enum": ["draft", "backtest", "holdout", "shadow", "forward_paper", "canary", "approved", "quarantined"] },
+    "reviewer": { "type": "string" },
+    "content_digest": { "$ref": "defs.v1.json#/$defs/Digest" },
+    "signature": { "type": "string" },
+    "evidence_policy": {
+      "type": "object",
+      "description": "Optional (absent: issuer_confirmed). Which news counts as event evidence: issuer_confirmed = only issuer releases; vendor_reported = vendor news is accepted and never relabelled as issuer-confirmed.",
+      "additionalProperties": false,
+      "required": ["news_verification"],
+      "properties": { "news_verification": { "type": "string", "enum": ["issuer_confirmed", "vendor_reported"] } }
+    },
+    "run_sources": {
+      "type": "array",
+      "description": "Optional (absent: [fixture]). The run sources this version may be selected for.",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "enum": ["fixture", "market"] }
+    },
+    "relative_exit": { "$ref": "#/$defs/RelativeExitPolicy" },
+    "notes": { "type": "string", "description": "Optional free text: validation status and how the parameters were derived." }
+  },
+  "$defs": {
+    "RelativeExitPolicy": {
+      "type": "object",
+      "description": "Optional. Exits relative to the average entry price (basis points, exact decimal strings) and to minutes after the first entry fill; a Market run resolves it to an absolute ExitPolicy from its own fills (execution::resolve_exit_policy). exit_policy then holds only the fixture reference geometry.",
+      "additionalProperties": false,
+      "required": ["protective_stop", "scale_out", "trailing_exit", "review_after_entry_bars", "time_stop_after_entry_minutes"],
+      "properties": {
+        "protective_stop": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["offset_bp", "order_type", "native_required"],
+          "properties": {
+            "offset_bp": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "Negative basis points from the average entry." },
+            "order_type": { "type": "string" },
+            "native_required": { "type": "boolean" }
+          }
+        },
+        "scale_out": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trigger_offset_bp", "fraction_of_filled"],
+          "properties": {
+            "trigger_offset_bp": { "$ref": "defs.v1.json#/$defs/Decimal" },
+            "fraction_of_filled": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "Share of the filled quantity sold, in (0, 1]." }
+          }
+        },
+        "trailing_exit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["after_scale_out", "trigger_offset_bp"],
+          "properties": {
+            "after_scale_out": { "type": "boolean" },
+            "trigger_offset_bp": { "$ref": "defs.v1.json#/$defs/Decimal" }
+          }
+        },
+        "review_after_entry_bars": { "type": "integer", "minimum": 0 },
+        "time_stop_after_entry_minutes": { "type": "integer", "minimum": 0 },
+        "final_target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trigger_offset_bp"],
+          "description": "Optional Target 2 (Ennead_8). Resolved at the entry anchor with the same level rule as scale_out and rounded to the tick; the resolved ExitPolicy.final_target.trigger_close_gte must be above the resolved scale-out trigger.",
+          "properties": {
+            "trigger_offset_bp": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "Positive basis points from the average entry, e.g. \"213.87\" (51.10 at an anchor of 50.03)." }
+          }
+        }
+      }
+    },
+    "ExitPolicy": {
+      "type": "object",
+      "description": "Deterministic exit rules executed by the Rust position supervisor (never by a model). Evaluated on each bar close in bar order.",
+      "additionalProperties": false,
+      "required": ["protective_stop", "scale_out", "trailing_exit", "review_after_entry_bars", "time_stop_bar"],
+      "properties": {
+        "protective_stop": {
+          "type": "object", "required": ["trigger", "order_type", "native_required"], "additionalProperties": false,
+          "properties": { "trigger": { "$ref": "defs.v1.json#/$defs/Decimal" }, "order_type": { "const": "stop" }, "native_required": { "type": "boolean" } }
+        },
+        "scale_out": {
+          "type": "object", "required": ["trigger_close_gte", "quantity"], "additionalProperties": false,
+          "properties": { "trigger_close_gte": { "$ref": "defs.v1.json#/$defs/Decimal" }, "quantity": { "type": "integer", "minimum": 1 } }
+        },
+        "trailing_exit": {
+          "type": "object", "required": ["after_scale_out", "trigger_close_lte"], "additionalProperties": false,
+          "properties": { "after_scale_out": { "type": "boolean" }, "trigger_close_lte": { "$ref": "defs.v1.json#/$defs/Decimal" } }
+        },
+        "review_after_entry_bars": { "type": "integer", "minimum": 0, "description": "Position monitor summary is due this many bars after the entry is fully filled." },
+        "time_stop_bar": { "type": "integer", "minimum": 0, "maximum": 389, "description": "Market exit for any remaining quantity on this bar: 0..23 on a fixture session; on a market run's proposal, the session minute resolved from relative_exit (at most the session close bar, 389)." },
+        "final_target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trigger_close_gte"],
+          "description": "Optional (Ennead_8 Target 2). After the scale-out has filled, sell every remaining share at market on the first bar close >= trigger_close_gte. Quantity is the remainder; it never adds size. Absent = no Target 2, and the policy serializes exactly as before (proposal digests unchanged). Validation: protective_stop.trigger < trailing_exit.trigger_close_lte < scale_out.trigger_close_gte < final_target.trigger_close_gte, two decimals, and scale_out.quantity < proposal quantity.",
+          "properties": { "trigger_close_gte": { "$ref": "defs.v1.json#/$defs/Decimal" } }
+        }
+      }
+    }
+  }
+}

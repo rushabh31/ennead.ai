@@ -1,0 +1,44 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "id": "resp_rec_1",
+  "object": "response",
+  "status": "completed",
+  "model": "rec-openai-model",
+  "output": [
+   {
+    "type": "reasoning",
+    "summary": []
+   },
+   {
+    "type": "message",
+    "role": "assistant",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "{\"ok\": true}"
+     }
+    ]
+   }
+  ],
+  "usage": {
+   "input_tokens": 5000,
+   "input_tokens_details": {
+    "cached_tokens": 1000
+   },
+   "output_tokens": 900,
+   "output_tokens_details": {
+    "reasoning_tokens": 300
+   },
+   "total_tokens": 5900
+  }
+ },
+ "expected_normalized": {
+  "uncached_input": 4000,
+  "cached_input": 1000,
+  "cache_write": 0,
+  "output": 900,
+  "reasoning": 300,
+  "reasoning_billing": "subset"
+ }
+}

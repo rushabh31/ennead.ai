@@ -1,0 +1,140 @@
+---
+title: "Backup and restore"
+description: "What deskctl backup writes, how restore verifies and fences, and what you must do by hand afterwards."
+---
+
+`deskctl backup` and `deskctl restore` are implemented in `apps/deskctl/src/compose.rs`. They drive the local Compose stack through `docker compose` (using `deploy/compose.yaml`, or the directory in `--deploy-dir` / `DESK_DEPLOY_DIR`), so they run on the host, not in a container.
+
+## What a backup contains
+
+A backup is a directory holding four files:
+
+| File | Content | Produced by |
+|---|---|---|
+| `desk.dump` | The whole `desk` database (schemas `desk` and `research`, and the `_sqlx_migrations` history) | `pg_dump -U postgres -d desk -Fc` in the `postgres` container |
+| `evidence.tar` | The evidence volume, mounted at `/var/lib/desk/evidence` | `tar` run in a one-off `account-worker` container |
+| `simstate.tar` | The simulator state volume, mounted at `/var/lib/desk/simstate` | the same |
+| `manifest.json` | Backup format, creation time, schema version, and the SHA-256 and byte size of the other three files | written last |
+
+The manifest looks like this (the format number is currently `2`; format 1 kept the simulator state inside the evidence volume and is refused by restore):
+
+```json
+{
+  "format": 2,
+  "created_at": "2026-12-01T10:00:00+00:00",
+  "schema_version": 24,
+  "files": {
+    "desk.dump":     { "sha256": "<hex>", "bytes": 123456 },
+    "evidence.tar":  { "sha256": "<hex>", "bytes": 10240 },
+    "simstate.tar":  { "sha256": "<hex>", "bytes": 10240 }
+  }
+}
+```
+
+`schema_version` is read with `SELECT max(version) FROM public._sqlx_migrations WHERE success` just before the dump.
+
+<Callout type="warn" title="Secrets are not backed up">
+
+`deploy/secrets/` is not part of the backup. `deskctl backup` prints "deploy/secrets is not part of the backup: keep it separately and protected." Keep your own protected copy of anything you cannot regenerate, such as broker key files you created by hand. `deskctl init` generates fresh database and token secrets for a new stack, and restore recreates the roles with whatever passwords that stack has.
+
+</Callout>
+
+## Taking a backup
+
+```bash
+deskctl backup /var/backups/desk/2026-12-01
+```
+
+The stack must be up. Steps:
+
+1. Refuses if the target directory already holds any of the four files ("already holds a backup").
+2. Creates the directory with mode 0700.
+3. Pauses the writers: `docker compose pause api account-worker research`, so that the database and the simulator state agree at one instant.
+4. Dumps the database, then archives each volume. Files are created with mode 0600 and never overwrite.
+5. Writes the manifest.
+6. Unpauses the writers, even if the dump failed; the dump's error is then reported. The backup is only complete when the command prints `backup written to <dir>`.
+
+Writers are paused, not stopped, so the UI is unavailable for the duration but nothing restarts. `postgres` keeps running.
+
+## Restoring
+
+Restore always targets a **new** stack, because it loads the dump into an empty database and fences every earlier writer.
+
+```bash
+cd deploy
+docker compose down -v          # discard the old volumes; only for a deliberate restore
+deskctl init                     # new secrets and .env for the new stack
+deskctl restore /var/backups/desk/2026-12-01
+deskctl reconcile --confirm
+```
+
+What `restore` does, in order:
+
+<Steps>
+<Step>
+
+**Verify before touching anything.** Reads `manifest.json`, requires `format` 2, requires the backup's `schema_version` to be no greater than the newest migration this binary embeds (`storage::MIGRATOR`), and recomputes every file's SHA-256 and size. A mismatch aborts with `checksum mismatch: <file>`. It prints `checksums verified`.
+
+</Step>
+<Step>
+
+**Check the stack.** `deploy/.env` must exist ("run deskctl init first"). If `api`, `account-worker` or `research` is running, restore refuses ("the desk is running: restore needs a new stack (docker compose down -v)").
+
+</Step>
+<Step>
+
+**Start only postgres** (`up -d --wait postgres`) and check that the database is empty: neither `desk.account` nor `public._sqlx_migrations` may exist, otherwise "the database volume is not empty: restore needs a new one".
+
+</Step>
+<Step>
+
+**Create the roles** with `migrate --bootstrap-roles --roles-only`, using the new stack's secrets. The schema itself comes from the dump, not from migrations.
+
+</Step>
+<Step>
+
+**Load the dump** with `pg_restore --exit-on-error --single-transaction`: all or nothing.
+
+</Step>
+<Step>
+
+**Fence everything.** In one transaction it sets `egress_enabled = false` and increments `writer_epoch` on every `desk.account`, and expires every `desk.account_writer_lease` immediately. Any earlier writer is fenced by the higher epoch, and nothing can reach a broker until an operator reconciles.
+
+</Step>
+<Step>
+
+**Restore the volumes** (`evidence.tar`, `simstate.tar`) by extracting them into the account-worker's mounts.
+
+</Step>
+<Step>
+
+**Register the setup token** with `register-setup-token /run/secrets/setup_token`, so the restored workspace can be signed in to with the new stack's token.
+
+</Step>
+<Step>
+
+**Bring everything up** (`up -d --wait`). It prints `restored. Broker egress is disabled on every account.` and `Next: deskctl reconcile --confirm`.
+
+</Step>
+</Steps>
+
+## After a restore
+
+1. Run `deskctl doctor` and wait for all rows to be healthy.
+2. Run `deskctl reconcile` and read the report for each paper account. It must be balanced (exit code 0).
+3. Review `deskctl breaks`. Resolve any break by operator decision with `deskctl breaks dispose` (see [deskctl](/docs/operations/deskctl)).
+4. Run `deskctl reconcile --confirm` to re-enable broker egress. Until then the account is read-only towards brokers.
+5. If the account was paused, lift it with `deskctl resume --reason "..."`. The API refuses while egress is disabled or a critical break is open.
+
+<Callout type="warn" title="Live accounts after a restore">
+
+A restore never re-enables live. Egress is disabled on every account, and live orders additionally need `DESK_LIVE_TRADING=enabled`, an unexpired and unrevoked authority and an active Alpaca live connection. Alpaca live has never been exercised against the real service, so there is no tested live recovery procedure. Treat any live account as needing a fresh review.
+
+</Callout>
+
+## Operational notes
+
+- Store backups off the machine and keep `deploy/secrets` separately. The dump contains tenant data, ledger and trace history; protect it like the database.
+- A backup of schema version N restores on a binary that embeds N or newer; a newer backup than the binary is refused.
+- `restore` runs `docker compose -f <deploy-dir>/compose.yaml` only, with no overlay. The images named in `deploy/.env` must already exist (for local images, build them first with `compose.build.yaml`). After the restore, recreate the stack with any overlay you use (for example `compose.paper-broker.yaml`).
+- There is no incremental or point-in-time backup in this repository. Point-in-time recovery and managed replication are design intent for the hosted profile only (see [Deployment](/docs/operations/deployment)).

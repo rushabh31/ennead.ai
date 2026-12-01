@@ -1,0 +1,105 @@
+---
+title: "Enabling live trading"
+description: "The operator side of live trading - the DESK_LIVE_TRADING flag, live key files and the live worker - and what changes when it is on."
+---
+
+<Callout type="error" title="Alpaca live has never been exercised">
+
+Alpaca live and live Target 2 have never been run against the real service. Enabling the flag does not make the desk safe for real money; it only removes the first of four locks. Start with the smallest limits you can set.
+
+</Callout>
+
+The operator flag is condition (a) of the [four live conditions](/docs/live-trading). It is a property of a **process**, not of the database: the API and the live worker each read it from their own environment. A user cannot set it, and neither can an agent.
+
+## The flag
+
+`DESK_LIVE_TRADING=enabled`. The value must be exactly `enabled`. Anything else, including `true`, `1` or an empty string, is off.
+
+| Process | Where it is read |
+|---|---|
+| desk-api | `services/desk-api/src/config.rs` (`live_trading_from(var("DESK_LIVE_TRADING"))`), exposed on `GET /v1/live-access` as `operator_enabled` |
+| account-worker | `services/account-worker/src/lib.rs` (`live_trading_enabled()`) |
+| deskctl | `apps/deskctl/src/main.rs` documents it for live market data and the live worker |
+
+There is no database setting for it. Both processes must be started with it: the API alone does not let a worker send, and the worker alone does not let a user unlock.
+
+## What changes when it is on
+
+| Surface | Flag off (default) | Flag on |
+|---|---|---|
+| `POST /v1/live-access/unlock` | 403 `LIVE_DISABLED` | Proceeds to the readiness checks and the broker read |
+| Live approvals, live runs | 403 `LIVE_DISABLED` | Pass through the gate (all of (b) to (d) still apply) |
+| Account worker `--gateway alpaca-live` | Refuses to start: `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled` | Starts; every command still passes the send-time live gate |
+| Live market data (`DESK_MARKET_DATA=live`) | Refuses: `live market data needs DESK_LIVE_TRADING=enabled` | Allowed |
+| Exits on an open live position | Refused | Route, even after revoke or expiry |
+| Reading `GET /v1/live-access`, revoking | Works | Works |
+
+Revoking works with the flag on or off.
+
+The worker also refuses `alpaca-live` together with `DESK_READ_ONLY=1`, and it refuses to start if the Alpaca live key id equals the paper key id.
+
+## Operator steps with Docker Compose
+
+The overlay is `deploy/compose.live.yaml`. Its header is the authoritative checklist; the steps are:
+
+<Steps>
+<Step>
+
+**Put the live keys in files.** Two files for orders, two for live market data, never the paper key. Name them in `deploy/.env`, relative to `deploy/`:
+
+```ini
+ALPACA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
+ALPACA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
+ALPACA_DATA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_data_key_id
+ALPACA_DATA_LIVE_SECRET_FILE=./secrets/alpaca_live_data_secret
+```
+
+On Linux the files must be readable by uid 10001. Unset ones mount `/dev/null` (an empty key), which fails closed: the API cannot read the broker at GO LIVE and the worker does not start. Never commit these files.
+
+</Step>
+<Step>
+
+**Set the flag** in `deploy/.env` or the shell:
+
+```ini
+DESK_LIVE_TRADING=enabled
+```
+
+`deploy/compose.yaml` passes `DESK_LIVE_TRADING: ${DESK_LIVE_TRADING:-}` to the API and the worker services, so an unset variable stays off.
+
+</Step>
+<Step>
+
+**Start the live worker.** It lives in the `live` profile, so it is never started without `--profile live`:
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live up -d
+```
+
+The live worker runs `worker --gateway alpaca-live` with `DESK_GATEWAY=alpaca-live` and `DESK_WORKER_ID=account-worker-live`.
+
+</Step>
+<Step>
+
+**Complete the five steps in the app.** A human does broker, paper proof, limits, authority, then types `GO LIVE`. See [the five steps](/docs/live-trading/live-access-steps).
+
+</Step>
+</Steps>
+
+## Credentials
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE` | desk-api | Read once at GO LIVE to record the live account id and its cash (`GET /v2/account`, read only). Both must be set; nothing at a default path is used |
+| `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE` | live account-worker | Order submission and supervision at Alpaca live |
+
+The hosts are fixed in code (`crates/brokers/src/alpaca.rs`: `api.alpaca.markets`); no variable can point the live worker elsewhere. The API never submits anything: it only reads the account and its configuration at unlock.
+
+## Switching off
+
+- **Revoke in the app.** New entries stop at once and unsent or working entries are cancelled. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
+- **Unset the flag and recreate the API and the worker.** With the flag off the live worker does not run. An open live position then relies on the stop resting at the broker, because nothing from the desk can route an exit.
+
+## Verifying the state
+
+Call `GET /v1/live-access` with a signed-in user session (see [authentication](/docs/api/authentication)) and check `operator_enabled`, `live_ready` and `blocked_reason`. The handler requires scope `connection:read`; service and research principals are refused. Money fields in the response are decimal strings. The Go live screen shows the same state.

@@ -1,0 +1,154 @@
+---
+title: "Money and decimals"
+description: "How money, prices and quantities are represented in Rust, Python, TypeScript and Postgres, and the exact rounding rules for receipts and proposals."
+---
+
+Money is exact in every layer. A price or amount crosses every boundary as a **decimal string** (`"2003.00"`), is held in a Decimal type inside each language, and is stored as `numeric` in Postgres. Floats never appear in a money path, because a one-cent difference between two components would break reconciliation and change canonical digests.
+
+| Layer | Type | Where |
+|---|---|---|
+| Wire (JSON) | string matching `^-?(0\|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$` | `contracts/schemas/defs.v1.json` |
+| Rust | `rust_decimal::Decimal` (re-exported as `domain::Decimal`) | `crates/domain/src/money.rs` |
+| Python | `decimal.Decimal` via the `DecimalStr` pydantic type | `services/research-worker/src/research_worker/models.py` |
+| TypeScript | `string` only; formatting with `Intl.NumberFormat`, no arithmetic | `apps/desk-web/src/ui/format.ts` |
+| Postgres | `numeric(24,8)` and similar | `db/migrations/` |
+
+## Rust
+
+`Cargo.toml` enables `rust_decimal` with `serde-with-str`, so a `Decimal` serializes as a string and never passes through a float. `crates/domain/src/money.rs` is the single place for the rules.
+
+### Parsing the wire format
+
+`parse_decimal` accepts only the contract form and preserves scale (`"50.05000000"` stays 8 dp):
+
+```rust
+// crates/domain/src/money.rs
+pub fn parse_decimal(s: &str) -> Result<Decimal, DomainError> {
+    // optional '-', integer part 1..=16 digits with no leading zero (except "0"),
+    // optional fraction of 1..=8 digits
+    ...
+    Decimal::from_str_exact(s).map_err(|_| bad())
+}
+```
+
+`contracts/test-vectors/numeric.json#decimal_parsing` is the golden list. Accepted: `"2003.00"`, `"0.1"`, `"-27.80"`, `"50.05000000"`. Rejected: `"1e3"`, `"NaN"`, `"Infinity"`, `""`, `" 1.0"`, `"1.000000001"`, `"+1"`, `"01.5"`, `"1,000.00"`. Currencies other than `"USD"` are rejected (`Currency::from_str`; only USD is enabled).
+
+### Rounding: 2 dp half-even
+
+Receipt and proposal money is exactly 2 decimal places, rounded **half-even** (banker's rounding), always printed with exactly 2 digits and never as `-0`:
+
+```rust
+// crates/domain/src/money.rs
+pub fn fmt_dp(d: Decimal, dp: u32) -> String {
+    let mut r = d.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
+    if r.is_zero() {
+        r.set_sign_positive(true);
+    }
+    format!("{:.*}", dp as usize, r)
+}
+
+pub fn fmt2(d: Decimal) -> String {
+    fmt_dp(d, 2)
+}
+```
+
+So `fmt2` of `2.345` is `2.34` and of `2.355` is `2.36`. For a struct field that the contract renders with 2 dp, use the serde adapter:
+
+```rust
+#[serde(with = "domain::money::serde_money2")]          // Decimal
+#[serde(with = "domain::money::serde_money2::option")]  // Option<Decimal>
+```
+
+The ledger projection (`crates/ledger/src/receipt.rs`, `project_receipt`) computes totals unrounded and rounds once through `domain::money::fmt2`, so the same inputs always yield the same receipt strings.
+
+### Display versus accounting rounding
+
+There is one deliberate exception. The `usd` and `usd_whole` helpers in `money.rs` produce display strings (`"$2,001.20"`, `"-$46.60"`, `"$2,003"`) and round **half away from zero** to match the browser's currency formatter. They are for text rendering only, never for a stored or contract value.
+
+### Typed values
+
+| Type | Rule |
+|---|---|
+| `Money { amount, currency }` | `checked_add` / `checked_sub` refuse a currency mismatch or overflow instead of wrapping |
+| `Price` | strictly positive, at most 8 dp (`Price::new`); `is_on_tick(tick)` checks the tick grid |
+| `Quantity` | strictly positive `i64` whole shares |
+
+Quantities are whole shares (`i64`); `risk::size_long` floors to whole lots and returns `ZERO_SIZE` if none fits.
+
+### Checked arithmetic in sizing
+
+Money arithmetic that could overflow uses `checked_*` and fails closed. `risk::size_long` (`crates/risk/src/sizing.rs`) maps any overflow to `RiskError::ZeroSize`:
+
+```rust
+let cash_reservation = sum(times(q, i.entry_limit)?, i.fee_reserve)?;
+let planned_loss_at_stop = times(q, loss_per_share)?;
+```
+
+where `times` and `sum` wrap `checked_mul` and `checked_add`. The golden vectors are in `contracts/test-vectors/numeric.json#sizing`; tests assert against them instead of re-deriving.
+
+## Python
+
+The research worker never uses floats. `models.py` defines `DecimalStr`:
+
+```python
+# services/research-worker/src/research_worker/models.py
+_DECIMAL = re.compile(r"-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?")
+
+DecimalStr = Annotated[
+    Decimal,
+    BeforeValidator(_parse_decimal),   # accepts a contract string or a finite Decimal
+    PlainSerializer(lambda d: format(d, "f"), return_type=str, when_used="json"),
+]
+```
+
+Input is validated against the same grammar as Rust, and output uses `format(d, "f")` so a value is never rendered in scientific notation. Outgoing request bodies format Decimals the same way (for example `"max_cost": format(max_cost, "f")` in `api_client.py`).
+
+Model usage cost is the one place Python rounds money. `gateway/usage.py` (`wire`) limits contract decimals to 8 places and rounds **up** so a nonzero charge never becomes zero:
+
+```python
+def wire(amount: Decimal) -> Decimal:
+    exponent = amount.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -8:
+        return amount.quantize(Decimal("0.00000001"), rounding=ROUND_UP)
+    return amount
+```
+
+Plan prices must sit on the 8 dp grid (`autonomy/plan.py` rejects a value that differs from its `quantize` at `PRICE_PLACES`).
+
+## Usage cost is exact
+
+Model charges are priced per million tokens with Decimal arithmetic (`ledger::usage::usage_cost`, mirrored in Python):
+
+```rust
+let line = |tokens: i64, rate: Decimal| Decimal::from(tokens) * rate / Decimal::from(1_000_000);
+```
+
+The vector in `numeric.json#usage_cost` (input 5000, cached 1000, output 900) expects exactly `"0.0157"`. Charges are allocated across runs by `ledger::allocation::allocate` and posted as `model_charge` journals; see [Costs](/docs/economics/costs).
+
+## TypeScript
+
+The web app receives money as strings and renders it. It never adds, subtracts or compares money as numbers:
+
+```ts
+// apps/desk-web/src/ui/format.ts
+const USD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+
+/** Strings go to Intl untouched, so there is no float round trip. Never add or subtract money in JS. */
+export const moneyStr = (d: string): string => USD.format(d as `${number}`);
+```
+
+Fills, receipts, equity, gates and costs are server data; the Ennead mock computed them in the browser from a hardcoded fixture, but the app never does. Generated API types (`apps/desk-web/src/api/schema.d.ts`, regenerated by `scripts/gen-contract-types.sh`) type every money field as `string`.
+
+## Postgres
+
+- Cash and prices are `numeric`, never `double precision` or `real`. Lots use `numeric(24,8)`.
+- `desk.reserve_entry` rejects a price or fee that is not already at most 8 dp (`p_limit <> round(p_limit, 8)`), a non-positive limit, or `Infinity`.
+- `account.available_usd + account.reserved_usd` must equal the sum of `cash:broker:trade_date` postings; the reconciler asserts it.
+
+## Rules to follow when you add code
+
+1. Any new money field is `Decimal` in Rust, `DecimalStr` in Python, `string` in TS and `numeric` in SQL. A contract change goes through [Contract changes](/docs/development/contract-changes).
+2. Use `checked_*` arithmetic where overflow is possible.
+3. Use `fmt2` (half-even) for any 2 dp money string that is stored or sent; use `usd` only for display text.
+4. Add a vector to `contracts/test-vectors/*.json` for new numeric logic and assert against it.
+5. Digests include decimals as strings (see [Determinism](/docs/concepts/determinism)), so changing a scale changes the digest.

@@ -1,0 +1,29 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "design-system-font",
+        "value": "inter",
+        "createdAt": "2026-12-01T02:39:55.462Z",
+        "reason": "lead: the user's chosen exact UI reference docs/design/ennead-reference.html (lines 8-9, 23) declares this font; DESIGN.md describes the retired Departures direction"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "jetbrains mono",
+        "createdAt": "2026-12-01T02:39:55.478Z",
+        "reason": "lead: the user's chosen exact UI reference docs/design/ennead-reference.html (lines 8-9, 23) declares this font; DESIGN.md describes the retired Departures direction"
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "tests/ui-parity/results/stack/web-dist/index.html"
+        ],
+        "createdAt": "2026-12-01T05:14:45.579Z",
+        "reason": "lead: generated build output of the web app; the glow shadows come verbatim from the user's chosen reference stylesheet (docs/design/ennead-reference.html, sha256-guarded ennead.css), which must not be edited"
+      }
+    ]
+  }
+}

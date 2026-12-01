@@ -1,0 +1,86 @@
+---
+title: "Ownership"
+description: "How docs/superpowers/plans/ownership.md assigns each path to exactly one task per wave, and how to work within it."
+---
+
+Parallel agents edit the same repository, so the plan assigns every path to **one owner per wave**. The rule is simple: edit only paths your task owns. A path not listed belongs to W0 in Wave 0 and is read-only afterwards, so ask the lead.
+
+The source is `docs/superpowers/plans/ownership.md`. This page explains how to read it; the file is authoritative.
+
+## Reading the table
+
+The main table has one row per path or glob and one column per wave:
+
+| Column | Meaning |
+|---|---|
+| Path | A file, glob or group of files |
+| Wave 0 | Who creates it (usually W0, the foundation task, or "W0 stubs") |
+| Wave 1 | Who fills it in, for example A, B1, B2, C, D, E, F1, F2, G |
+| Wave 2 | Who may fix it, usually I (integration), U (UI parity) or P (packaging) |
+
+"RO" means read-only for everyone in that wave. "W0 stubs" means W0 created skeleton files that a Wave 1 owner takes over.
+
+### Task IDs
+
+| ID | Task |
+|---|---|
+| W0 | Foundation |
+| A | Research numeric core |
+| B1 | Order execution and account worker |
+| B2 | Admission and trading API |
+| C | Brokers |
+| D | API platform |
+| E | Research worker |
+| F1 | Web shell and account screens |
+| F2 | Web Agent Room and configuration screens |
+| G | Ledger and economics |
+| I | Integration |
+| P | Packaging |
+| U | UI parity |
+
+## Examples
+
+| Path | Wave 1 owner | Wave 2 |
+|---|---|---|
+| `crates/risk/**`, `crates/market/**`, `crates/features/**`, `crates/strategy/**` | A | I |
+| `crates/execution/**`, `services/account-worker/**` | B1 | I |
+| `crates/brokers/**`, `crates/sim/**` | C | I |
+| `crates/ledger/**` | G | I |
+| `services/research-worker/**` (except manifests and `models.py`) | E | I |
+| `apps/deskctl/**` | W0 skeleton, then RO | P |
+| `apps/desk-web/**` | F1 and F2 split by screen | U (fixes) |
+| `contracts/**` | RO | I (additive fixes only, announced) |
+| `docs/superpowers/**` | lead | lead |
+| `docs/requirements/**` | RO | RO |
+
+Within `apps/desk-web`, F1 and F2 never both create files in the same place: F1 puts helpers under `src/screens/f1/`, F2 under `src/room/` or `src/screens/f2/`.
+
+## Wave 2 conflict rule
+
+I has fix authority over product code in `crates/**`, `services/**` and `fixtures/**`. U has fix authority over `apps/desk-web/**`. P owns packaging and `apps/deskctl/**`. If P or U needs a change in an I-owned path, they send the exact diff to I, who applies it. If I needs a UI change, I sends it to U.
+
+Migrations follow the same idea: `0007` and later are added by I (and, in later waves, by the slice that needs them).
+
+## Later waves
+
+`ownership.md` appends tables for later work rather than rewriting the first one:
+
+- **Wave Q, quant methods library (2026-11-30).** Additive, library only. It does not change `features::compute()`, manifests, fixtures or test vectors. The lead owns the skeleton files (`crates/features/src/{lib.rs,ta/mod.rs,stats/mod.rs}`, `crates/strategy/src/{lib.rs,signals/mod.rs}`) and each of Q-trend, Q-momentum, Q-volatility, Q-volume, Q-stats, Q-timeseries and Q-signals owns one file group.
+- **Ennead wave (2026-11-30).** One owner per backend slice, each with its own migration: BE-LIVE (live access, migration `0009`), BE-GUARDS (`0010`), BE-ROUTING (`0011`), BE-ROOM (Agent Room projection and `room.json`), BE-MARKET (market data and run source, `0013` and `0014`), BE-STRAT (`crates/strategy/**`, `crates/execution/**`, `strategies/market/**`), PAR-FINAL (`apps/desk-web/**`) and BE-INTEG (wiring, contract reconciliation, type regeneration, `deploy/**`, `docs/superpowers/STATUS.md`). Frozen merge points such as `services/desk-api/src/routes/mod.rs` and `crates/storage/src/seed.rs` were edited only by the lead or BE-INTEG.
+
+<Callout type="info" title="Check the last table first">
+
+The newest wave's table can override ownership of a path from an older table. Read the whole file and use the most recent row that names the path.
+
+</Callout>
+
+## Working within ownership
+
+1. Before you start, find every path you will touch in `ownership.md`. If you do not own one, stop and ask the lead, or send the exact diff to the owner.
+2. Use your own build directory so parallel builds do not collide: `CARGO_TARGET_DIR="$PWD/target/<task-id>"`.
+3. For a contract or migration change, confirm you own `contracts/**` or a migration number in this wave first. See [contract changes](/docs/development/contract-changes) and [new migration](/docs/development/new-migration).
+4. The `invariants-reviewer` checks that changed paths belong to the task's owner (check 8 of its list). See [Claude Code workflow](/docs/development/claude-code-workflow).
+
+## Build state
+
+`docs/superpowers/STATUS.md` records what is built and how it was verified, and lists what has never run against a real service: Alpaca paper (mocks only), Alpaca live (never exercised, not even a read), Alpaca market data and news (recorded responses), LLM providers (fixture provider and recordings) and Robinhood MCP (placeholder tool names). Read it before claiming anything about live behaviour.

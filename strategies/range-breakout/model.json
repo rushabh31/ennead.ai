@@ -1,0 +1,19 @@
+{
+  "strategy_version_id": "range-breakout@2",
+  "lambda": "0.10",
+  "reserved_capital": "2000.00",
+  "rows": [
+    {
+      "instrument_id": "SYN:ORLN",
+      "strategy_version": "range-breakout@2",
+      "ev_net": "9.10",
+      "lower_bound": "4.20",
+      "es95": "30.00",
+      "sample_size": 655,
+      "effective_sample": 201,
+      "model_support": true,
+      "capacity_ok": true,
+      "stress_ok": true
+    }
+  ]
+}

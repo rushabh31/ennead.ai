@@ -1,0 +1,4 @@
+{
+  "$comment": "Hand-authored from Alpaca's public streaming docs (a trade_updates message). Not a captured message; synthetic values.",
+  "body": { "stream": "trade_updates", "data": { "event": "partial_fill", "execution_id": "00000000-0000-4000-8000-0000000000e1", "timestamp": "2026-11-20T15:12:00Z", "price": "50.00", "qty": "16", "position_qty": "16", "order": {} } }
+}

@@ -1,0 +1,136 @@
+---
+title: "Contracts"
+description: "What lives in contracts/, the rule that code conforms to the contracts, how they are validated, and how test vectors work."
+---
+
+`contracts/` is the machine-readable definition of everything that crosses a boundary: HTTP routes, the event stream, JSON shapes, the reference database schema, worked examples and golden numbers. **Code conforms to the contracts, not the other way round.** If code and a contract disagree, the agent or engineer who notices reports `CONTRACT ISSUE: <file>#<pointer>: <problem>` and does not quietly change the contract. A contract change is a deliberate act with its own workflow ([Contract changes](/docs/development/contract-changes)).
+
+## What is in the folder
+
+<Files>
+  <Folder name="contracts" defaultOpen>
+    <Folder name="openapi" defaultOpen>
+      <File name="desk-api.v1.yaml" />
+      <File name="internal.v1.yaml" />
+    </Folder>
+    <Folder name="asyncapi" defaultOpen>
+      <File name="events.v1.yaml" />
+    </Folder>
+    <Folder name="schemas" defaultOpen>
+      <File name="defs.v1.json" />
+      <File name="event-envelope.v1.json" />
+      <File name="proposal.v1.json" />
+      <File name="receipt.v1.json" />
+      <File name="role-outputs.v1.json" />
+      <File name="model-profile.v1.json" />
+      <File name="broker-capabilities.v1.json" />
+      <File name="fixture-session.v1.json" />
+      <File name="strategy-manifest.v1.json" />
+    </Folder>
+    <Folder name="test-vectors" defaultOpen>
+      <File name="README.md" />
+      <File name="numeric.json" />
+      <File name="accounting.json" />
+      <File name="live-access.json" />
+      <File name="plan-negotiation.json" />
+      <File name="exit-rules.json" />
+      <File name="room.json" />
+      <File name="earnings-session.json" />
+      <File name="earnings-session-t2.json" />
+      <File name="earnings-session-at3-digests.json" />
+      <File name="wide-spread-session.json" />
+    </Folder>
+    <Folder name="examples" defaultOpen>
+      <File name="fresh-install.json" />
+      <File name="fix-wave.json" />
+    </Folder>
+    <Folder name="db" defaultOpen>
+      <File name="schema.sql" />
+    </Folder>
+  </Folder>
+</Files>
+
+| Path | What it defines | Consumed by |
+|---|---|---|
+| `openapi/desk-api.v1.yaml` | The 94 public operations, with security, parameters, request and response schemas, and the live-access rules in its `info.description`. OpenAPI 3.1. | `services/desk-api` handlers, `apps/desk-web/src/api/schema.d.ts`, `apps/deskctl` |
+| `openapi/internal.v1.yaml` | The 22 service-token operations of `/internal/v1`. | `services/desk-api`, `services/research-worker` models |
+| `asyncapi/events.v1.yaml` | The run event stream: channel `runEvents`, messages `trace`, `clock`, `run`. AsyncAPI 3.0. See [Run event stream](/docs/api/events). | `routes/sse.rs`, `apps/desk-web/src/api/sse.ts` |
+| `schemas/defs.v1.json` | Shared definitions: `Decimal`, `Timestamp`, `Digest`, `Environment`, `RunStatus`, `RunVariant`, `FixtureId`, `Authority`, `GatewayKind`, `OrderState`, `GateCode`, `ErrorCode`, `RetryClass`, `Error`, `RoleKey` and others. | Everything |
+| `schemas/event-envelope.v1.json` | The canonical trace event. | Storage trace append, SSE, UI |
+| `schemas/proposal.v1.json` | The typed trade proposal the portfolio planner submits. | `POST /internal/v1/runs/{runId}/proposals` |
+| `schemas/receipt.v1.json` | The receipt projection. | Receipt routes, `check_receipt.py` |
+| `schemas/role-outputs.v1.json` | Typed handoffs for the nine roles. | `POST /internal/v1/runs/{runId}/events`, the Python worker |
+| `schemas/model-profile.v1.json` | Pinned role route configuration. | Model profiles, run pins |
+| `schemas/broker-capabilities.v1.json` | What a broker adapter can do. | `crates/brokers`, connection capabilities |
+| `schemas/fixture-session.v1.json` | A fixture market session. | `fixtures/` |
+| `schemas/strategy-manifest.v1.json` | A strategy release manifest. | `strategies/` |
+| `test-vectors/*.json` | Golden values (below). | Rust, Python and TypeScript tests |
+| `examples/fresh-install.json` | Exact API responses on a fresh install, keyed by `operationId`. Placeholders: `<uuid>`, `<timestamp>`, `<digest>`, `<int>`. | Acceptance comparison, the web app's mock layer |
+| `examples/fix-wave.json` | One instance per schema added or changed by a fix wave; entries with `valid=false` must be rejected. | `validate_contracts.py` |
+| `contracts/db/schema.sql` | Reference DDL for PostgreSQL 16, split at `-- @migration <file>` markers into `db/migrations/`. | [New migration](/docs/development/new-migration) |
+
+The strategy ids that appear in the contracts (for example `event-continuation@3`, `@5`) are fixture versions; whether a given version may go live is decided by the live strategy check, not by the contract. See [Strategies](/docs/trading/strategies).
+
+## The conformance rule in practice
+
+<Steps>
+<Step>
+
+**Handlers are written against the contract.** Each operation in `desk-api.v1.yaml` carries an `x-owner` naming the plan task that implements it (see [Ownership](/docs/development/ownership)). Route handlers, scopes and error codes follow the YAML, and the typed web client is generated from it.
+
+</Step>
+<Step>
+
+**The contract is validated.** `make contracts` runs `python3 tests/contract/validate_contracts.py`. It needs Python 3.13 with `jsonschema` and `PyYAML`, and prints `contracts ok` or the failures. It checks that every schema is valid, that examples validate (and invalid ones are rejected), that canonical digests in the vectors match, that derived fixtures match their sources byte for byte, that strategy manifest digests are correct, and that the Agent Room and plan-negotiation vectors are internally consistent.
+
+</Step>
+<Step>
+
+**Responses are checked against it.** After `cargo test -p acceptance` records responses under `target/acceptance-responses/`, `tests/contract/openapi_conformance.py` validates each one against both OpenAPI documents. It fails when a response does not match its schema, when its status is not declared for the operation (errors must match the shared `Error` schema), or when an operation has no recorded successful response. `/internal/v1` responses are also parsed with the research worker's own models via `tests/contract/internal_models.py`.
+
+</Step>
+<Step>
+
+**Generated types are regenerated.** `scripts/gen-contract-types.sh` runs `pnpm gen:api` (`openapi-typescript` writes `apps/desk-web/src/api/schema.d.ts`) and checks that the Python models import (`research_worker.models`). Run it after any contract edit.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Do not edit contracts casually">
+
+The project hooks ask before any edit under `contracts/`, and the migrations they relate to are frozen. Use the `/contract-change` project skill, which edits `contracts/` and propagates the change to generated types and tests. An additive change (a new file, a new optional field) is normal; changing a pinned value is a regression unless it is intended and announced.
+
+</Callout>
+
+## Test vectors
+
+`contracts/test-vectors/` holds golden values that the code asserts against. **Do not re-derive them in a test**; read them. The README at `contracts/test-vectors/README.md` states the rules.
+
+| File | Covers |
+|---|---|
+| `numeric.json` | Shared by Rust, Python and TypeScript: `scoring`, `sizing`, `gates` (check order and the exact gate messages), `usage_cost`, `allocation`, `canonical_digest`, `decimal_parsing`, `equity_history`, `evaluation`. |
+| `accounting.json` | Order-reducer and ledger vectors: ledger accounts, fixture journals and totals, reservation trace, protection vectors. Postings are debit-positive, credit-negative. See [Ledger](/docs/economics/ledger). |
+| `live-access.json` | The live-order gate truth table (`inputs`, `live_ready_order`, `rules`, `messages`, `cases`, `unlock`, and the guard rules that cannot be switched off live). Mirrors the `info.description` conditions of the public contract. |
+| `plan-negotiation.json` | Golden values for the 13 by 8 stop and Target 2 grid (`crates/risk` `negotiate::grid`), with exactly one crew point. |
+| `exit-rules.json` | Exit-rule precedence for `execution::exits::next_exit`, policies and cases. |
+| `room.json` | Agent Room projection (crew, lanes, phases, votes, plan, quote, P&L by bar) at selected bars, plus `target2_cases`. |
+| `earnings-session.json` | The canonical synthetic fixture session. `fixtures/earnings-session/session.json` must stay byte-identical to it, and it is never edited. |
+| `earnings-session-t2.json`, `wide-spread-session.json` | Overrides applied on top of the earnings session to build `earnings-session-t2` and `wide-spread-session`. |
+| `earnings-session-at3-digests.json` | Digests of the `@3` outputs that must not move when more fixture manifests exist. |
+
+### `PINNED_FROM_IMPL`
+
+Some values can only come from the implementation, such as canonical digests over server-built objects. They are marked with the literal string `PINNED_FROM_IMPL` (in `earnings-session-t2.json`, `plan-negotiation.json` and `room.json`). The first green run of the owning slice records each value and replaces the placeholder in the same change; after that it is frozen, so a later change that moves it is a regression unless announced. A test that reads a pinned field must fail while the field still holds the placeholder; it must not skip silently. The validator swaps a dummy digest in only to check shape.
+
+### Read-only vectors
+
+`earnings-session.json` (`@3`) is never edited, and the `canonical_digest` section of `numeric.json` is never edited. Newer additions are additive: new files, a `target2_cases` key in `room.json`, and `@5` rows plus `expected_selected_t2` in `numeric.json#scoring`.
+
+## Rules that the contracts encode
+
+These are invariants a contract change must not weaken ([Invariants](/docs/concepts/invariants)):
+
+- Money is a Decimal string (`defs.v1.json#/$defs/Decimal`); receipt and proposal money is exactly 2 dp, half-even ([Money and decimals](/docs/concepts/money-and-decimals)).
+- Canonical digests rely on sorted JSON keys, so `serde_json` must not enable `preserve_order` ([Determinism](/docs/concepts/determinism)).
+- The error envelope and the `ErrorCode` list are shared by both OpenAPI files ([Errors](/docs/api/errors)).
+- Live access is gated by the conditions in the `info.description` of `desk-api.v1.yaml`; `/internal/v1` has no live-access route. Alpaca live has never been exercised against the real service.

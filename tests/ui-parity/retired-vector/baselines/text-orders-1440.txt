@@ -1,0 +1,7 @@
+Positions & orders
+
+Confirmed paper exposure and the execution trace for each order.
+
+Order journal
+No paper orders yet. Open Agent Room to review the proposed entry.
+Open Agent Room

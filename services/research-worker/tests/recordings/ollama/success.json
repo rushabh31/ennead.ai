@@ -1,0 +1,24 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "model": "rec-ollama-model",
+  "created_at": "2026-11-20T15:00:00Z",
+  "message": {
+   "role": "assistant",
+   "content": "{\"ok\": true}"
+  },
+  "done": true,
+  "prompt_eval_count": 700,
+  "eval_count": 120,
+  "total_duration": 900000000,
+  "eval_duration": 600000000
+ },
+ "expected_normalized": {
+  "uncached_input": 700,
+  "cached_input": 0,
+  "cache_write": 0,
+  "output": 120,
+  "reasoning": 0,
+  "reasoning_billing": "none"
+ }
+}

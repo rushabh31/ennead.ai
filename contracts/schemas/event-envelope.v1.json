@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/event-envelope.v1.json",
+  "title": "Canonical decision/trace event envelope v1 (spec ch. 2, 11, 19.8)",
+  "description": "Every run, step, tool attempt, model call, risk decision, approval, broker ack, fill, correction and allocation is one envelope. seq is assigned transactionally per run by storage::trace::append (W0). The display block drives the Agent Room candle tape; tape=true marks the 16-event prototype track.",
+  "type": "object",
+  "required": ["schema_version", "event_id", "type", "seq", "tenant_id", "account_id", "run_id", "environment", "parent_event_ids", "correlation_id", "producer", "occurred_at", "recorded_at", "evidence_refs", "summary", "payload", "tape"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "event_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "type": {
+      "type": "string",
+      "enum": [
+        "run.created", "snapshot.pinned", "evidence.verified", "features.checked", "payoff.estimated",
+        "strategy.selected", "stress.tested", "challenge.raised", "proposal.created", "run.abstained",
+        "approval.requested", "approval.granted", "approval.declined", "approval.rejected", "approval.expired",
+        "risk.reserved", "risk.rejected", "order.submitted", "order.acknowledged", "order.rejected", "order.unknown",
+        "order.cancel_requested", "order.canceled", "fill.booked", "fill.duplicate", "fill.conflict",
+        "protection.updated", "protection.uncovered", "position.opened", "position.reviewed", "exit.triggered",
+        "position.closed", "receipt.published", "usage.recorded", "budget.exhausted", "invalidation.opened",
+        "pause.applied", "pause.released", "flatten.planned", "reconciliation.break", "writer.fenced", "clock.changed",
+        "break.dispositioned"
+      ]
+    },
+    "seq": { "type": "integer", "minimum": 1 },
+    "tenant_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "account_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "run_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "decision_id": { "oneOf": [{ "$ref": "defs.v1.json#/$defs/Uuid" }, { "type": "null" }] },
+    "environment": { "$ref": "defs.v1.json#/$defs/Environment" },
+    "parent_event_ids": { "type": "array", "items": { "type": "string" } },
+    "correlation_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "causation_id": { "oneOf": [{ "$ref": "defs.v1.json#/$defs/Uuid" }, { "type": "null" }] },
+    "producer": { "type": "string", "pattern": "^(research\\.[a-z_]+|account\\.(gateway|supervisor|admission|settlement)|api|market\\.resolve|strategy\\.baseline)$" },
+    "occurred_at": { "$ref": "defs.v1.json#/$defs/Timestamp", "description": "Event time (sim time for fixture runs)." },
+    "recorded_at": { "$ref": "defs.v1.json#/$defs/Timestamp", "description": "Ingestion time (wall clock). Excluded from replay-equality comparisons." },
+    "strategy_version": { "oneOf": [{ "$ref": "defs.v1.json#/$defs/StrategyVersionId" }, { "type": "null" }] },
+    "evidence_refs": { "type": "array", "items": { "type": "string" } },
+    "summary": { "type": "string", "maxLength": 400, "description": "One-sentence user-visible decision summary. Never raw model reasoning." },
+    "payload": {
+      "type": "object",
+      "description": "Typed per event type; money as Decimal strings. The members listed here are optional on research role events.",
+      "properties": {
+        "tool_calls": { "type": "array", "items": { "$ref": "role-outputs.v1.json#/$defs/ToolCall" } },
+        "reasoning_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "evidence": { "type": "array", "items": { "$ref": "role-outputs.v1.json#/$defs/EvidenceCitation" } }
+      }
+    },
+    "display": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["bar", "role", "kind", "title", "detail", "qty", "price"],
+          "additionalProperties": false,
+          "properties": {
+            "bar": { "type": "integer", "minimum": 0, "maximum": 389, "description": "0..23 on a fixture (simulated) clock; 0..389 (minute of the regular session) on a market run's wall clock." },
+            "role": { "$ref": "defs.v1.json#/$defs/RoleIndex" },
+            "kind": { "$ref": "defs.v1.json#/$defs/TapeKind" },
+            "title": { "type": "string" },
+            "detail": { "type": "string" },
+            "qty": { "type": "integer", "description": "Signed share delta for Buy/Sell fills, else 0." },
+            "price": { "$ref": "defs.v1.json#/$defs/Decimal" }
+          }
+        }
+      ]
+    },
+    "tape": { "type": "boolean" }
+  },
+  "examples": [
+    {
+      "schema_version": 1, "event_id": "6f1e2a1c-0000-4000-8000-000000000018", "type": "strategy.selected", "seq": 18,
+      "tenant_id": "00000000-0000-4000-8000-000000000001", "account_id": "00000000-0000-4000-8000-000000000002",
+      "run_id": "00000000-0000-4000-8000-000000001042", "decision_id": "00000000-0000-4000-8000-00000000d042",
+      "environment": "paper", "parent_event_ids": ["quant-12", "challenge-17"],
+      "correlation_id": "00000000-0000-4000-8000-000000001042", "causation_id": null, "producer": "research.strategy_selector",
+      "occurred_at": "2026-11-20T15:10:00Z", "recorded_at": "2026-11-20T15:10:00.010Z",
+      "strategy_version": "event-continuation@3", "evidence_refs": ["snapshot-42", "fit-07"],
+      "summary": "Event continuation cleared the net edge and tail-loss gates.",
+      "payload": { "score_bp": "18.0", "runner_up_bp": "6.0", "policy_revision": 12 },
+      "display": { "bar": 8, "role": 4, "kind": "Decision", "title": "Strategy selected", "detail": "Event continuation v3 scored 18 bp. The next eligible strategy scored 6 bp.", "qty": 0, "price": "0" },
+      "tape": true
+    }
+  ]
+}

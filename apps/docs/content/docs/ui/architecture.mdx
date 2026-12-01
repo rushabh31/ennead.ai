@@ -1,0 +1,215 @@
+---
+title: "UI architecture"
+description: "How apps/desk-web is built (React 19, Vite, TypeScript), how it holds server state, polls, follows run event streams, generates its API types and is tested."
+---
+
+`apps/desk-web` is a single-page app with hash routing. There is no UI framework beyond React, no router library and no client-side state library: server data lives in one store (`src/state/store.tsx`) and the shell, `App.tsx`, decides what to read and when. Runtime dependencies are `react` and `react-dom` only (`apps/desk-web/package.json`); everything else is a dev dependency (Vite 8, Vitest, Playwright, Testing Library, `openapi-typescript`).
+
+## Source layout
+
+<Files>
+
+<Folder name="apps/desk-web" defaultOpen>
+
+<Folder name="src" defaultOpen>
+
+<File name="main.tsx (entry: theme init, optional mock, setup-token consumption, render)" />
+
+<File name="App.tsx (shell: rail, top bar, main, bottom nav, dialog host, polling, run watch)" />
+
+<File name="routes.ts (route table, rail groups, hash navigation)" />
+
+<File name="copy.ts (UI strings)" />
+
+<Folder name="api">
+
+<File name="client.ts (typed client, errors, idempotency, rate-limit cool-down)" />
+
+<File name="sse.ts (run event stream with gap fill)" />
+
+<File name="schema.d.ts (generated from the OpenAPI contract)" />
+
+<File name="types.ts (aliases over the generated schema)" />
+
+</Folder>
+
+<Folder name="state">
+
+<File name="store.tsx (cache, refetch, ensure, watch)" />
+
+<File name="routeKeys.ts (which keys each screen reads)" />
+
+<File name="reads.ts, hooks.ts, book.ts, actions.ts, liveWatch.ts, streams.ts" />
+
+</Folder>
+
+<Folder name="screens">
+
+<File name="one component per route, plus desk/, admin/, agents/, book/ helpers" />
+
+</Folder>
+
+<Folder name="room">
+
+<File name="the Agent Room: Room.tsx, useRun.ts, views/ (Story, Crew, Evidence)" />
+
+</Folder>
+
+<Folder name="shell">
+
+<File name="Nav.tsx, dialog.ts, toast.ts, setup.ts, ask/ (Ask the desk)" />
+
+</Folder>
+
+<Folder name="theme">
+
+<File name="theme.ts (light/dark), book.ts (paper/live), BookBridge.tsx" />
+
+</Folder>
+
+<Folder name="ui">
+
+<File name="primitives.tsx, format.ts" />
+
+</Folder>
+
+<Folder name="styles">
+
+<File name="ennead8.css (verbatim reference; never edited)" />
+
+</Folder>
+
+<Folder name="mocks">
+
+<File name="in-browser mock server used when VITE_MOCK=1" />
+
+</Folder>
+
+</Folder>
+
+<Folder name="e2e">
+
+<File name="Playwright parity, flow and stack specs" />
+
+</Folder>
+
+</Folder>
+
+</Files>
+
+`src/styles/vector.css`, `ennead.css`, `ennead7.css` and `apps/desk-web/v2/` are retired and must not be imported. `vite.config.ts` proxies `/v1` and `/setup` to `http://127.0.0.1:8080` in development.
+
+## Serving
+
+In a real deployment the built app is served same-origin by `desk-api`: when `DESK_WEB_DIR` is set, the API's fallback handler serves that directory (`services/desk-api/src/config.rs`, `lib.rs`). Same origin is what makes session cookies work: the client calls `fetch` with `credentials: 'same-origin'`.
+
+Sign-in is a one-use link. `deskctl init` prints `/setup?token=...`; on load `consumeSetupToken` (`src/shell/setup.ts`) removes the token from the address bar and history before anything else, then calls `POST /v1/auth/setup`. A 401 anywhere in the app marks the tab unauthorised, shows the `SignedOut` screen and stops every stream and poll. See [Authentication](/docs/api/authentication).
+
+## Typed API client
+
+`src/api/client.ts` exposes `api.<operationId>(params, body?, opts?)`. Its `routes` table maps each OpenAPI operation id to method and path (for example `getAccountSummary` to `GET /v1/accounts/{accountId}/summary`), and the argument and result types are derived from the generated `operations` and `components` types, so a contract change that breaks a call is a compile error.
+
+Behaviour worth knowing:
+
+| Concern | Behaviour |
+|---|---|
+| Idempotency | Operations marked idempotent in the table send an `Idempotency-Key`. The key is kept per action, so a retry after a 429 or a lost response reuses it |
+| Concurrency | `ifMatch` becomes an `If-Match` header |
+| Errors | Non-2xx becomes an `ApiError` with `status`, `code`, `violations`, `current`, `retryClass` and `retryAfterMs`. Codes are documented in [Errors](/docs/api/errors) |
+| Rate limit | The server allows a tenant 240 reads a minute (`services/desk-api/src/ratelimit.rs`). A read that gets 429 starts a shared cool-down (`Retry-After` plus jitter) that every later read waits out. A person's actions are never held back by the read cool-down |
+| Live gate | A `LIVE_DISABLED` answer calls the registered listeners so the store re-reads live access at once |
+| Money | Types are strings; nothing in the client parses money |
+
+`apiX` in the same file wraps the calls whose generated types the app narrows or extends (preferences, summary, orders, opportunities and so on); `src/api/types.ts` holds the aliases.
+
+## Generated API types
+
+`src/api/schema.d.ts` is generated, not hand-written:
+
+```bash
+# regenerate the TypeScript types (and check the Python models still load)
+scripts/gen-contract-types.sh
+
+# or just the TypeScript half
+cd apps/desk-web && pnpm gen:api
+# openapi-typescript ../../contracts/openapi/desk-api.v1.yaml -o src/api/schema.d.ts
+```
+
+The contract is `contracts/openapi/desk-api.v1.yaml`. The code conforms to the contract, never the other way round; a mismatch is reported as `CONTRACT ISSUE`, and contract edits follow [Contract changes](/docs/development/contract-changes). See also [Contracts](/docs/api/contracts).
+
+## State and data fetching
+
+The store caches server data under keys (`StoreKey`: `me`, `prefs`, `summary`, `mandates`, `runs`, `activity`, `providers`, `profiles`, `connections`, `liveConnections`, `evaluations`, `candidates`, `orders`, `receipts`, `performance`, `equity`, `guards`, `strategies`, `liveAccess`, `catalog`, `presets`, `routingSummary`). Results are partitioned: tenant-wide keys by tenant, account keys by tenant, account and environment, so a late response can never appear under the other account or book.
+
+| Mechanism | Role |
+|---|---|
+| `refetch(keys, env?)` | Read now, after a write or a known change |
+| `ensure(keys, env?, maxAgeMs?)` | Read only what is older than `FRESH_MS`; used on mount, navigation and poll |
+| `watch(keys)` | A mounted component marks keys as shown; the shell polls only those |
+| `useLoad(keys)` | The screen-level hook that ensures and watches |
+| `ROUTE_KEYS` | The keys each screen reads (`src/state/routeKeys.ts`, table in [Screens](/docs/ui/screens)) |
+| `SETTLED_KEYS` | Keys that change only through the person's own writes or a publish (strategies, providers, profiles, catalog, presets, routing summary, connections, prefs); polling leaves them alone |
+
+### Polling and the request budget
+
+The shell polls, with these constants from `App.tsx`:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `IDLE_MS` | 15 s | What the screen on view shows is re-read this often |
+| `MOVING_MS` | 10 s | The chrome's summary and runs, while a run is moving |
+| `RETRY_MS` | 5 s | A failed read is retried this soon |
+| `LIVE_POLL_MS` | 15 s | `me` and `liveAccess` in the live book |
+
+The budget is a design target guarded by a test: one idle screen stays within 40 reads a minute and a screen with a moving run within 80, so two busy tabs and a walk through the screens fit inside 240 a minute. Nothing is polled while the tab is hidden; coming back reads only what is older than its pace. A "moving" run is one in `Researching`, `Accepted`, `Partial fill`, `Open` or `Exiting`.
+
+## Run event streams (SSE)
+
+The only server-sent-events consumer is the per-run stream, `GET /v1/runs/{runId}/events` (events and the hub are described in [Events](/docs/api/events)). `openRunStream` in `src/api/sse.ts` wraps an `EventSource` with:
+
+- **Typed events**: `trace` (a trace event with a `seq`), `clock` and `run`.
+- **Ordering and gap fill**: events are applied exactly once in strictly increasing `seq`. An event ahead of `last + 1` is held, and a JSON read (`?format=json&after=<last>`) fills the gap. A 410 means the gap can no longer be filled: the stream closes and `onReset` tells the caller to reload the snapshot and open a new stream.
+- **Book pinning**: `environment` is passed so a stale stream can never mix paper and live events; the server answers 404 for a run of the other book.
+- **Reconnect**: after the browser gives up, the stream reopens after at least 3 seconds, or the read cool-down if longer. A 401 stops it for good.
+
+`App.tsx` keeps one stream open for every moving run of the book on screen (`RunWatch`), shared with the Room. A fill, order, exit or status change invalidates the summary, journal and runs at once (`room/useRun.ts`), so Positions & orders, the Desk and Safety controls follow the event rather than the next poll. A closed run whose receipt is still provisional keeps a stream open for `receipt.published` alone, so the archive follows the final revision when it is booked.
+
+## Dialogs, toasts and Ask the desk
+
+The shell renders a single `<dialog id="dialog">`; `openDialog(title, node)` from `src/shell/dialog.ts` fills it, and `go()` closes it before navigating. Toasts use `#toast` (`role="status"`) and announcements use a polite live region. "Ask the desk" (`Ctrl/Cmd+K`) is a deterministic intent router: `src/shell/ask/router.ts` is pure and synchronous, reads nothing, and maps the question to one of 14 intents (plan edit, skip, news, worst case, what needs me, cost, challenger, strategy, P and L, flatten, pause, refuse, screens, help). Flatten and pause open the existing review dialogs; nothing executes until the person confirms there. There is no model text.
+
+## Mock mode
+
+With `VITE_MOCK=1`, `main.tsx` imports `src/mocks` and installs an in-browser mock server that implements the `/v1` surface from fixtures, keeps its world in `sessionStorage` (`ennead-mock-world`) and enforces the per-tenant rate limit unless `VITE_MOCK_RATE_LIMIT=0`. A `window.__deskMock` seam is attached for Playwright. It is a test and development aid for the mock dev server only and is never present in a real build.
+
+## Tests
+
+| Suite | Command | What it checks |
+|---|---|---|
+| Unit and component | `cd apps/desk-web && pnpm test` (Vitest, jsdom, `src/**/*.test.{ts,tsx}`, about 100 files) | Screens against the mock, the Room, the shell, admin and live-access flows, formatting, the Ask router, the request budget, and the CSS and reference sha256 guards |
+| Typecheck | `cd apps/desk-web && pnpm typecheck` | `tsc -b --noEmit` |
+| Build | `pnpm build` | `tsc -b && vite build` |
+| Parity | `pnpm exec playwright test` with `playwright.config.ts` | The reference vs the app on the Vite mock server |
+| Real stack | `tests/ui-parity/stack.sh test` | The built app against real `desk-api`, the account worker (simulator gateway) and the research worker (fixture model provider) on a fresh database |
+
+### Parity against the reference
+
+`playwright.config.ts` serves the reference HTML unmodified and the app on its mock server, then compares them. Projects:
+
+- `normalizer`: the pure helpers that mask volatile values (clock, ids, timestamps, money).
+- `structure`: reference vs app across 17 routes, 2 themes, 2 books and 6 widths, comparing a DOM skeleton, boxes and a screenshot. Cells are named `[route][theme][env][width]`, so `--grep '\[room\]\[dark\]\[live\]'` selects some.
+- `flows-ref` and `flows-app`: the same behaviour specs run against the reference (to validate selectors) and then the app.
+- `desk-layout`, `plan`, `room`: the Desk, plan negotiation and Agent Room specs.
+- `a11y-ref` and `a11y-app`: accessibility checks; known contrast exceptions are in `tests/ui-parity/a11y-known-contrast.json`.
+
+Results land in `tests/ui-parity/results/`. The only masks are the rows of `apps/desk-web/e2e/deviations.ts`; `tests/ui-parity/DEVIATIONS.md` is generated from that file by `node tests/ui-parity/gen-deviations.mjs`, and the normalizer project fails if the two disagree. A deviation row that matches nothing in the reference is a stale row and fails its cell. Retired Vector-era baselines are under `tests/ui-parity/retired-vector/`.
+
+### Real-stack specs
+
+`playwright.stack.config.ts` runs `apps/desk-web/e2e/stack/*.spec.ts` in two phases through `tests/ui-parity/stack.sh`: phase `off` with the operator flag unset and phase `live` with `DESK_LIVE_TRADING=enabled`. Each phase starts a fresh database named `desk_ui_<pid>_<n>` (never `desk_dev`), migrates and seeds it with `deskctl migrate --load-reference --seed`, and removes everything on exit. It binds `127.0.0.1` on ephemeral ports. Specs cover boot, a paper run, safety controls, mandates, strategies, brokers and market data, models, the v8 features, live off, live on and revocation. The live phase cannot reach an Alpaca host, so the unlock is expected to fail closed. Alpaca live has never been exercised against the real service.
+
+<Callout type="warn" title="Shared machine">
+
+On the shared development machine, build and test one thing at a time and prefer the narrowest command. Use `cd apps/desk-web && pnpm test && pnpm typecheck` for UI changes; `make ci` is only for when you are the sole builder. See [Testing](/docs/development/testing).
+
+</Callout>

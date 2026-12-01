@@ -1,0 +1,120 @@
+---
+title: "Contributing"
+description: "The workflow, locked-build rules, protected files and reporting format every change to the desk follows."
+---
+
+## Environment
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export DATABASE_URL=postgres://localhost:5432/desk_dev
+export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+export CARGO_BUILD_JOBS=2                          # shared machine, parallel agents
+export CARGO_TARGET_DIR="$PWD/target/<task-id>"    # when working as a parallel task
+```
+
+PostgreSQL 16 comes from Homebrew (`brew services start postgresql@16`). The toolchain is Node 25 with pnpm, Python 3.13 with uv, and the Rust toolchain pinned by `rust-toolchain.toml`. `.claude/settings.json` already sets `DATABASE_URL` and `CARGO_BUILD_JOBS=2` for Claude Code sessions.
+
+## Workflow
+
+<Steps>
+
+<Step>
+
+**Read before you write.** Find the owning spec section, the plan task and the contract for what you are changing. Look facts up in `docs/requirements/specification.md`, the design doc, the plan (section 0 has seed UUIDs, the two expiries and the role order) and `contracts/`. Do not guess.
+
+</Step>
+
+<Step>
+
+**Check ownership.** Open `docs/superpowers/plans/ownership.md` and edit only paths your task owns in the current wave. See [ownership](/docs/development/ownership).
+
+</Step>
+
+<Step>
+
+**Write the failing test first** for any reducer, gate, scorer or ledger change. Golden values come from `contracts/test-vectors/*.json`; assert against them and do not re-derive them. See [testing](/docs/development/testing).
+
+</Step>
+
+<Step>
+
+**Implement**, then run the smallest correct check set (`cargo check -p <crate> --locked` before `cargo test`). Prefer `-p <crate>` over `--workspace`. Do not start a second build while one is running.
+
+</Step>
+
+<Step>
+
+**Verify and review.** Run the project `verify` skill. For any change under `crates/`, `services/`, `db/` or UI economics, run the `invariants-reviewer` subagent too. See [Claude Code workflow](/docs/development/claude-code-workflow).
+
+</Step>
+
+<Step>
+
+**Report** in the format below.
+
+</Step>
+
+</Steps>
+
+## Locked builds
+
+The lock files are the contract with CI and with every other agent on the machine. Always pass the lock flag:
+
+| Ecosystem | Flag | Example |
+|---|---|---|
+| Rust | `--locked` | `cargo test -p storage --locked` |
+| Python | `--frozen` | `cd services/research-worker && uv run --frozen pytest` |
+| Node | `--frozen-lockfile` | `cd apps/desk-web && pnpm install --frozen-lockfile` |
+
+Do not edit `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `package.json` or `pnpm-lock.yaml` unless you were asked to. `cargo add`, `cargo update`, `pnpm add` and `uv add` are on the `ask` list in `.claude/settings.json`.
+
+## Files you must not edit
+
+The hook `.claude/hooks/guard-paths.sh` enforces most of this for Claude Code edits. It runs as a `PreToolUse` hook on Edit, Write, MultiEdit and NotebookEdit.
+
+| Path | Hook decision | Why |
+|---|---|---|
+| `docs/requirements/**` | deny | Read-only spec input. Report gaps instead |
+| `apps/desk-web/src/styles/vector.css`, `ennead.css`, `ennead7.css`, `ennead8.css` | deny | sha256-checked copies of the UI reference styles |
+| `docs/design/ennead-reference.html`, `ennead-v7-reference.html`, `ennead-v8-reference.html` | deny | The UI references stay unmodified |
+| `.env`, `.env.*`, `secrets/**` | deny | Secrets |
+| `Cargo.lock`, `apps/desk-web/pnpm-lock.yaml`, `services/research-worker/uv.lock` | deny | Change only through the package manager, when asked |
+| `db/migrations/0001` to `0006` | ask | Frozen; new changes go in a new numbered file |
+| `Cargo.toml` (any), `apps/desk-web/package.json`, `services/research-worker/pyproject.toml`, `rust-toolchain.toml` | ask | Dependency manifests are frozen by the plan |
+| `contracts/**` | allow | The prompt was removed on 2026-11-30 at the user's request. Still follow [contract changes](/docs/development/contract-changes) |
+
+Beyond the hook, `CLAUDE.md` says never to edit migrations `0001`-`0008`, and never to run `cargo clean`, `cargo test --workspace` or `make dev-db` on the shared machine without being asked. The guard hook only prompts for `0001`-`0006`; treat all of the earlier migrations as frozen.
+
+<Callout type="warn" title="make dev-db is destructive">
+
+`make dev-db` runs `scripts/dev-db.sh`, which drops and recreates `desk_dev`. It refuses any `DATABASE_URL` that does not name `desk_dev`. Never run it while other agents are building. After it runs, reconnect the `desk-postgres` MCP server with `/mcp` to restore its read-only grants.
+
+</Callout>
+
+## Invariants you must not weaken
+
+Read [invariants](/docs/concepts/invariants) before touching `crates/` or `services/`. In short:
+
+- **Live orders are gated, not banned.** A live order needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, all five live-access steps plus typing GO LIVE, an unexpired and unrevoked authority, and an active Alpaca live connection. Robinhood live is refused. Agents and the research worker can never unlock live, change live limits or widen authority. Failing closed is the rule. Alpaca live, and live Target 2, have never been exercised against the real service.
+- **Money is Decimal.** `rust_decimal`, Python `Decimal`, TypeScript strings. Never `f64`, `float` or a JS `number` for money, prices or quantities.
+- **Determinism.** Pure crates take time as a parameter and never call `Utc::now()`. `serde_json` must not enable `preserve_order`.
+- **Two expiries, never mixed.** The decision expiry is sim time, checked only in T1. The intent expiry is wall clock.
+- **Tenancy.** Every private table uses RLS through `storage::tx::scoped`.
+- **Ledger.** Each fill is booked exactly once; append-only tables are never updated.
+- **A model's text never advances a trade.** The research worker has no broker token or cash access.
+
+## Reporting
+
+End each task with:
+
+1. **Files changed**, as repo-relative paths.
+2. **Commands run** with pass/fail counts, for example `cargo test -p risk --locked: 42 passed, 0 failed, 0 ignored`.
+3. **Ignored tests and why.** If there are none, say so.
+4. Any `BLOCKER:` and `CONTRACT ISSUE:` lines. A contract edit adds `CONTRACT CHANGE: <file>#<pointer>: <summary> (additive|breaking)`.
+
+Do not call work done if a check failed or did not run. If PostgreSQL is down, say so; do not skip the database tests silently.
+
+## Adding to the UI
+
+The UI follows the Ennead v8 reference (`docs/design/ennead-v8-reference.html`). Components emit the same DOM, classes, copy, routes, themes and breakpoints. New states reuse existing classes and never change existing elements. Money in the UI is server data kept as strings; the app never computes fills, receipts, equity, gates or costs in the browser. See the [UI section](/docs/ui).

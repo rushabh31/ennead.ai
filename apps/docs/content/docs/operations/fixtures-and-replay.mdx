@@ -1,0 +1,108 @@
+---
+title: "Fixtures and replay"
+description: "The three synthetic fixture sessions, how sim time works, and how deskctl replay proves that two seed-42 runs produce identical economics."
+---
+
+A fixture is a synthetic, deterministic market session. It carries bars, quotes, evidence, the fill schedule, exit policy, the provider outputs for each crew role and the expected receipt. Fixture runs exercise the whole desk (research, scoring, sizing, gates, simulated execution, booking, receipt) without a broker or a model call. Real market data runs are a separate path, called Market runs (`run_source = 'market'`, see [Market data](/docs/trading/market-data)).
+
+## The fixture sessions
+
+Fixtures live in `fixtures/<fixture-id>/session.json` and are validated against `contracts/schemas/fixture-session.v1.json` (`schema_version` is the constant `1`). The directory name is the fixture id; `FixtureId` in `crates/domain/src/enums.rs` accepts exactly these three:
+
+| Fixture id | Strategy version | What differs |
+|---|---|---|
+| `earnings-session` | `event-continuation@3` | The canonical session. Seeded run `R-1042` uses it. Also holds `fixture.json` and `check_receipt.py` (an independent Python projection of the receipt). |
+| `earnings-session-t2` | `event-continuation@5` | The same session with a final target in the exit policy: `final_target.trigger_close_gte = 51.10` (Target 2) and an extra `exit.final_target` tape template. Added by migration `0024`. |
+| `wide-spread-session` | `event-continuation@3` | Same bars and economics, but the quote at the decision is `49.94 / 50.06` (24 bp spread) instead of `49.98 / 50.02` (8 bp), to exercise the spread limit. |
+
+All symbols and numbers are synthetic and tagged `rights_tag: synthetic-fixture`. The primary instrument is `SYN:KITE`; the others are `SYN:ORLN`, `SYN:VLTA`, `SYN:MRDN`. Strategy versions `@3` and `@5` are loaded from `strategies/` as reference data; the live strategy allowlist is separate and never includes the fixture version `@5`.
+
+### What the file holds
+
+| Key | Content |
+|---|---|
+| `session_start`, `bar_seconds` | `2026-11-20T15:00:00Z` and `60` |
+| `bars` | Columns `bar, open, high, low, close, volume`, 24 rows (bars 0 to 23) for the primary instrument; prices are decimal strings |
+| `quotes_at_decision` | Bid, ask, sizes and `spread_bp` at the decision |
+| `evidence` | Five evidence items with `known_at`, so only evidence known at the cutoff is used (`decision_cutoff` is `2026-11-20T15:10:00Z`) |
+| `decision` | `decided_at`, `expires_after_seconds` (60), `proposal_bar` (10), `approval_resume_bar` (11) |
+| `sizing_inputs` | Entry limit `50.05`, stop trigger, adverse execution, fee reserve, liquidity and exposure caps, lot size |
+| `fill_schedule`, `exit_policy` | Entry fills, protective stop `49.50`, scale-out at close >= `50.75` for 25 shares, trailing exit, time stop at bar 23 |
+| `roles`, `fixture_provider_outputs` | The nine crew roles and the canned output each fixture provider returns |
+| `expected_tape`, `status_by_bar` | The expected run tape and the run status per bar |
+| `seed_workspace` | Fixed UUIDs of the seeded tenant, user, paper and live accounts, mandate; paper opening cash |
+| `expected_receipt`, `expected_account_after_close` | The golden economics (below) |
+
+Golden receipt of `earnings-session` (all money values are decimal strings; the other two fixtures match it): `entry_reservation 2003.00`, `entry_basis 2001.20`, `exit_proceeds 2029.00`, `gross_realized 27.80`, `broker_fees 0.40`, `llm_total 0.84`, `net_contribution 26.40`, four unique executions, open quantity 0. After close the account shows cash `25912.00`, reserved `0.00`, one closed trade. See [Receipts](/docs/economics/receipts) and [Costs](/docs/economics/costs).
+
+## Sim time
+
+Fixture facts use sim time, never the wall clock:
+
+```text
+bar i  =  2026-11-20T15:00:00Z + i minutes        (i = 0 ... 23 for fixture runs)
+e.g.   bar 0  = 2026-11-20T15:00:00Z
+       bar 10 = 2026-11-20T15:10:00Z   (decision cutoff, proposal)
+       bar 11 = 2026-11-20T15:11:00Z   (approval resume)
+       bar 23 = 2026-11-20T15:23:00Z   (time stop)
+```
+
+`run_clock.bar` is constrained to 0..23 for simulated clocks (migration `0015`); wall-clock Market runs use 0..389 (minutes since the 09:30 ET open). The pure crates (`crates/domain`, `risk`, `strategy`, `execution`, `sim`, `ledger`) take time as a parameter and never call `Utc::now()`.
+
+Two expiries must never be mixed: the decision expiry is sim time and is checked only in T1 against the run clock; the intent expiry (`p_expiry` of `reserve_entry`) is always wall clock. See [Two expiries](/docs/concepts/two-expiries).
+
+## The simulator
+
+`crates/sim` (`SimExchange`) is a seeded, deterministic paper venue for one fixture session. Fill model: nothing fills on the bar an order is acknowledged; entry limit buys follow the fixture `fill_schedule` and never trade through their limit; market orders fill in full at the close of the next processed bar; other limit orders fill at the first later close that satisfies the limit; sell stops trigger when a later bar low is at or below the trigger and fill at `min(trigger, open)`. The only randomness source is `SplitMix64` seeded from the run seed; the current model draws nothing from it, so the seed is part of the run identity rather than a source of variation. Simulator state is persisted under `DESK_SIM_STATE_DIR` (`/var/lib/desk/simstate` in Compose).
+
+Test faults can be injected into the simulator worker with `DESK_SIM_FAULTS`, a comma list of `drop_ack_once`, `reject_stop_after_partial`, `fill_after_cancel`, `conflicting_duplicate`, `late_fee_after_close=<usd>` and `disconnect_at_bar=<bar>`. An unknown name makes the worker refuse to start. Do not set it in a real installation.
+
+## deskctl replay
+
+```bash
+deskctl replay fixtures/earnings-session
+deskctl replay fixtures/earnings-session --seed 42 --variant baseline
+deskctl replay fixtures/earnings-session --variant full_team
+deskctl replay fixtures/earnings-session-t2 --approve-stop 49.80 --approve-target2 51.10
+```
+
+`replay` runs on the host against the running local stack (it needs the API; see [deskctl](/docs/operations/deskctl)). Steps, from `replay()` in `apps/deskctl/src/api.rs`:
+
+1. Parse the directory name as a `FixtureId` and hash `session.json` as `sha256:<hex>`.
+2. `GET /v1/admin/health-report` and compare the hash with the digest of the fixture installed in the desk. A mismatch aborts with "differs from the fixture installed in the desk". The same report must list the fixture, otherwise "the desk does not have this fixture".
+3. Create a throwaway mandate named `Replay · seed <seed> · <8 hex>` on the first enabled paper account, with capital `2050.00`, planned loss `25.00`, stress limit `55.00`, daily loss `100.00`, daily model budget `3.00`, strategy `Event continuation`, and authority `auto_paper` (or `review` when an approval flag is given). Activate it.
+4. Start a run: `POST /v1/mandates/{id}/runs` with `pace_mode: "instant"`, `trigger: "replay"` and the seed.
+5. Poll the run every 500 ms for up to 180 seconds. With `--approve-stop` or `--approve-target2` the replay answers the decision itself when the run reaches `ReviewReady`, at the exact plan grid point given. A stop or target that is not a grid point is refused, never clamped; `--approve-target2` on a strategy with no final target is refused.
+6. When the run is `Closed` and the receipt status is `final`, fetch the receipt export and the run events (paged through `/v1/runs/{id}/events?format=json&after=<seq>`).
+7. Print the economic event lines, the receipt economics and the final line `economic digest: <sha256>`.
+
+A run that ends in any terminal state other than `Closed` fails the command with its reason.
+
+### The economic digest
+
+Only economic fields enter the digest: a fixed allow-list of keys (`ECONOMIC_KEYS` in `api.rs`: `price`, `qty`, `fee`, `side`, `status`, `average_entry_price`, `gross_realized`, `llm_total`, `net_contribution`, `reason_code`, `rule`, `strategy_version`, and so on). Identifiers, display numbers, digests, wall-clock timestamps and account balances are excluded, and simulator execution ids lose their `@<intent id>` qualifier. The digest also ignores how concurrent producers interleave. Two replays of the same fixture with the same seed and variant must therefore print the same `economic digest`.
+
+```bash
+a=$(deskctl replay fixtures/earnings-session --seed 42 | tail -1)
+b=$(deskctl replay fixtures/earnings-session --seed 42 | tail -1)
+[ "$a" = "$b" ] && echo "deterministic"
+```
+
+Money in the output is a decimal string with two decimals (half-even); nothing in the replay path uses floating point. See [Determinism](/docs/concepts/determinism) and [Money and decimals](/docs/concepts/money-and-decimals).
+
+<Callout type="info" title="serde_json and canonical digests">
+
+Canonical digests rely on sorted object keys, so `serde_json` must not enable `preserve_order` anywhere in the workspace.
+
+</Callout>
+
+## Variants and pace modes
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `--variant` / `RunVariant` | `baseline`, `news_analyst`, `full_team` | Which part of the crew runs (see [Agent crew](/docs/research/agent-crew)) |
+| `pace_mode` / `PaceMode` | `stream`, `instant`, `seed` | `instant` is what replay uses; the seeded demo run `R-1042` uses `seed` |
+
+## Seeding the demo workspace
+
+`deskctl migrate --seed` creates the workspace and starts run `R-1042` (fixture `earnings-session`, variant `full_team`, pace `seed`, seed 42). It is idempotent: once the run exists nothing changes. `scripts/dev-seed.sh` does the same for `desk_dev`.

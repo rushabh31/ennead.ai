@@ -1,0 +1,923 @@
+{
+  "$comment": "Agent Room projection golden values (RunSnapshot crew/lanes/phases/votes/dissents/plan/quote/position/market_pnl/pnl_by_bar/spend_by_bar, openapi desk-api.v1.yaml#/components/schemas/RunSnapshot) for the earnings-session full_team run, approved at bar 10, seed 42. Every value is derived from fixtures/earnings-session/session.json (= test-vectors/earnings-session.json) and the existing vectors; nothing is copied from the Ennead mock where the fixture has no counterpart (see left_out). Assert against GET /v1/runs/{runId}/snapshot with the clock held at each bar. A snapshot lists only the members asserted at that bar; crew_partial and lanes_partial assert the listed roles only. Money is 2 dp half-even.",
+  "fixture": "earnings-session",
+  "variant": "full_team",
+  "approved_at_bar": 10,
+  "rules": {
+    "quote": "last = close(clock.bar); change = last - open(bar 0) (49.65); change_pct = change / open(bar 0) * 100, half-even 2 dp.",
+    "market_pnl": "Over unique fills up to clock.bar (fill_schedule; E2 counted once): sum(sell qty*price) - sum(buy qty*price) - fee_per_execution (0.10) per fill + held_qty * close(clock.bar). null before the first fill. Equals expected_receipt.broker_cash_change (27.40) once flat.",
+    "by_bar": "pnl_by_bar and spend_by_bar have one entry per session bar (24); entries after clock.bar are null. pnl_by_bar[clock.bar] = market_pnl; spend_by_bar[clock.bar] = spend.settled.",
+    "spend_by_bar": "Cumulative settled direct role usage (spend.settled convention, no allocations); for this fixture roles[].cost by display.bar. Ends at expected_receipt.llm_direct 0.72.",
+    "avg_entry_price": "Sum(entry fill qty*price) / entry filled qty, half-even 2 dp; unchanged by exits (expected_receipt.average_entry_price 50.03); null before the first fill.",
+    "crew": "From lanes: the kind of the lane segment covering clock.bar, else done once clock.bar >= done_bar, else idle once the lane has started (or the run is terminal), else queued.",
+    "lanes": "Roles 0..8 get a one-bar segment at each of their tape events (tool when the event payload has tool_calls, else think); roles 1-4 are done after their last segment, the others when the run ends. Gateway (-1): a tool segment per gateway tape event. You (-2): wait from approval.requested until the answer, then a one-bar answer segment.",
+    "phases": "End bars are exclusive. Started phases (started=true, listed under phases): Research [0, strategy.selected bar 8); Decide [8, entry acknowledgement bar 11); Enter [11, bar after the entry completes = 14); Manage [14, first non-scale-out exit trigger = 22); Exit [22, closing fill bar + 1 = 24); the current phase has end_bar null. Planned phases (started=false, listed under phases_planned) carry bars from the proposal once it exists: Decide ends at the decision expiry (proposal.expires_at, sim time, bar 11); Enter [decision expiry, + 1 + exit_policy.review_after_entry_bars) = [11, 14); Manage [end of Enter, exit_policy.time_stop_bar 23); Exit [time stop 23, 24). Each planned phase starts no earlier than the end of the phase before it (an open phase counts as ending at clock.bar + 1), lasts at least one bar and ends by the session's last bar + 1. Before the proposal planned phases have null bars.",
+    "plan_by_bar": "The plan (TradePlan) as it stood at every session bar: the projection run on the events and fills up to that bar with the clock at that bar. null before the proposal's bar and after clock.bar; plan_by_bar[clock.bar] = plan.",
+    "plan_level_from_bar": "First bar the level is on the plan: the proposal's bar (10), and for stop_raised/old_stop of a v2 the scale-out trigger bar (19).",
+    "dissent_summary": "summary = the challenger role output's summary (the event envelope summary); absent when it is empty.",
+    "proposal_extras": "rationale = fixture candidate_copy of the proposal's instrument; runner_up_note = candidate_copy of proposal.runner_up.instrument_id. Each absent when the fixture has no copy for it; proposal_extras absent before the proposal.",
+    "votes": "Challenger with an objection (severity != none) = dissent; roles 0..6 that reported on the tape = support; others (7, 8) = standby.",
+    "dissents": "One per challenger output with objections: severity minor->Low, material->Medium, hard->High; bar = its display.bar; claim = the objection claims joined; on_plan = 'v' + the plan revision in force at that bar; answer = the next portfolio planner output's explanation.",
+    "plan": "null before the proposal. v1 levels, price descending: target1 = scale_out trigger x scale_out quantity with pnl qty * (trigger - reference entry); entry = proposal limit x quantity before any fill, else avg_entry_price x bought qty (pnl null); stop = protective stop x quantity with pnl -proposal.planned_loss. The reference entry is avg_entry_price once any entry fill exists, else sizing_inputs.expected_entry_price (50.03). Because trailing_exit.after_scale_out is true, the scale-out trigger (exit.triggered rule scale_out, bar 19) arms the trailing exit and starts v2: stop_raised = trailing trigger 50.60 x the remaining 15 (pnl 15 * (50.60 - 50.03) = 8.55) and old_stop = 49.50 x 15 (pnl null) replace stop. The broker stop stays at 49.50; v2 is a plan revision, not a stop modification."
+  },
+  "snapshots": [
+    {
+      "bar": 10,
+      "status": "Review ready",
+      "quote": {
+        "last": "49.88",
+        "change": "0.23",
+        "change_pct": "0.46"
+      },
+      "position": null,
+      "market_pnl": null,
+      "pnl_by_bar": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "spend_by_bar": [
+        "0.00",
+        "0.00",
+        "0.04",
+        "0.04",
+        "0.16",
+        "0.16",
+        "0.22",
+        "0.35",
+        "0.40",
+        "0.54",
+        "0.60",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "crew": [
+        {
+          "role": 0,
+          "state": "idle"
+        },
+        {
+          "role": 1,
+          "state": "done"
+        },
+        {
+          "role": 2,
+          "state": "done"
+        },
+        {
+          "role": 3,
+          "state": "done"
+        },
+        {
+          "role": 4,
+          "state": "done"
+        },
+        {
+          "role": 5,
+          "state": "idle"
+        },
+        {
+          "role": 6,
+          "state": "think"
+        },
+        {
+          "role": 7,
+          "state": "queued"
+        },
+        {
+          "role": 8,
+          "state": "queued"
+        }
+      ],
+      "lanes_partial": [
+        {
+          "role": 1,
+          "name": "News analyst",
+          "segs": [
+            {
+              "start_bar": 4,
+              "end_bar": 5,
+              "kind": "think"
+            }
+          ],
+          "done_bar": 5
+        },
+        {
+          "role": -2,
+          "name": "You",
+          "segs": [
+            {
+              "start_bar": 10,
+              "end_bar": null,
+              "kind": "wait"
+            }
+          ],
+          "done_bar": null
+        }
+      ],
+      "phases": [
+        {
+          "name": "Research",
+          "start_bar": 0,
+          "end_bar": 8
+        },
+        {
+          "name": "Decide",
+          "start_bar": 8,
+          "end_bar": null
+        }
+      ],
+      "phases_planned": [
+        {
+          "name": "Enter",
+          "start_bar": 11,
+          "end_bar": 14,
+          "started": false
+        },
+        {
+          "name": "Manage",
+          "start_bar": 14,
+          "end_bar": 23,
+          "started": false
+        },
+        {
+          "name": "Exit",
+          "start_bar": 23,
+          "end_bar": 24,
+          "started": false
+        }
+      ],
+      "proposal_extras": {
+        "rationale": "A confirmed issuer release and executable spread cleared the strategy gates.",
+        "runner_up_note": "Volume confirmed the breakout. A smaller conservative payoff places it second."
+      },
+      "votes": [
+        {
+          "role": 0,
+          "stance": "support"
+        },
+        {
+          "role": 1,
+          "stance": "support"
+        },
+        {
+          "role": 2,
+          "stance": "support"
+        },
+        {
+          "role": 3,
+          "stance": "support"
+        },
+        {
+          "role": 4,
+          "stance": "support"
+        },
+        {
+          "role": 5,
+          "stance": "dissent"
+        },
+        {
+          "role": 6,
+          "stance": "support"
+        },
+        {
+          "role": 7,
+          "stance": "standby"
+        },
+        {
+          "role": 8,
+          "stance": "standby"
+        }
+      ],
+      "dissents": [
+        {
+          "role": 5,
+          "severity": "Low",
+          "bar": 9,
+          "on_plan": "v1",
+          "claim": "An adverse open could exit near $48.90.",
+          "summary": "A stressed exit at $48.90 yields a modeled $46.60 loss within the $55 stress ceiling.",
+          "answer": "Cash and planned-loss caps both bind at 40 shares."
+        }
+      ],
+      "plan_revision": 1,
+      "plan_levels": [
+        {
+          "kind": "target1",
+          "price": "50.75",
+          "qty": 25,
+          "pnl": "18.00"
+        },
+        {
+          "kind": "entry",
+          "price": "50.05",
+          "qty": 40,
+          "pnl": null
+        },
+        {
+          "kind": "stop",
+          "price": "49.50",
+          "qty": 40,
+          "pnl": "-24.80"
+        }
+      ],
+      "plan_invalidations": [
+        "The price trades at or below the $49.50 stop",
+        "It is still open at 10:23 ET"
+      ]
+    },
+    {
+      "bar": 12,
+      "status": "Partial fill",
+      "quote": {
+        "last": "50.00",
+        "change": "0.35",
+        "change_pct": "0.70"
+      },
+      "position": {
+        "held_qty": 16,
+        "avg_entry_price": "50.00"
+      },
+      "market_pnl": "-0.10",
+      "pnl_by_bar": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "-0.10",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "spend_by_bar": [
+        "0.00",
+        "0.00",
+        "0.04",
+        "0.04",
+        "0.16",
+        "0.16",
+        "0.22",
+        "0.35",
+        "0.40",
+        "0.54",
+        "0.60",
+        "0.60",
+        "0.60",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "lanes_partial": [
+        {
+          "role": -1,
+          "name": "Paper gateway",
+          "segs": [
+            {
+              "start_bar": 11,
+              "end_bar": 13,
+              "kind": "tool"
+            }
+          ],
+          "done_bar": null
+        },
+        {
+          "role": -2,
+          "name": "You",
+          "segs": [
+            {
+              "start_bar": 10,
+              "end_bar": 11,
+              "kind": "answer"
+            }
+          ],
+          "done_bar": null
+        }
+      ],
+      "phases": [
+        {
+          "name": "Research",
+          "start_bar": 0,
+          "end_bar": 8
+        },
+        {
+          "name": "Decide",
+          "start_bar": 8,
+          "end_bar": 11
+        },
+        {
+          "name": "Enter",
+          "start_bar": 11,
+          "end_bar": null
+        }
+      ],
+      "phases_planned": [
+        {
+          "name": "Manage",
+          "start_bar": 14,
+          "end_bar": 23,
+          "started": false
+        },
+        {
+          "name": "Exit",
+          "start_bar": 23,
+          "end_bar": 24,
+          "started": false
+        }
+      ],
+      "plan_revision": 1,
+      "plan_levels": [
+        {
+          "kind": "target1",
+          "price": "50.75",
+          "qty": 25,
+          "pnl": "18.75"
+        },
+        {
+          "kind": "entry",
+          "price": "50.00",
+          "qty": 16,
+          "pnl": null
+        },
+        {
+          "kind": "stop",
+          "price": "49.50",
+          "qty": 40,
+          "pnl": "-24.80"
+        }
+      ]
+    },
+    {
+      "bar": 20,
+      "status": "Exiting",
+      "quote": {
+        "last": "50.80",
+        "change": "1.15",
+        "change_pct": "2.32"
+      },
+      "position": {
+        "held_qty": 15,
+        "avg_entry_price": "50.03"
+      },
+      "market_pnl": "30.50",
+      "pnl_by_bar": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "-0.10",
+        "0.60",
+        "6.20",
+        "3.80",
+        "11.00",
+        "17.40",
+        "23.00",
+        "29.00",
+        "30.50",
+        null,
+        null,
+        null
+      ],
+      "spend_by_bar": [
+        "0.00",
+        "0.00",
+        "0.04",
+        "0.04",
+        "0.16",
+        "0.16",
+        "0.22",
+        "0.35",
+        "0.40",
+        "0.54",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        null,
+        null,
+        null
+      ],
+      "crew_partial": [
+        {
+          "role": 7,
+          "state": "idle"
+        }
+      ],
+      "phases": [
+        {
+          "name": "Research",
+          "start_bar": 0,
+          "end_bar": 8
+        },
+        {
+          "name": "Decide",
+          "start_bar": 8,
+          "end_bar": 11
+        },
+        {
+          "name": "Enter",
+          "start_bar": 11,
+          "end_bar": 14
+        },
+        {
+          "name": "Manage",
+          "start_bar": 14,
+          "end_bar": null
+        }
+      ],
+      "phases_planned": [
+        {
+          "name": "Exit",
+          "start_bar": 23,
+          "end_bar": 24,
+          "started": false
+        }
+      ],
+      "plan_revision": 2,
+      "plan_revision_bars": [
+        10,
+        19
+      ],
+      "plan_levels": [
+        {
+          "kind": "target1",
+          "price": "50.75",
+          "qty": 25,
+          "pnl": "18.00"
+        },
+        {
+          "kind": "stop_raised",
+          "price": "50.60",
+          "qty": 15,
+          "pnl": "8.55"
+        },
+        {
+          "kind": "entry",
+          "price": "50.03",
+          "qty": 40,
+          "pnl": null
+        },
+        {
+          "kind": "old_stop",
+          "price": "49.50",
+          "qty": 15,
+          "pnl": null
+        }
+      ]
+    },
+    {
+      "bar": 23,
+      "status": "Closed",
+      "quote": {
+        "last": "50.60",
+        "change": "0.95",
+        "change_pct": "1.91"
+      },
+      "market_pnl": "27.40",
+      "pnl_by_bar": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "-0.10",
+        "0.60",
+        "6.20",
+        "3.80",
+        "11.00",
+        "17.40",
+        "23.00",
+        "29.00",
+        "30.50",
+        "29.30",
+        "27.35",
+        "27.40"
+      ],
+      "spend_by_bar": [
+        "0.00",
+        "0.00",
+        "0.04",
+        "0.04",
+        "0.16",
+        "0.16",
+        "0.22",
+        "0.35",
+        "0.40",
+        "0.54",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.60",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.67",
+        "0.72"
+      ],
+      "crew_partial": [
+        {
+          "role": 1,
+          "state": "done"
+        },
+        {
+          "role": 8,
+          "state": "think"
+        }
+      ],
+      "lanes_partial_done_bar": {
+        "-1": 24
+      },
+      "phases": [
+        {
+          "name": "Research",
+          "start_bar": 0,
+          "end_bar": 8
+        },
+        {
+          "name": "Decide",
+          "start_bar": 8,
+          "end_bar": 11
+        },
+        {
+          "name": "Enter",
+          "start_bar": 11,
+          "end_bar": 14
+        },
+        {
+          "name": "Manage",
+          "start_bar": 14,
+          "end_bar": 22
+        },
+        {
+          "name": "Exit",
+          "start_bar": 22,
+          "end_bar": 24
+        }
+      ],
+      "phases_planned": [],
+      "plan_by_bar_partial": {
+        "9": null,
+        "10": {
+          "revision": 1,
+          "levels": [
+            {
+              "kind": "target1",
+              "price": "50.75",
+              "qty": 25,
+              "pnl": "18.00",
+              "from_bar": 10
+            },
+            {
+              "kind": "entry",
+              "price": "50.05",
+              "qty": 40,
+              "pnl": null,
+              "from_bar": 10
+            },
+            {
+              "kind": "stop",
+              "price": "49.50",
+              "qty": 40,
+              "pnl": "-24.80",
+              "from_bar": 10
+            }
+          ],
+          "invalidations": [
+            "The price trades at or below the $49.50 stop",
+            "It is still open at 10:23 ET"
+          ]
+        },
+        "12": {
+          "revision": 1,
+          "levels": [
+            {
+              "kind": "target1",
+              "price": "50.75",
+              "qty": 25,
+              "pnl": "18.75",
+              "from_bar": 10
+            },
+            {
+              "kind": "entry",
+              "price": "50.00",
+              "qty": 16,
+              "pnl": null,
+              "from_bar": 10
+            },
+            {
+              "kind": "stop",
+              "price": "49.50",
+              "qty": 40,
+              "pnl": "-24.80",
+              "from_bar": 10
+            }
+          ]
+        },
+        "20": {
+          "revision": 2,
+          "levels": [
+            {
+              "kind": "target1",
+              "price": "50.75",
+              "qty": 25,
+              "pnl": "18.00",
+              "from_bar": 10
+            },
+            {
+              "kind": "stop_raised",
+              "price": "50.60",
+              "qty": 15,
+              "pnl": "8.55",
+              "from_bar": 19
+            },
+            {
+              "kind": "entry",
+              "price": "50.03",
+              "qty": 40,
+              "pnl": null,
+              "from_bar": 10
+            },
+            {
+              "kind": "old_stop",
+              "price": "49.50",
+              "qty": 15,
+              "pnl": null,
+              "from_bar": 19
+            }
+          ],
+          "invalidations": [
+            "A one-minute close is at or below $50.60",
+            "The price trades at or below the $49.50 stop",
+            "It is still open at 10:23 ET"
+          ]
+        }
+      }
+    }
+  ],
+  "left_out": [
+    "Target 2 at 51.10 (+$16.05): the fixture exit policy is a scale-out at 50.75 and a trailing exit at 50.60, no second target.",
+    "The mock's Plan v2 at bar 20 ('stop raised to 50.60' by the planner) and its 'Revised 10:20' text: the fixture's v2 is the trailing exit armed by the scale-out trigger at bar 19 (stop_raised 50.60, +$8.55, the mock's 'Locked in'); the broker stop is not modified.",
+    "Second dissent 'Tight stop challenged' (bar 20, on Plan v2): no fixture counterpart.",
+    "Dissent severity: the fixture challenger says minor (label Low); the mock shows Medium. The answer is the planner's fixture explanation, not the mock's text.",
+    "Lane segments of the mock's laneData defs (835): lanes come from the run's own tape events; only the listed segments are golden here.",
+    "'Momentum fading' (bar 21): no fixture counterpart. (The fixture tape titles now use the Ennead copy: Gap risk challenged, Plan v1 proposed, Position under watch, Target 1 reached, Target 1 filled, Stop triggered.)",
+    "Time limit 10:30: the fixture time stop is bar 23 = 10:23 ET.",
+    "Invalidations 'The issuer corrects or withdraws the release' and 'The spread widens past 15 bp': not plan rules of the fixture.",
+    "Model spend $0.67 at the decision and the 0.84 bar denominator: the fixture settles 0.60 by bar 10 and 0.72 direct at close (0.84 includes the 0.12 shared-research allocation)."
+  ],
+  "target2_cases": {
+    "$comment": "Ennead_8 @5 cases (A-data-contracts.md §5.4). An earnings-session-t2 full_team run, mandate pinned to event-continuation@5, approved at bar 10, seed 42. Everything not listed equals the @3 snapshots above at the same bar (same bars, fills, P&L, spend, crew, phases, votes, dissents); only the plan gains the target2 level and the revision text names Target 2. The @3 snapshots above are unchanged, and the first left_out bullet ('Target 2 ... no second target') applies to @3 only. hit_bar is emitted on target2 levels only and stays null here (closes after bar 19 stay below 51.10). Values marked PINNED_FROM_IMPL are recorded by the first green run of the implementation, then frozen.",
+    "fixture": "earnings-session-t2",
+    "strategy_version": "event-continuation@5",
+    "approved_at_bar": 10,
+    "rule_target2": "target2 = exit_policy.final_target.trigger_close_gte x the remainder (quantity - scale_out quantity = 15), pnl = 15 * (51.10 - reference entry), from_bar = the proposal bar (10), hit_bar = the bar of the close that triggered the final target, else null. It stays in revision 2 with from_bar unchanged (the remainder is still targeted).",
+    "snapshots": [
+      {
+        "bar": 10,
+        "plan_revision": 1,
+        "plan_levels": [
+          {
+            "kind": "target2",
+            "price": "51.10",
+            "qty": 15,
+            "pnl": "16.05",
+            "from_bar": 10,
+            "hit_bar": null
+          },
+          {
+            "kind": "target1",
+            "price": "50.75",
+            "qty": 25,
+            "pnl": "18.00"
+          },
+          {
+            "kind": "entry",
+            "price": "50.05",
+            "qty": 40,
+            "pnl": null
+          },
+          {
+            "kind": "stop",
+            "price": "49.50",
+            "qty": 40,
+            "pnl": "-24.80"
+          }
+        ],
+        "plan_revisions": [
+          {
+            "revision": 1,
+            "bar": 10,
+            "text": "Plan v1: buy up to 40 shares at a $50.05 limit. Stop $49.50. Sell 25 at $50.75 and the rest at $51.10, or exit the rest on a close at or below $50.60 after that sale. Out by 10:23 ET."
+          }
+        ]
+      },
+      {
+        "bar": 12,
+        "plan_revision": 1,
+        "plan_levels": [
+          {
+            "kind": "target2",
+            "price": "51.10",
+            "qty": 15,
+            "pnl": "16.50",
+            "from_bar": 10,
+            "hit_bar": null
+          },
+          {
+            "kind": "target1",
+            "price": "50.75",
+            "qty": 25,
+            "pnl": "18.75"
+          },
+          {
+            "kind": "entry",
+            "price": "50.00",
+            "qty": 16,
+            "pnl": null
+          },
+          {
+            "kind": "stop",
+            "price": "49.50",
+            "qty": 40,
+            "pnl": "-24.80"
+          }
+        ]
+      },
+      {
+        "bar": 20,
+        "plan_revision": 2,
+        "plan_revision_bars": [
+          10,
+          19
+        ],
+        "plan_levels": [
+          {
+            "kind": "target2",
+            "price": "51.10",
+            "qty": 15,
+            "pnl": "16.05",
+            "from_bar": 10,
+            "hit_bar": null
+          },
+          {
+            "kind": "target1",
+            "price": "50.75",
+            "qty": 25,
+            "pnl": "18.00"
+          },
+          {
+            "kind": "stop_raised",
+            "price": "50.60",
+            "qty": 15,
+            "pnl": "8.55"
+          },
+          {
+            "kind": "entry",
+            "price": "50.03",
+            "qty": 40,
+            "pnl": null
+          },
+          {
+            "kind": "old_stop",
+            "price": "49.50",
+            "qty": 15,
+            "pnl": null
+          }
+        ],
+        "plan_revisions": [
+          {
+            "revision": 1,
+            "bar": 10,
+            "text": "Plan v1: buy up to 40 shares at a $50.05 limit. Stop $49.50. Sell 25 at $50.75 and the rest at $51.10, or exit the rest on a close at or below $50.60 after that sale. Out by 10:23 ET."
+          },
+          {
+            "revision": 2,
+            "bar": 19,
+            "text": "Plan v2: the scale-out armed the trailing exit. The last 15 shares exit on a close at or below $50.60, +$8.55 against the entry. The broker stop stays at $49.50."
+          }
+        ]
+      }
+    ],
+    "transcript_copy": {
+      "$comment": "Answered rows (role -2) in the Ennead_8 copy (A §1.4, §4.8); the detail templates follow the mock where it has one. {env} = paper | live.",
+      "approved": {
+        "kind": "Answered",
+        "role": -2,
+        "title": "You approved",
+        "detail": "The {env} order was released to the gateway."
+      },
+      "declined": {
+        "kind": "Answered",
+        "role": -2,
+        "title": "You declined",
+        "detail": "Nothing was sent."
+      },
+      "flattened": {
+        "kind": "Answered",
+        "role": -2,
+        "title": "You flattened",
+        "detail": "Sell everything at market.",
+        "detail_with_working": "Cancel the {n} working shares and sell everything at market."
+      },
+      "cancelled": {
+        "kind": "Answered",
+        "role": -2,
+        "title": "You cancelled",
+        "detail": "The working order was pulled before any fill."
+      },
+      "plan_changed": {
+        "kind": "Answered",
+        "role": -2,
+        "title": "You changed the plan",
+        "example_override": {
+          "stop_trigger": "49.60",
+          "target2": "51.00"
+        },
+        "detail": "Stop $49.50 → $49.60. Target 2 $51.10 → $51.00. Planned loss $20.80.",
+        "rule": "Parts that did not change are omitted; planned loss = 24.80 + 40 * (49.50 - 49.60) = 20.80."
+      }
+    }
+  }
+}

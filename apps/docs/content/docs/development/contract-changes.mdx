@@ -1,0 +1,130 @@
+---
+title: "Contract changes"
+description: "The /contract-change procedure for editing OpenAPI, AsyncAPI, JSON Schemas, test vectors and reference DDL, and propagating the change."
+---
+
+Code conforms to `contracts/`, not the other way round. If code and a contract disagree, report `CONTRACT ISSUE: <file>#<pointer>: <problem>` and do not change the contract silently. When a contract genuinely must change, use the `/contract-change` skill (`.claude/skills/contract-change/SKILL.md`, user-invoked only).
+
+## What lives in `contracts/`
+
+| Directory | Contents |
+|---|---|
+| `contracts/openapi` | The public `/v1` and internal `/internal/v1` API (for example `desk-api.v1.yaml`) |
+| `contracts/asyncapi` | The event stream (`events.v1.yaml`) |
+| `contracts/schemas` | JSON Schemas, including `defs.v1.json` with the shared `Decimal` definition |
+| `contracts/test-vectors` | Golden values (see [testing](/docs/development/testing)) |
+| `contracts/examples` | Example payloads |
+| `contracts/db` | Reference DDL (`schema.sql`) |
+
+See [contracts](/docs/api/contracts) for how the API documents are structured.
+
+## Who may change them
+
+Contracts are frozen for parallel work. In the ownership table, `contracts/**` is read-only in Waves 0 and 1 (lead-authored) and owned by task I in Wave 2 for **additive fixes only, announced**. Later waves let each slice edit its own operations additively, with BE-INTEG reconciling afterwards. Check `docs/superpowers/plans/ownership.md` first and stop if you do not own `contracts/**` right now. See [ownership](/docs/development/ownership).
+
+Since 2026-11-30 the path-guard hook no longer prompts on `contracts/**` edits (the prompt was disabled at the user's request), so the hook will not stop you. The ownership rule still applies.
+
+## The procedure
+
+<Steps>
+
+<Step>
+
+**State the change in one line:** file, JSON pointer, before and after, and why. Prefer **additive** changes: a new optional field, or a new enum value at the end. Never rename or remove fields others consume.
+
+</Step>
+
+<Step>
+
+**Find consumers** before editing:
+
+```bash
+grep -rn "<field-or-schema-name>" crates services apps tests \
+  --include='*.rs' --include='*.py' --include='*.ts' --include='*.tsx' | grep -v node_modules
+```
+
+</Step>
+
+<Step>
+
+**Edit the contract.** Keep `defs.v1.json#/$defs/Decimal` for any money, price or quantity. It is always a string, never a number.
+
+</Step>
+
+<Step>
+
+**Validate:**
+
+```bash
+make contracts
+```
+
+This runs `tests/contract/validate_contracts.py`, which checks the OpenAPI and AsyncAPI documents, schemas, vectors, canonical digests and manifests.
+
+</Step>
+
+<Step>
+
+**Regenerate types:**
+
+```bash
+scripts/gen-contract-types.sh
+```
+
+The script runs `pnpm gen:api` in `apps/desk-web`, which rewrites `apps/desk-web/src/api/schema.d.ts` from `contracts/openapi/desk-api.v1.yaml`, then checks that `research_worker.models` still imports in `services/research-worker`.
+
+</Step>
+
+<Step>
+
+**Update the hand-written mirrors** that must match:
+
+- Rust DTOs in `crates/domain` and `crates/storage/tests/dto_examples.rs`.
+- Python models in `services/research-worker/src/research_worker/models.py`.
+- Examples in `contracts/examples/`.
+
+</Step>
+
+<Step>
+
+**If a test vector changed,** re-run every test that asserts against it and confirm the new golden values come from the spec, not from current code output. Do not edit `earnings-session.json` or the `canonical_digest` section of `numeric.json`.
+
+</Step>
+
+<Step>
+
+**Run the `verify` skill** on everything touched. A contract change maps to `make contracts`, the type regeneration, then the web and Python checks.
+
+</Step>
+
+<Step>
+
+**Announce it** in the final report with one line: `CONTRACT CHANGE: <file>#<pointer>: <summary> (additive|breaking)`.
+
+</Step>
+
+</Steps>
+
+## Propagation map
+
+```text
+contracts/openapi/*.yaml ──► scripts/gen-contract-types.sh ──► apps/desk-web/src/api/schema.d.ts
+        │                                                      (TS types, money stays string)
+        ├──► hand-written Rust DTOs  (crates/domain, crates/storage)
+        ├──► Python models           (services/research-worker/.../models.py)
+        └──► contracts/examples/     (validated by tests/contract)
+
+contracts/asyncapi/events.v1.yaml ──► SSE hub payloads, web event types
+contracts/test-vectors/*.json     ──► Rust and Python tests assert against these
+contracts/db/schema.sql           ──► mirrors db/migrations (see new migration)
+```
+
+## After a run of acceptance tests
+
+`cargo test -p acceptance` records every response under `target/acceptance-responses/`. `python3 tests/contract/openapi_conformance.py` then validates them against both OpenAPI documents and fails if an operation has no recorded successful response. Use it after any change to a response shape.
+
+<Callout type="warn" title="Money fields">
+
+Money, prices and quantities are strings in every contract, referencing `defs.v1.json#/$defs/Decimal`. A change that turns one into a JSON number is a breaking change and violates the Decimal invariant.
+
+</Callout>

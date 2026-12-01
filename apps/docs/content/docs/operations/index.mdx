@@ -1,0 +1,49 @@
+---
+title: "Operations"
+description: "How to run, inspect, back up and recover the desk, from the deskctl CLI to the Docker Compose stack."
+---
+
+This section is for the person who runs the desk. It covers the `deskctl` command line, the PostgreSQL database and its roles, the Docker Compose deployment, fixture sessions and deterministic replay, backup and restore, and the failures you are most likely to meet.
+
+## The moving parts
+
+```text
+ host (your shell)                         Docker Compose stack "research-desk"
+ ─────────────────                         ─────────────────────────────────────────
+ deskctl init      ── writes ───────────>  deploy/.env, deploy/secrets/*
+ deskctl doctor    ── HTTP ─────────────>  api  (127.0.0.1:8080)  ── SQL ──> postgres
+ deskctl replay    ── HTTP ─────────────>  api                               ^   ^
+ deskctl backup    ── docker compose ───>  postgres, account-worker volumes  |   |
+                                           account-worker (simulator) ──────+   |
+                                           research (Python, via /internal/v1)  |
+                                           migrate (one-shot, owner role) ──────+
+```
+
+Everything in one binary: `deskctl` is both the host control tool and the entry point of the containers. `serve`, `worker`, `migrate` and `health` run inside the containers; the rest run on the host against the local Compose stack (see `apps/deskctl/src/main.rs`).
+
+<Callout type="warn" title="Live trading is off by default and gated">
+
+Nothing in this section turns live trading on by accident. A live order needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, all five live-access steps plus typing GO LIVE, an unexpired and unrevoked authority, and an active Alpaca live connection. Robinhood live is refused. Alpaca live, and live Target 2, have never been exercised against the real service. The `deskctl` host commands only ever act on **paper** accounts. See [Live trading](/docs/live-trading).
+
+</Callout>
+
+## Two environments
+
+| | Local development | Local Compose stack |
+|---|---|---|
+| Database | Homebrew PostgreSQL 16, database `desk_dev` | `postgres` container, database `desk` |
+| Created by | `make dev-db` (`scripts/dev-db.sh`) | `docker compose up` (the `migrate` service) |
+| Roles | `desk_api`, `desk_worker`, `desk_research` with password `dev`; `desk_mcp` (read-only, for the MCP inspector) | the same three roles, passwords from `deploy/secrets/` |
+| Seed data | `scripts/dev-seed.sh` | `migrate --load-reference --seed` |
+| Used for | tests, `pnpm dev`, Rust development | running the desk for real (paper) |
+
+## Where to go next
+
+<Cards>
+  <Card title="deskctl" href="/docs/operations/deskctl">Every subcommand and flag, and which ones talk to the API versus the database.</Card>
+  <Card title="Database" href="/docs/operations/database">PostgreSQL 16, roles, make dev-db, and the migration list 0001 to 0024.</Card>
+  <Card title="Deployment" href="/docs/operations/deployment">Images, the Compose topology, overlays, secrets and environment.</Card>
+  <Card title="Fixtures and replay" href="/docs/operations/fixtures-and-replay">The three fixture sessions, sim time, and seed-42 determinism.</Card>
+  <Card title="Backup and restore" href="/docs/operations/backup-and-restore">What a backup holds, how restore fences the old writers, and the manifest.</Card>
+  <Card title="Troubleshooting" href="/docs/operations/troubleshooting">Doctor, health, lease conflicts, breaks, paused accounts, and common error messages.</Card>
+</Cards>

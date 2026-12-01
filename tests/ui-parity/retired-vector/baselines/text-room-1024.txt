@@ -1,0 +1,69 @@
+Agent Room
+
+Follow the team’s decisions and paper fills on the KITE one-minute chart.
+
+New research run
+Run
+R-1042 · Review ready
+Review ready
+KITE SYSTEMS / PAPER SIMULATOR
+KITE 1m candles
+$49.88
++0.23 since open
+10:10 ET
+O 49.80
+H 49.94
+L 49.78
+C 49.88
+49.25
+49.50
+49.75
+50.00
+50.25
+10:00
+10:06
+10:12
+10:18
+10:23
+Observation
+Decision
+Buy fill
+Sell fill
+Review entry
+1×
+Paper stream paused
+Candle inspector
+10:10 ET · 0 shares
+‹
+›
+Decision
+Entry proposed
+Portfolio planner
+
+Buy up to 40 shares at a $50.05 limit. The simulator checks the mandate and reserves buying power.
+
+openai-reasoning-demo · profile v1
+Trace feed
+Following latest
+10:10
+Entry proposed
+Portfolio planner
+10:09
+Gap stress tested
+Challenger
+10:08
+Strategy selected
+Strategy selector
+10:07
+Downside estimated
+Quant researcher
+10:06
+Spread checked
+Technical analyst
+10:04
+Release verified
+News analyst
+10:02
+Snapshot pinned
+Coordinator
+Agent profiles and research evidence

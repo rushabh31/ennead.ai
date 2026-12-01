@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000e3",
+  "strategy_version_id": "trend-following@5",
+  "name": "Trend following",
+  "semver": "5.0.0",
+  "version": 5,
+  "implementation": "trend_following",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "trend_slope",
+    "volatility"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "slope_lookback_bars": {
+      "value": "5",
+      "min": "2",
+      "max": "20",
+      "unit": "bars"
+    }
+  },
+  "warmup_bars": 5,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "49.50",
+      "order_type": "stop",
+      "native_required": false
+    },
+    "scale_out": {
+      "trigger_close_gte": "50.75",
+      "quantity": 25
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "50.60"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 23
+  },
+  "requires_native_protection": false,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-105.94",
+      "order_type": "stop",
+      "native_required": false
+    },
+    "scale_out": {
+      "trigger_offset_bp": "143.91",
+      "fraction_of_filled": "0.625"
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_offset_bp": "113.93"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 11
+  },
+  "notes": "Unvalidated research version for Market runs only: not backtested, not paper tested, no calibration artifact. Parameters and features are copied unchanged from trend-following@4. Relative exits are derived from trend-following@4's fixture geometry, not tuned (all three fixture versions share it): average entry 50.03 (earnings fixture E1 16 @ 50.00 + E2 24 @ 50.05 = 2001.20 / 40); stop 49.50 = -105.94 bp, scale-out 50.75 = +143.91 bp, trailing 50.60 = +113.93 bp, each (level / 50.03 - 1) * 10000 rounded half-even to 0.01 bp, which resolve back to exactly 49.50, 50.75 and 50.60 at 50.03 with a 0.01 tick; scale-out 25 of 40 shares = 0.625 of filled; time stop bar 23 = 11 minutes after the first entry fill at bar 12. exit_policy holds that fixture reference geometry only: a Market run resolves relative_exit from its own fills.",
+  "content_digest": "sha256:646d2401d5c305c1cba6d85c2418d51facab5154550c45028704948c0f7d6c96",
+  "signature": "unsigned-local"
+}

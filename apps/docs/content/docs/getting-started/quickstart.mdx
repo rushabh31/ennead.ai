@@ -1,0 +1,153 @@
+---
+title: "Quickstart"
+description: "The shortest real path to a running paper desk replaying fixtures, on a development host or with Docker Compose."
+---
+
+<Callout type="info" title="Checked against the code, not yet run end to end">
+
+Every command and flag on this page matches the `deskctl` clap definitions, the research worker's argparse options and the scripts in `scripts/`. The sequence as a whole has not been run from a clean checkout for this page; if a step fails, check [Troubleshooting](/docs/operations/troubleshooting).
+
+</Callout>
+
+This page gets a desk running on paper with the built-in Simulator and fixture research, with no broker or model keys. Install the [prerequisites](/docs/getting-started/installation) first.
+
+<Callout type="warn" title="Destructive step">
+
+`scripts/dev-db.sh` drops and recreates the `desk_dev` database. Only run it when nothing else is using `desk_dev`. It refuses any `DATABASE_URL` whose database is not named `desk_dev`.
+
+</Callout>
+
+## Path A: host development
+
+You will run five processes: PostgreSQL, the API, the account worker, the research worker and the Vite dev server. Use one terminal per long-running process.
+
+<Steps>
+<Step>
+
+### Environment
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export DATABASE_URL=postgres://localhost:5432/desk_dev
+export DESK_FIXTURES_DIR="$PWD/fixtures"
+export DESK_STRATEGIES_DIR="$PWD/strategies"
+export CARGO_BUILD_JOBS=2
+```
+
+`DATABASE_URL` is the owner connection used by migrations and seeding. The services use separate role connections, set below.
+
+</Step>
+<Step>
+
+### Start PostgreSQL and create the database
+
+```bash
+brew services start postgresql@16
+scripts/dev-db.sh
+```
+
+The script creates the roles `desk_api`, `desk_worker` and `desk_research` (LOGIN, password `dev`, NOSUPERUSER, NOBYPASSRLS), recreates `desk_dev`, runs `sqlx migrate run --source db/migrations`, then runs `deskctl migrate --load-reference` to load strategies and reference data. It ends by printing the number of strategy versions.
+
+</Step>
+<Step>
+
+### Seed the workspace and get a setup URL
+
+```bash
+scripts/dev-seed.sh
+```
+
+This runs `deskctl migrate --load-reference --seed` (seed tenant, paper account, mandate and run `R-1042`) and registers a one-use setup token, then prints `http://127.0.0.1:5173/setup?token=...`. The token is valid for 24 hours and a new one is minted each time you rerun the script. Keep the URL; you open it in step 7.
+
+</Step>
+<Step>
+
+### Create a service token and start the API
+
+The research worker and the API share a bearer token for `/internal/v1`. Create a file and point both at it:
+
+```bash
+export DESK_SERVICE_TOKEN_FILE="$(mktemp)"
+openssl rand -hex 32 > "$DESK_SERVICE_TOKEN_FILE"
+
+export DESK_DATABASE_URL=postgres://desk_api:dev@localhost:5432/desk_dev
+cargo run -p deskctl --locked -- serve
+```
+
+The API listens on `127.0.0.1:8080` by default and runs in `paper` mode.
+
+</Step>
+<Step>
+
+### Start the account worker
+
+```bash
+export DESK_DATABASE_URL=postgres://desk_worker:dev@localhost:5432/desk_dev
+cargo run -p deskctl --locked -- worker --gateway simulator
+```
+
+The worker takes the writer lease for the paper account and runs the session driver, dispatch, booking, supervisor and reconciler. The Simulator keeps its state under `var/sim` unless `DESK_SIM_STATE_DIR` is set.
+
+</Step>
+<Step>
+
+### Start the research worker
+
+```bash
+cd services/research-worker
+export DESK_API_URL=http://127.0.0.1:8080
+export DESK_RESEARCH_DSN="host=localhost dbname=desk_dev user=desk_research password=dev"
+uv run --frozen research-worker --provider fixture
+```
+
+`--provider fixture` uses the deterministic fixture provider: no model call leaves the machine. The worker reuses `DESK_SERVICE_TOKEN_FILE` and `DESK_FIXTURES_DIR` from your shell.
+
+</Step>
+<Step>
+
+### Start the web app and sign in
+
+```bash
+cd apps/desk-web
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Open the setup URL printed in step 3. Vite serves the UI on `127.0.0.1:5173` and proxies `/v1` and `/setup` to the API on `127.0.0.1:8080`.
+
+</Step>
+</Steps>
+
+## Path B: Docker Compose
+
+The Compose topology (`deploy/compose.yaml`) runs `postgres`, a one-shot `migrate`, `api` (with the embedded UI, published on `127.0.0.1:8080`), `account-worker` on the simulator gateway and `research`.
+
+```bash
+cargo run -p deskctl --locked -- init
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+```
+
+`deskctl init` generates random secret files under `deploy/secrets`, writes `deploy/.env` with the image references from `deploy/release.lock`, and prints a one-use setup URL of the form `http://127.0.0.1:8080/setup?token=...`. It never overwrites an existing installation and, in this release, supports only `--mode paper` bound to `127.0.0.1`. The `compose.build.yaml` overlay builds the images locally from `Dockerfile.desk` and `Dockerfile.research`. See [Deployment](/docs/operations/deployment).
+
+## Check it works (Compose)
+
+The host commands of `deskctl` (`init`, `doctor`, `replay`, `receipt`, `reconcile` and others) drive the local Compose stack through the API:
+
+```bash
+cargo run -p deskctl --locked -- doctor
+cargo run -p deskctl --locked -- replay fixtures/earnings-session --seed 42
+```
+
+`doctor` prints the health report and exits non-zero if any item is unhealthy. `replay` runs a fixture session unattended and prints its economic event digest; two replays with the same seed produce identical economic events. `--variant` selects `baseline`, `news_analyst` or `full_team`. See [deskctl](/docs/operations/deskctl) and [Fixtures and replay](/docs/operations/fixtures-and-replay).
+
+In the UI, the seeded workspace shows run `R-1042`. On the host path, check the API with `cargo run -p deskctl --locked -- health --local`.
+
+## What is deliberately off
+
+- **Live trading.** Gated by `DESK_LIVE_TRADING=enabled` plus the live-access unlock; unset here. Alpaca live has never been exercised against the real service. See [Live trading](/docs/live-trading).
+- **Model egress.** The research worker needs `--provider profile` or `live` and `DESK_ALLOW_MODEL_EGRESS=1` before any key is used. See [Model gateway](/docs/research/model-gateway).
+- **Alpaca paper.** The `alpaca-paper` gateway needs key files and the `compose.paper-broker.yaml` overlay. See [Brokers](/docs/trading/brokers).
+
+## Next
+
+[Configuration](/docs/getting-started/configuration) lists every variable; [Glossary](/docs/getting-started/glossary) defines the terms you will see in the UI.

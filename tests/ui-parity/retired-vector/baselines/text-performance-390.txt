@@ -1,0 +1,32 @@
+Performance
+
+Closed fixture trades · Attributed economics in USD
+
+Gross realized
+$0.00
+Before fees
+Broker fees
+$0.00
+Entry and exit
+Model charges
+$0.00
+Closed trades only
+Net contribution
+$0.00
+After all allocated costs
+Account equity
+History · USD
+1W
+1M
+3M
+Oct 22
+Nov 05
+Nov 20
+Paper account equity
+Contribution by strategy
+Strategy	Closed trades	Gross	Other costs	Net
+Event continuation v3
+0
+$0.00
+$0.00
+$0.00

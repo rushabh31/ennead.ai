@@ -1,0 +1,132 @@
+---
+title: "Graph"
+description: "The LangGraph state graph that runs one research thread per run, its nodes, edges, interrupts and PostgreSQL checkpoints."
+---
+
+The fixed research graph is built in `services/research-worker/src/research_worker/graph/build.py` (`build_graph`, revision string `desk-graph@1`). One LangGraph **thread** exists per run, and the thread id is the run id. Progress is checkpointed in PostgreSQL after every node, so a crash, a lease loss or a deliberate pause resumes at the last completed step.
+
+## Nodes and edges
+
+```text
+START
+  |
+  v
+freeze ---(terminal_reason set)---------------------------> END
+  |
+  v
+plan  ---(terminal_reason set)----------------------------> END
+  |  fan out with Send, one per required collector
+  +--> collect (news_analyst) ----+
+  +--> collect (technical_analyst)+--> challenge
+  +--> collect (quant_researcher)-+       |
+        (no collectors required: plan goes straight to challenge)
+                                          v
+challenge --(terminal_reason)-------------------------------> END
+  |
+  v
+select    --(terminal_reason)-------------------------------> END
+  |
+  v
+authority --(terminal_reason, or variant != full_team)-----> END
+  |   interrupt: run.resume   (approval_required only)
+  v
+watch     interrupt: run.watch   --> position_monitor call
+  |
+  v
+review    interrupt: run.review  --> outcome_reviewer call
+  |
+  v
+END
+```
+
+The conditional edges are `_unless_terminal`, `_fan_out` and `_after_authority`. Any node can end the run by returning a `terminal_reason`. Only the `full_team` variant continues past `authority`.
+
+### State
+
+`State` (a `TypedDict`) carries ids, the pinned `required_roles` and the results. Reducers make parallel branches order-independent: `findings`, `event_meta`, `event_ids`, `conflicts` and `reservation_ids` are merged with `merge`, which sorts keys, and `revision` is a counter reduced with `operator.add`. Findings are stored as JSON dumps of `RoleOutput`.
+
+### Node by node
+
+| Node | What it does |
+|---|---|
+| `freeze` | Reads `GET /runs/{r}/context`. Ends a `baseline` run (`BASELINE`). Validates the pin: snapshot digest is `sha256:` plus 64 hex, the snapshot pins evidence, every required role has a pinned profile and includes `coordinator`, every profile matches the run environment. Any problem abstains with `STALE_SNAPSHOT`. A mismatch between the run's `graph_revision` and `desk-graph@1` is logged as a warning. |
+| `plan` | Reserves worst-case usage for each required role without a stored result, calls the coordinator, appends its event. Sets the deadline from the coordinator's `deadline_ms`, capped at 45 s. |
+| `collect` | One branch per collector. The quant branch first calls `score`, `size-preview` and `scenarios/evaluate`. A branch that abstains records a `conflicts` entry instead of ending the run, so siblings finish. |
+| `challenge` | Appends the three collector events in role order, abstains on any collector conflict, then runs the challenger (one optional second round). |
+| `select` | Calls Rust `score` and `size-preview` again, then the selector and planner, appends events, builds the proposal and submits it. |
+| `authority` | Interrupts for approval when the decision needs it. |
+| `watch`, `review` | Interrupt until the server reports the position opened or closed, then call the monitor or the reviewer. |
+
+## Interrupts and jobs
+
+Pauses are LangGraph `interrupt(...)` calls with a payload naming what the thread awaits. The desk resumes them by enqueuing jobs into `desk.research_job`, which the worker leases (`jobs.py`).
+
+| Job kind | Interrupt it resumes | Payload |
+|---|---|---|
+| `run.start` | none, it starts the thread | tenant id and run id |
+| `run.resume` | `authority` (`await: run.resume`, with `decision_id`, `digest`, `expires_at`) | `disposition`, for example `approved` |
+| `run.watch` | `watch` (`await: run.watch`) | event `position.opened` |
+| `run.review` | `review` (`await: run.review`) | event `position.closed` |
+| `model.check` | none, it is not a graph job; see [model gateway](/docs/research/model-gateway#model-checks) | check id |
+
+`execute_job` in `cli.py` decides what a job does against the thread's current state:
+
+1. `run.start` on an unstarted thread invokes the graph. On a started thread that stopped between nodes it continues with `drive(None)`.
+2. A resume-type job whose awaited interrupt matches resumes with `Command(resume=value)`.
+3. A job for a later stage than the thread is waiting on returns `defer`. The job is failed with a 5 second retry and tried again after the earlier step completes (stage order: `run.resume` 1, `run.watch` 2, `run.review` 3).
+4. Otherwise it is a logged no-op. An unknown kind or a `run.resume` without `disposition` raises `BadJob` and fails permanently.
+
+If the human disposition is not `approved`, `authority` ends the thread with `terminal_reason` set to the upper-cased disposition (for example `DECLINED`). If the decision authority is `research_only` the reason is `RESEARCH_ONLY`; `mandate_authorized` skips the interrupt entirely.
+
+### Job leasing
+
+`JobQueue.lease_next` leases the oldest runnable job with `FOR UPDATE SKIP LOCKED`, increments `lease_epoch`, and never lets two jobs of the same run run at once (a job is skipped while an earlier pending or leased job of the same `tenant_id, run_id` exists). Every update (`renew`, `complete`, `fail`) is fenced by `lease_owner` and `lease_epoch`, so a worker that lost its lease cannot overwrite the new owner. After five attempts (`MAX_ATTEMPTS`) a job becomes `dead`. A failure retries after `2` to the power of the lease epoch seconds. The worker role may only SELECT and UPDATE this table; the Rust side enqueues.
+
+The lease epoch also partitions usage attempt numbers: `attempt_no = (lease_epoch - 1) * 100 + sequence`, so a replay under a new lease never reuses an attempt the server already has.
+
+## Checkpointing
+
+`checkpoint.py` opens a `PostgresSaver` over a `psycopg` pool whose connections set `search_path=research`, so LangGraph's tables live in the `research` schema, and calls `saver.setup()`. Graph invocation uses `durability="sync"`, so the checkpoint is committed before the node's result is acted on.
+
+The worker connects to PostgreSQL as the `desk_research` role (`DESK_RESEARCH_DSN`, or `DESK_DB_HOST` with `DESK_DB_NAME`, `DESK_DB_USER`, `DESK_DB_PORT`, and a password from `DESK_DB_PASSWORD_FILE` defaulting to `/run/secrets/db_research`). That connection is used only for the job table and the checkpointer. It is not used to read ledger, cash or broker data; the worker reads and writes the desk's data only through `/internal/v1`.
+
+<Callout type="info" title="Checkpoint is not an execution record">
+
+A checkpoint says how far research got. Whether any broker effect occurred is decided independently by the execution journal. Replaying a node is safe because reservations, events and proposals are idempotent on the server. See [two expiries](/docs/concepts/two-expiries) for the separate decision and intent clocks.
+
+</Callout>
+
+## Idempotence on replay
+
+Every effect a node makes is safe to repeat:
+
+- `Gateway.invoke_role` returns an in-process cached result, then asks `GET /runs/{r}/node-results/{logicalInvocation}` for an accepted stored result before buying a new call.
+- `select` reads the run context first. If a decision already exists it returns it without resubmitting the proposal. Its authority is derived from the decision status: `pending_approval` becomes `approval_required`, `auto_authorized` or `approved` becomes `mandate_authorized`, anything else `research_only`.
+- Reservations are idempotent per logical invocation. Trace events and proposals are idempotent on the server.
+
+## Abstention codes
+
+`Nodes.abstain` posts `POST /runs/{r}/abstain` with a `reason_code` from the contract enum: `BUDGET_EXHAUSTED`, `HARD_OBJECTION`, `STALE_SNAPSHOT`, `SCHEMA_FAILURE`, `DEADLINE`, `NO_ELIGIBLE_SCORE`, `PROFILE_REVOKED`, `PROVIDER_OUTAGE`, `POLICY_REJECTED`, `TERMS_INVALID`. A refusal with HTTP 409 or 422 is tolerated (the server may already have closed the run). Mapping of a proposal refusal:
+
+| Server response to `/proposals` | Abstain code |
+|---|---|
+| 422 `POLICY_REJECTED` | `POLICY_REJECTED` |
+| 422 `TERMS_MISMATCH` | `TERMS_INVALID` |
+| other 422 | `STALE_SNAPSHOT` |
+
+Missing score or a zero sized quantity abstains with `NO_ELIGIBLE_SCORE`. If the deadline has passed before the proposal is built, the code is `DEADLINE`.
+
+## Market runs
+
+A run with `run_source = market` (a real-session candidate rather than a fixture) is handled by `Nodes.market`, called from `freeze`. The server already scored, sized, gated and decided the run at start, or abstained it. The worker:
+
+1. Calls only the `news_analyst`, and only when the snapshot pinned news refs and a profile exists.
+2. Skips the call when the profile uses fixture credentials (the desk wrote the lane's reason at start). When the worker itself runs `--provider fixture` with a real profile, it records `fixture_provider` through `POST /runs/{r}/no-model-call`.
+3. Reads vendor news with `GET /internal/v1/market/news`, bounded and escaped in the context; only stories whose refs the snapshot pinned are included.
+4. Ends with `terminal_reason = MARKET_COMMENTARY`. A refused or failed call is logged, and codes `budget_exhausted`, `profile_revoked`, `provider_outage`, `deadline` or `schema_failure` are recorded as the reason no call was made.
+
+A model's text on a Market run can change nothing about the run. `POST /proposals` and `/abstain` return 409 for Market runs.
+
+## Heartbeat and reconciliation
+
+The CLI loop (`research-worker --provider fixture|profile|live [--once]`) sends `POST /internal/v1/heartbeat` every 10 seconds with its worker id and provider mode, and renews the current lease on the same beat. Every 600 seconds it also runs usage reconciliation for each tenant with queued research (`reconcile.py`): attempts left `pending` are looked up again and settled. An attempt whose cost cannot be learned stays pending. It is never settled at zero or guessed.

@@ -1,0 +1,117 @@
+---
+title: "Strategies"
+description: "The strategy manifest format, every shipped version, the Target 2 versions, run sources and how a version is approved for live entries."
+---
+
+A strategy version is a digest-checked JSON manifest loaded as reference data. Code lives in `crates/strategy/src/manifest.rs`; the schema is `contracts/schemas/strategy-manifest.v1.json`.
+
+## Manifest layout
+
+```text
+strategies/
+  event-continuation/manifest.json     event-continuation@3   (fixture)
+  event-continuation-5/manifest.json   event-continuation@5   (fixture, Target 2)
+  range-breakout/manifest.json         range-breakout@2       (fixture)
+  trend-following/manifest.json        trend-following@4      (fixture)
+  market/
+    event-continuation/manifest.json   event-continuation@4   (Market, draft)
+    event-continuation-6/manifest.json event-continuation@6   (Market, draft, Target 2)
+    range-breakout/manifest.json       range-breakout@3       (Market, draft)
+    trend-following/manifest.json      trend-following@5      (Market, draft)
+```
+
+Each fixture directory also holds a `model.json` calibration artifact (per-pair `ev_net`, `lower_bound`, `es95`, capacity and stress flags). Market versions have none: `calibration_artifact` is `"none"`.
+
+`load_manifests_for(dir, RunSource)` reads `dir/*/manifest.json` and, for a Market load only, `dir/market/*/manifest.json`. It recomputes the canonical digest of the manifest without `content_digest` and `signature` and refuses a mismatch (`StrategyError::Digest`), refuses one version id in two files, and runs `check()`. A broken Market manifest therefore never stops fixture runs.
+
+## Fields
+
+<TypeTable type={{
+  strategy_version_id: { type: 'string', description: 'For example event-continuation@6. Unique across files.', required: true },
+  implementation: { type: 'string', description: 'event_continuation, range_breakout or trend_following.', required: true },
+  parameters: { type: 'map', description: 'Name to value, min, max, unit. All Decimal.', required: true },
+  feature_dependencies: { type: 'string[]', description: 'Features the version needs, such as spread_bp, dollar_volume, atr, trend_slope, volatility, event_surprise.', required: true },
+  warmup_bars: { type: 'integer', description: 'Closed bars needed before a signal counts (5 in every shipped version).', required: true },
+  cost_assumptions: { type: 'object', description: 'fee_per_execution and adverse_execution_per_share, Decimal strings.', required: true },
+  sizing: { type: 'object', description: 'method min_of_caps, lot_size, sizing_ceiling_qty.', required: true },
+  exit_policy: { type: 'object', description: 'Absolute protective_stop, scale_out, trailing_exit, review_after_entry_bars, time_stop_bar and optional final_target.', required: true },
+  requires_native_protection: { type: 'boolean', description: 'A venue without a native stop makes the strategy ineligible.', required: true },
+  status: { type: 'enum', description: 'draft, backtest, holdout, shadow, forward_paper, canary, approved, quarantined.', required: true },
+  reviewer: { type: 'string', description: 'unreviewed when nobody reviewed it.', required: true },
+  run_sources: { type: 'string[]', description: 'Optional. Absent means fixture only. market requires relative_exit.' },
+  relative_exit: { type: 'object', description: 'Exits in basis points from the average entry price, resolved from the real fills.' },
+  evidence_policy: { type: 'object', description: 'news_verification: issuer_confirmed (default) or vendor_reported.' },
+  content_digest: { type: 'string', description: 'sha256 of the canonical manifest without digest and signature.', required: true },
+}} />
+
+`deny_unknown_fields` is on the nested structs, so a typo fails the load rather than being ignored.
+
+## Shipped versions
+
+| Version | Run source | Status / reviewer | Exits | Notes |
+|---|---|---|---|---|
+| `event-continuation@3` | fixture | `forward_paper` / `fixture-review` | stop 49.50, T1 50.75 (qty 25), trailing 50.60, time stop bar 23 | No Target 2. Legacy pin; used by `earnings-session` and `wide-spread-session`. Parameter `min_event_surprise` 0.05 (range 0.00 to 1.00). |
+| `event-continuation@5` | fixture | `forward_paper` / `fixture-review` | as @3 plus `final_target` 51.10 | Target 2 fixture version. Used by `earnings-session-t2`. Never live: it has no `market` run source. |
+| `range-breakout@2` | fixture | `shadow` / `fixture-review` | as @3, no Target 2 | Parameter `range_lookback_bars` 5 (range 2 to 20). Native stop required. |
+| `trend-following@4` | fixture | `backtest` / `fixture-review` | as @3, no Target 2 | Parameter `slope_lookback_bars` 5 (range 2 to 20). `requires_native_protection` is false. |
+| `event-continuation@4` | Market | `draft` / `unreviewed` | relative, no Target 2 | `@3`'s fixed Market sibling. Abstains on Market runs: it needs `event_surprise` and no real source exists. |
+| `event-continuation@6` | Market | `draft` / `unreviewed` | relative, with Target 2 | `@5`'s Market sibling. Same abstention as @4 until an `event_surprise` source exists. |
+| `range-breakout@3` | Market | `draft` / `unreviewed` | relative, no Target 2 | Donchian breakout rule. |
+| `trend-following@5` | Market | `draft` / `unreviewed` | relative, no Target 2 | Time-series momentum rule. |
+
+All versions have `instrument_class` `us_equity_long_only_cash`, horizon `Intraday`, `regular_session_only`, a fee of 0.10 per execution, an adverse execution of 0.07 per share, a sizing ceiling of 500 shares and capacity of 5 percent participation with a 500 share cap.
+
+### Fixture vs Market siblings
+
+`crates/domain/src/policy.rs` pairs each fixture version with a Market sibling (`MARKET_SIBLING`): `@3 -> @4`, `@5 -> @6`, `range-breakout@2 -> @3`, `trend-following@4 -> @5`. A mandate that pins a fixture version keeps the same Market sibling, so moving the current version of a label never changes an existing mandate's Market runs. New or edited mandates pin `event-continuation@5` for the label "Event continuation"; existing mandates stay on `@3` until the user edits them. `market_strategies_for(pinned)` returns the pinned ids plus their siblings.
+
+### Event-continuation @5 versus @6
+
+`@5` is fixture-only and is never live. `@6` is the Market version with the same Target 2 geometry, expressed relative to the entry:
+
+```json
+"relative_exit": {
+  "protective_stop": { "offset_bp": "-105.94", "order_type": "stop", "native_required": true },
+  "scale_out":       { "trigger_offset_bp": "143.91", "fraction_of_filled": "0.625" },
+  "trailing_exit":   { "after_scale_out": true, "trigger_offset_bp": "113.93" },
+  "review_after_entry_bars": 2,
+  "time_stop_after_entry_minutes": 11,
+  "final_target":    { "trigger_offset_bp": "213.87" }
+}
+```
+
+The offsets come from the fixture geometry (average entry 50.03; stop 49.50, T1 50.75, trailing 50.60, T2 51.10), rounded half-even to 0.01 bp. They are not tuned. The user made `@6` the intended live version on 2026-12-01. In code, live eligibility is decided by `check_strategy` in `crates/storage/src/live_access.rs`: a version qualifies only if its manifest lists the `market` run source and it is either `approved` with a named reviewer or approved by a tenant user (`APPROVE`) at its current content digest. `@6` ships `draft`/`unreviewed`, so it can trade live only after that approval. Live Target 2 has never run against the real Alpaca service.
+
+## Market run rules
+
+`crates/strategy/src/market_run.rs` decides whether a Market version may enter:
+
+1. `market_run_eligibility_for` checks `run_sources` includes `market`, then the order in [market data](/docs/trading/market-data#eligibility): allowlist, freshness, session hours, news policy, feature sources.
+2. `market_signal` then needs at least `warmup_bars` closed session bars and every feature dependency present, and the version's own rule must say `EnterLong`.
+
+| Implementation | Market rule |
+|---|---|
+| `range_breakout` | Donchian breakout over `range_lookback_bars`: close above the previous bars' high |
+| `trend_following` | Time-series momentum over `slope_lookback_bars`, z at least 1 |
+| `event_continuation` | Stops at its feature dependency: `feature_unavailable:event_surprise` |
+
+Abstain codes: `warmup`, `feature_unavailable:<name>`, `no_signal`, `unsupported_implementation:<name>`, `not_a_market_version`. No proxy replaces a missing feature.
+
+The files under `crates/strategy/src/signals/` (MA crossover, opening range, MACD/ADX, RSI/Bollinger, VWAP and z-score reversion, regime classification, ensembles) are a signal library. The scorer and baseline proposal do not call them yet.
+
+## Final target validation
+
+`check_final_target` (manifest load, baseline proposal and proposal submit) requires `stop < trailing < scale-out < final target`, every level at 2 dp, and `scale_out.quantity < quantity` so a remainder exists. The relative form is checked by `check_relative_final_target`, with `fraction_of_filled < 1`. A policy without a final target passes unchanged. The refusal text is `A final target needs shares left after the scale-out.`
+
+## Approval for live entries
+
+Every Market manifest ships `draft` / `unreviewed`. `storage::live_access::check_strategy` refuses a live entry (`LIVE_DISABLED`, message `Live entries need an approved, reviewed strategy version.`) unless the version has a `market` run source and either the manifest is `approved` with a real reviewer, or a person of the tenant approved it at its current digest. A version that is only a fixture version is never live, whatever its review state.
+
+Tenant approval (`crates/storage/src/strategy_approval.rs`, migration `0018`):
+
+- `POST /v1/strategy-versions/{strategyVersionId}/approve` with `confirm` equal to `APPROVE <strategy_version_id>` and the `content_digest` the person reviewed. A digest that changed since review returns 409.
+- `POST /v1/strategy-versions/{strategyVersionId}/withdraw` ends it. A quarantined version cannot be approved.
+- `GET /v1/strategy-approvals` lists versions with `manifest_approved`, the latest `approval` event and `live_eligible`.
+- The log is append-only, and a changed manifest digest voids an earlier approval.
+
+Approval alone never unlocks live and never sends an order. The operator flag, the five steps, authority and the Alpaca live connection still apply.

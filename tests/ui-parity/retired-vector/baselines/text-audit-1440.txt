@@ -1,0 +1,13 @@
+Activity log
+
+Workspace configuration changes and simulated trading events.
+
+Export JSON
+Event history
+Time · UTC	Category	Event
+
+Nov 20, 03:10 PM
+	
+Research
+	
+KITE proposal ready for review

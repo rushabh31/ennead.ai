@@ -1,0 +1,160 @@
+---
+title: "Errors and rate limits"
+description: "The error envelope, every error code with its HTTP status and retry class, policy gate codes including LIVE_DISABLED, and the per-tenant rate limiter."
+---
+
+Every non-2xx response from `/v1` and `/internal/v1` is JSON in one shape, defined by `contracts/schemas/defs.v1.json#/$defs/Error` and built in `services/desk-api/src/error.rs` from `domain::error::ApiError` (`crates/domain/src/error.rs`). Database details never appear in a response: they stay in the log and the caller sees `INTERNAL` with the message `Internal error.`
+
+## The envelope
+
+```json
+{
+  "code": "REQUOTE_REQUIRED",
+  "message": "The mandate changed since this decision was proposed.",
+  "correlation_id": "6f1e2a1c-0000-4000-8000-000000000018",
+  "retry_class": "after_requote",
+  "violations": [{ "field": "capital", "message": "..." }],
+  "next_action": "abstain",
+  "gate": "LOSS_LIMIT",
+  "current": { "...": "latest server state" }
+}
+```
+
+The values above show the shape, not a real response.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `code` | yes | One of the codes below. |
+| `message` | yes | Safe human message. For `POLICY_REJECTED` it is the exact gate message from `contracts/test-vectors/numeric.json#gates`. |
+| `correlation_id` | yes | UUID of the request. Also returned in the `X-Correlation-Id` header on every response, success or not. A caller may supply its own UUID in that header and it is echoed back. |
+| `retry_class` | yes | `none`, `safe`, `after_reconcile` or `after_requote`. |
+| `violations` | no | Array of `{ field, message }` for validation failures. Omitted when empty. |
+| `next_action` | no | A hint such as `abstain` (used for `TERMS_MISMATCH`). |
+| `gate` | no | A policy gate code (below) when a gate refused the action. |
+| `current` | no | Latest server state for `PRECONDITION_FAILED` and `REQUOTE_REQUIRED`, for example the new decision preview. |
+
+The schema is closed (`additionalProperties: false`), so clients must not expect other members. The typed web client turns these into an `ApiError` with `status`, `code`, `message`, `violations`, `current` and `retryClass` (`apps/desk-web/src/api/client.ts`).
+
+## Error codes and HTTP status
+
+The mapping lives in `ApiError::http_status`. The code list is the `ErrorCode` enum in `defs.v1.json`, which has 20 members.
+
+| Code | HTTP | When it is used |
+|---|---|---|
+| `VALIDATION` | 422 | Malformed JSON or an unknown field in a closed body, a failed range or cross-field rule, a bad header (`Idempotency-Key` outside 8 to 200 characters, `If-Match` not a revision number, a missing required `Idempotency-Key`), a bad query value. Also the code of `TERMS_MISMATCH` (below). |
+| `UNAUTHENTICATED` | 401 | No token, an unknown, expired or revoked session, a wrong service token, or an invalid setup token. |
+| `FORBIDDEN` | 403 | A missing scope (`Missing scope <scope>.`), or writing a live connection through the wrong route. |
+| `NOT_FOUND` | 404 | The id does not exist or is not visible to the tenant, the run belongs to the other book, a receipt for a run that is not terminal, or an unknown `/v1` or `/internal` path. |
+| `CONFLICT` | 409 | State prevents the action: a digest, account or environment mismatch on approve, a stale flatten plan, an already resolved break, a connection switch with open positions, steps of live access out of order. |
+| `IDEMPOTENCY_CONFLICT` | 409 | Same `Idempotency-Key`, different canonical body. |
+| `PRECONDITION_FAILED` | 412 | `If-Match` revision is stale, or the plan terms digest is stale. `current` carries the latest state. |
+| `REQUOTE_REQUIRED` | 409 | The mandate revision, policy or quote changed since the proposal. `current` holds the new decision preview and `retry_class` is `after_requote`. |
+| `EXPIRED` | 410 | The decision's expiry has passed on the run clock when approving. The decision is committed as `expired` and reported; `retry_class` is `after_requote`. |
+| `POLICY_REJECTED` | 422 | A policy gate refused the action. `gate` names it and `message` is the fixed gate message. |
+| `BUDGET_EXHAUSTED` | 409 | A usage reservation would exceed the run budget or the day budget. The research graph abstains. |
+| `PAUSED` | 409 | The account or mandate is paused. `retry_class` is `after_reconcile` for order admission. |
+| `FENCED` | 409 | The writer lease or epoch is stale (the caller is not the current writer). On `POST /internal/v1/runs/{runId}/events` this is a stale `lease_epoch`. |
+| `LIVE_DISABLED` | 403 | A live action was refused. See below. |
+| `UNSUPPORTED_CAPABILITY` | 422 | The broker or venue cannot do what was asked. |
+| `RATE_LIMITED` | 429 | Per-tenant limit reached. Always carries `Retry-After`. |
+| `UNAVAILABLE` | 503 | A dependency is temporarily unavailable. |
+| `INTERNAL` | 500 | Unexpected server error. A stub that is not implemented answers `501` with the message `not implemented`. A database serialisation failure or deadlock (SQLSTATE `40001` or `40P01`) is `INTERNAL` with `retry_class` `safe`. |
+| `PROFILE_REVOKED` | 409 | A role profile is revoked, or its provider is disabled, so a run or usage reservation is refused. For a run start, no run is created. |
+| `NO_CREDENTIAL` | 409 | A broker or provider credential cannot be resolved. |
+
+`TERMS_MISMATCH` is not a separate code. `POST /internal/v1/runs/{runId}/proposals` answers `422 VALIDATION` with a message starting `TERMS_MISMATCH:`, the differing fields in `violations`, and `next_action` set to `abstain`: the server recomputed sizing and the submitted terms differ, so the graph abstains (`crates/storage/src/decisions.rs`).
+
+### Retry classes
+
+| `retry_class` | What the caller may do |
+|---|---|
+| `none` | Do not retry the same request. Fix the cause. |
+| `safe` | The same request may be sent again. Used for `429` and for retryable database conflicts. A refused `429` never reached a handler, so a write may be replayed with the same `Idempotency-Key`. |
+| `after_reconcile` | Retry only after reconciliation clears the condition (a paused or fenced order path). |
+| `after_requote` | Request a new quote first (`POST /v1/decisions/{decisionId}/requote`), then approve the new decision. |
+
+## Policy gate codes
+
+`POLICY_REJECTED` and `LIVE_DISABLED` carry `gate`, a `GateCode` from `defs.v1.json`. The gates are evaluated by `risk::evaluate_gates` in the order below and the first failure wins; the fixed messages are in `contracts/test-vectors/numeric.json#gates`. See [Risk and mandates](/docs/trading/risk-and-mandates).
+
+```text
+MANDATE_PAUSED  RESEARCH_ONLY  STRATEGY_NOT_APPROVED  INSUFFICIENT_CAPITAL  LOSS_LIMIT
+MODEL_BUDGET  OUTSTANDING_ORDER  AUTHORITY_EXPIRED  TRADING_WINDOW  QUOTE_STALE
+ORDER_TYPE_NOT_ALLOWED  DAILY_LOSS_LATCHED  DRAWDOWN_LIMIT  LOSS_COOLDOWN
+MAX_ACTIVE_POSITIONS  MAX_ORDERS_PER_DAY  EXPOSURE_LIMIT  OVERNIGHT_EXPOSURE
+SLIPPAGE_LIMIT  PARTICIPATION_LIMIT
+```
+
+`SPREAD_LIMIT`, `ACCOUNT_PAUSED` and `LIVE_DISABLED` are also valid `gate` values; they are not part of that ordered list. Example messages: `MANDATE_PAUSED` is "Mandate is paused."; `INSUFFICIENT_CAPITAL` is `Insufficient capital to reserve {reservation}.` with the amount formatted in; `DAILY_LOSS_LATCHED` is "Daily loss limit reached. New entries are blocked until reset." A latched daily-loss, drawdown or cooldown breaker is cleared only by `POST /v1/mandates/{mandateId}/reset-loss-limits`.
+
+## LIVE_DISABLED
+
+`LIVE_DISABLED` is `403` with `gate: LIVE_DISABLED`. It is the fail-closed answer for every live action, checked where the original lock was (the DB CHECK on `desk.account`, the T1 gate, the API, and the worker gateway allowlist). A live order is allowed only when **all** of these hold:
+
+1. The operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker. Only the exact value `enabled` counts; `1`, `true`, `ENABLED` or ` enabled` do not (`config::live_trading_from`).
+2. The user completed all five live-access steps (`broker`, `paper_proof`, `limits`, `authority`, `unlock`) and unlocked by typing `GO LIVE`.
+3. The live authority has not expired or been revoked. The authority expiry is a wall-clock expiry, a third one that is never compared with a run's sim clock.
+4. The account's active connection is Alpaca live. Robinhood live is refused.
+
+Runs derived from a fixture can never enter live: a live entry whose run source is a fixture is `LIVE_DISABLED` whatever else holds, and an automatic (mandate-authorized) live entry also needs live authority `auto`. Any missing or unreadable condition means `LIVE_DISABLED`. Risk-reducing orders (protective stops, exits, cancels, user flatten of an existing position) still route after a revoke or authority expiry while the operator flag is on and the connection is Alpaca live; entries and new risk never do.
+
+The `message` states which condition failed. The fixed strings are in `contracts/test-vectors/live-access.json#messages`, for example "Live trading is turned off by the operator. Nothing can be sent to a live broker.", "Robinhood live is not supported.", "Live trading is locked: type GO LIVE to unlock.", "Live authority has expired. Unlock again to trade live." and "Live entries need a real market-data run."
+
+<Callout type="warn" title="Live has never been exercised against the real service">
+
+The whole live path (Alpaca live and live Target 2 included) exists and is gated, but it has never been run against the real Alpaca service. Treat any live behaviour described here as designed and tested against fakes only. Agents, service tokens and the research worker can never unlock live, change live limits or widen authority. See [Live trading](/docs/live-trading) and [Failure modes](/docs/live-trading/failure-modes).
+
+</Callout>
+
+## Rate limits
+
+`services/desk-api/src/ratelimit.rs` applies a token bucket per tenant to every `/v1/` request that carries a valid session token. `/internal/v1` and unauthenticated calls are not counted.
+
+| Budget | Size per minute | Used by |
+|---|---|---|
+| Reads | 240 | `GET` and `HEAD`. This is also the burst size. |
+| Writes | 60 | Every other method. A person's actions have their own bucket, so background reads cannot starve them. |
+| Ceiling | 300 | Reads plus writes, the one tenant-wide ceiling (`PER_MINUTE`). |
+
+Each bucket refills its whole size per minute (one token per 0.25 s for reads, one per second for writes) and never grows past its size after idle time. The numbers come from the measured client budget: one idle screen reads at most 40 a minute and a screen with a moving run at most 80.
+
+A refused request is `429 RATE_LIMITED` with `retry_class: safe` and a `Retry-After` header of at least 1 second. The request never reached a handler, so sending it again after `Retry-After` is safe, and a write may reuse its `Idempotency-Key`. The web client holds reads until `Retry-After` plus jitter, keeps a refused write's key until the wait is over, and tells the user the action was limited. `deskctl` waits one second and retries up to 30 times.
+
+### Calls the limiter never holds back
+
+Only commands that reduce risk are exempt (matched on exact method `POST` and path shape, with `*` standing for one path segment):
+
+```text
+POST /v1/decisions/*/decline
+POST /v1/accounts/*/pause
+POST /v1/accounts/*/orders/cancel-working
+POST /v1/accounts/*/flatten
+POST /v1/accounts/*/flatten/preview
+POST /v1/orders/*/cancel
+POST /v1/mandates/*/pause
+POST /v1/live-access/revoke
+POST /v1/strategy-versions/*/withdraw
+```
+
+Each still passes its own authorisation; only the bucket is skipped, so the desk's own polling can never lock a person out of them. `approve`, `resume`, `unlock` and strategy `approve` add risk and stay limited, and a `GET` of an exempt path is still limited.
+
+## Idempotency and conflicts
+
+Operations that create effects accept `Idempotency-Key` (8 to 200 characters). Replaying the same key and canonical body returns the original status and body (for example `Disposition.replayed` is `true`); the same key with a different body is `409 IDEMPOTENCY_CONFLICT`. Where the contract marks the header required, omitting it is `422 VALIDATION`. A `5xx` leaves the outcome unknown, so retry with the same key.
+
+## Handling errors in a client
+
+```ts
+// shape used by apps/desk-web/src/api/client.ts
+try {
+  await api.approveDecision({ decisionId }, body, { idempotencyKey });
+} catch (e) {
+  if (e instanceof ApiError) {
+    if (e.code === 'REQUOTE_REQUIRED') showNewTerms(e.current);   // retryClass 'after_requote'
+    else if (e.code === 'LIVE_DISABLED') showLockedBanner(e.message);
+    else if (e.status === 429) waitThenRetry(e.retryAfterMs);     // same request, same key
+  }
+}
+```
+
+Always log `correlation_id` with any failure report; it ties the response to the server log and the trace ([Troubleshooting](/docs/operations/troubleshooting)).

@@ -1,0 +1,16 @@
+{
+  "pages": [
+    "index",
+    "getting-started",
+    "concepts",
+    "architecture",
+    "research",
+    "trading",
+    "economics",
+    "live-trading",
+    "api",
+    "ui",
+    "operations",
+    "development"
+  ]
+}

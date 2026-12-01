@@ -1,0 +1,90 @@
+---
+title: "Glossary"
+description: "Domain terms used across the desk, each linked to the page that explains it in depth."
+---
+
+Terms are listed alphabetically within groups. Money fields are always Decimal values, strings on the wire.
+
+## Research and decisions
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **Crew / role** | The nine research roles, in order: coordinator, news analyst, technical analyst, quant researcher, strategy selector, challenger, portfolio planner, position monitor, outcome reviewer. Index -1 is the "Paper gateway" | [Agent crew](/docs/research/agent-crew) |
+| **Run** | One pass of the research graph for a session, shown as a display id such as `R-1042` | [Trade lifecycle](/docs/concepts/trade-lifecycle) |
+| **Variant** | Run shape: `baseline`, `news_analyst` or `full_team`. Only `full_team` has the outcome reviewer | [Graph](/docs/research/graph) |
+| **Proposal** | The trade the crew puts forward: entry, stop, targets, size. Proposal money has exactly 2 decimal places, half-even | [Proposals](/docs/research/proposals) |
+| **Trade Plan** | The structured plan the operator can approve or adjust on the stop and Target 2 grid points | [Proposals](/docs/research/proposals) |
+| **Decision** | The recorded outcome of gates over a proposal. Status: `pending_approval`, `auto_authorized`, `approved`, `declined`, `rejected`, `expired` or `superseded` | [Trade lifecycle](/docs/concepts/trade-lifecycle) |
+| **Autonomy** | How much the crew may do on its own; tools, turns and context budgets | [Autonomy](/docs/research/autonomy) |
+| **Model gateway** | The research worker's only path to a model: fixture provider by default, real providers only with two egress gates | [Model gateway](/docs/research/model-gateway) |
+
+## Trading and risk
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **Mandate** | The standing authority under which the desk may act: limits, allowed order types, trading window, strategy list, and an `Authority` | [Risk and mandates](/docs/trading/risk-and-mandates) |
+| **Authority** | `review` (every proposal needs approval), `auto_paper` (automatic paper execution) or `research_only`. Maps to decision authority `approval_required`, `mandate_authorized` or `research_only` | [Risk and mandates](/docs/trading/risk-and-mandates) |
+| **Gate** | A deterministic check with a stable code such as `LIVE_DISABLED`, `QUOTE_STALE` or `EXPOSURE_LIMIT`. Failing a gate rejects the decision | [Risk and mandates](/docs/trading/risk-and-mandates) |
+| **Strategy** | A versioned manifest such as `event-continuation@6`; scored and ranked deterministically | [Strategies](/docs/trading/strategies) |
+| **Intent** | The reserved, expiring order instruction created by T1. Cash is reserved with it | [Execution](/docs/trading/execution) |
+| **Reservation** | Cash held against an intent at account and mandate level | [Execution](/docs/trading/execution) |
+| **Broker adapter / gateway** | The `BrokerAdapter` implementations: Simulator, Alpaca paper, Robinhood MCP (read-only), Alpaca live (gated) | [Brokers](/docs/trading/brokers) |
+| **Supervisor** | Account-worker loop that manages open positions: stops, targets, flatten | [Supervisor](/docs/trading/supervisor) |
+| **Reconciler / break** | Compares the desk's books with the venue; a mismatch opens a break that can pause entries | [Reconciliation](/docs/trading/reconciliation) |
+| **Target 2** | The final-target exit of a strategy such as `event-continuation@6`. Live Target 2 has never run against real Alpaca | [Execution](/docs/trading/execution) |
+
+## Transactions and concurrency
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **T1, accept** | Verifies the decision, runs `reserve_entry`, inserts the approval and enqueues the resume job | [Storage and transactions](/docs/architecture/storage-and-transactions) |
+| **T2, dispatch** | Claims an outbox row, checks the lease epoch, calls the broker adapter and records the outcome | [Storage and transactions](/docs/architecture/storage-and-transactions) |
+| **T3, book** | Inserts the execution once, applies it to lots and posts the journal | [Booking](/docs/economics/booking) |
+| **T4, settle** | Settles the receipt: model charges, allocations, receipt revision (provisional, then final) | [Receipts](/docs/economics/receipts) |
+| **Outbox / inbox** | Outbox rows drive dispatch; inbox rows de-duplicate broker executions by key | [Storage and transactions](/docs/architecture/storage-and-transactions) |
+| **Writer lease / epoch** | One account worker holds the lease; `account.writer_epoch` fences stale writers so only the current epoch may write | [account-worker](/docs/architecture/account-worker) |
+| **Decision expiry vs intent expiry** | Decision expiry (`decision.expires_at`) is sim time, checked only in T1 against the run clock. Intent expiry (`order_intent.expires_at`, `p_expiry` of `reserve_entry`) is wall clock. Never mixed | [Two expiries](/docs/concepts/two-expiries) |
+
+## Economics
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **Ledger / journal** | Double-entry postings, balanced per currency, append-only; each fill is booked once via `journal_transaction.source_key UNIQUE` | [Ledger](/docs/economics/ledger) |
+| **Receipt** | The projection of a run's economics: fills, fees, model cost, outcome. Provisional on close, final when no usage is pending (and, for `full_team`, the review is in) | [Receipts](/docs/economics/receipts) |
+| **Trace** | Append-only record of every step of a run; the source for the Ennead tape | [Trace](/docs/economics/trace) |
+| **Usage / cost** | Model charges and allocations attributed to a decision | [Costs](/docs/economics/costs) |
+
+## Platform
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **Tenant** | The isolation unit. Every private table is under RLS via `storage::tx::scoped(pool, tenant)` | [Tenancy](/docs/concepts/tenancy) |
+| **Service token** | Bearer token for `/internal/v1`, held by the research worker | [Authentication](/docs/api/authentication) |
+| **Setup token** | One-use token behind `/setup?token=...` for the first sign-in | [Authentication](/docs/api/authentication) |
+| **Determinism** | Pure crates take time as a parameter; two seed-42 replays give identical economic events | [Determinism](/docs/concepts/determinism) |
+| **Fixture session** | Deterministic market session; bar *i* is `2026-11-20T15:00:00Z` plus *i* minutes | [Fixtures and replay](/docs/operations/fixtures-and-replay) |
+| **Ennead** | The UI and its design system | [UI](/docs/ui) |
+
+## Live trading
+
+| Term | Meaning | Read more |
+|---|---|---|
+| **Operator flag** | `DESK_LIVE_TRADING=enabled`, required on the API and the worker; default off | [Enabling](/docs/live-trading/enabling) |
+| **Live-access steps** | Five steps completed by the user, ending with typing GO LIVE | [Live-access steps](/docs/live-trading/live-access-steps) |
+| **Live authority** | The time-limited grant that live orders require; it can expire or be revoked | [Revocation and expiry](/docs/live-trading/revocation-and-expiry) |
+| **`LIVE_DISABLED`** | The failing-closed gate and API 403. Any missing or unreadable condition produces it | [Failure modes](/docs/live-trading/failure-modes) |
+
+Alpaca live has never been exercised against the real service, and Robinhood live is refused.
+
+## Fixed values
+
+| Value | ID |
+|---|---|
+| Seed tenant | `00000000-0000-4000-8000-000000000001` |
+| Seed paper account | `00000000-0000-4000-8000-000000000002` (opening cash 25884.60) |
+| Seed user | `00000000-0000-4000-8000-000000000003` |
+| Seed live account (disabled) | `00000000-0000-4000-8000-000000000004` |
+| Seed mandate | `00000000-0000-4000-8000-000000000010` |
+| Seeded run | `R-1042`, run UUID `00000000-0000-4000-8000-000000001042` |
+
+The paper opening cash is a Decimal in the data, not a float. Source: section 0.3 of `docs/superpowers/plans/2026-11-30-agent-trading-desk.md`.

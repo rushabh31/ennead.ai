@@ -1,0 +1,16 @@
+# Postgres MCP (DBHub) for the local desk_dev database, as the read-only role desk_mcp.
+[[sources]]
+id = "desk_dev"
+dsn = "postgres://desk_mcp:dev@127.0.0.1:5432/desk_dev?sslmode=disable"
+lazy = true          # connect on first query only
+query_timeout = 15
+
+[[tools]]
+name = "execute_sql"
+source = "desk_dev"
+readonly = true
+max_rows = 200
+
+[[tools]]
+name = "search_objects"
+source = "desk_dev"

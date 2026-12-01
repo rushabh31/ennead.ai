@@ -1,0 +1,179 @@
+{
+  "$comment": "Numeric test vectors shared by Rust (crates strategy/risk/ledger/domain), Python (gateway usage normaliser) and TypeScript (formatting). Every implementation must load this file in its tests and assert every case.",
+
+  "scoring": {
+    "formula": "score_bp = (lower_bound - lambda * es95) / reserved_capital * 10000, computed in Decimal, rounded half-even to 2 dp. Hard gates: lower_bound > 0, score > 0, model_support, executable quote, capacity_ok, stress_ok, spread_bp <= max_spread_bp. Tie-break: lower es95, lower incremental cost, strategy_version_id asc.",
+    "cases": [
+      { "instrument_id": "SYN:KITE", "strategy_version": "event-continuation@3", "lower_bound": "7.20", "es95": "36.00", "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "8.00", "max_spread_bp": "15", "expect": { "score_bp": "18.00", "state": "Eligible", "rejection_code": null } },
+      { "instrument_id": "SYN:ORLN", "strategy_version": "range-breakout@2", "lower_bound": "4.20", "es95": "30.00", "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "10.00", "max_spread_bp": "15", "expect": { "score_bp": "6.00", "state": "Eligible", "rejection_code": null } },
+      { "instrument_id": "SYN:VLTA", "strategy_version": "trend-following@4", "lower_bound": "2.80", "es95": "32.00", "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "10.00", "max_spread_bp": "15", "expect": { "score_bp": "-2.00", "state": "Skipped", "rejection_code": "SCORE_NOT_POSITIVE" } },
+      { "instrument_id": "SYN:MRDN", "strategy_version": "event-continuation@3", "lower_bound": null, "es95": null, "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "24.00", "max_spread_bp": "15", "expect": { "score_bp": null, "state": "Skipped", "rejection_code": "SPREAD_LIMIT" } },
+      { "instrument_id": "SYN:KITE", "strategy_version": "event-continuation@5", "fixture": "earnings-session-t2", "lower_bound": "7.20", "es95": "36.00", "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "8.00", "max_spread_bp": "15", "expect": { "score_bp": "18.00", "state": "Eligible", "rejection_code": null } },
+      { "instrument_id": "SYN:MRDN", "strategy_version": "event-continuation@5", "fixture": "earnings-session-t2", "lower_bound": null, "es95": null, "lambda": "0.10", "reserved_capital": "2000.00", "spread_bp": "24.00", "max_spread_bp": "15", "expect": { "score_bp": null, "state": "Skipped", "rejection_code": "SPREAD_LIMIT" } }
+    ],
+    "expected_display_order": ["SYN:KITE", "SYN:ORLN", "SYN:VLTA", "SYN:MRDN"],
+    "display_order_rule": "Eligible pairs by score desc; then scored-but-skipped by score desc; then screen-excluded in screen order. Within an instrument, strategies by the same rule (pair_rank).",
+    "expected_selected": { "instrument_id": "SYN:KITE", "strategy_version": "event-continuation@3", "runner_up": { "instrument_id": "SYN:ORLN", "strategy_version": "range-breakout@2", "score_bp": "6.00" } },
+    "expected_selected_t2": { "$comment": "Ennead_8: an earnings-session-t2 run (its pairs name event-continuation@5 with the @3 numbers). Same display order as earnings-session.", "fixture": "earnings-session-t2", "instrument_id": "SYN:KITE", "strategy_version": "event-continuation@5", "runner_up": { "instrument_id": "SYN:ORLN", "strategy_version": "range-breakout@2", "score_bp": "6.00" } },
+    "rejection_codes": ["SPREAD_LIMIT", "SCORE_NOT_POSITIVE", "LOWER_BOUND_NOT_POSITIVE", "NO_MODEL_SUPPORT", "NO_EXECUTABLE_QUOTE", "CAPACITY", "STRESS_LIMIT", "WARMUP", "NOT_IN_UNIVERSE"]
+  },
+
+  "sizing": {
+    "formula": "loss_per_share = entry_limit - stop_trigger + adverse_execution_per_share; loss_max = floor(planned_loss / loss_per_share); cash_max = floor((allocation_available - fee_reserve) / entry_limit); qty = min(cash_max, loss_max, liquidity_cap_qty, exposure_cap_qty, sizing_ceiling) rounded down to lot; reject qty == 0 or stop_trigger >= entry_limit. cash_reservation = qty*entry_limit + fee_reserve. planned_loss_at_stop = qty*loss_per_share. stress_loss = qty*(expected_entry_price - stress_exit_price) + fee_per_execution*expected_executions + expected_model_cost + other_allocated_cost. binding = first of [cash, planned_loss, liquidity, exposure, ceiling] equal to qty.",
+    "cases": [
+      {
+        "name": "worked example (spec ch.5)",
+        "input": { "allocation_available": "2050.00", "fee_reserve": "1.00", "entry_limit": "50.05", "stop_trigger": "49.50", "adverse_execution_per_share": "0.07", "planned_loss": "25.00", "liquidity_cap_qty": 120, "exposure_cap_qty": 100, "sizing_ceiling_qty": 500, "lot_size": 1, "stress_exit_price": "48.90", "expected_entry_price": "50.03", "fee_per_execution": "0.10", "expected_executions": 4, "expected_model_cost": "0.84", "other_allocated_cost": "0.16" },
+        "expect": { "quantity": 40, "loss_per_share": "0.62", "cash_max": 40, "loss_max": 40, "binding": "cash", "cash_reservation": "2003.00", "planned_loss_at_stop": "24.80", "stress_loss": "46.60" }
+      },
+      {
+        "name": "stop above entry is rejected",
+        "input": { "allocation_available": "2050.00", "fee_reserve": "1.00", "entry_limit": "50.05", "stop_trigger": "50.10", "adverse_execution_per_share": "0.07", "planned_loss": "25.00", "liquidity_cap_qty": 120, "exposure_cap_qty": 100, "sizing_ceiling_qty": 500, "lot_size": 1, "stress_exit_price": "48.90", "expected_entry_price": "50.03", "fee_per_execution": "0.10", "expected_executions": 4, "expected_model_cost": "0.84", "other_allocated_cost": "0.16" },
+        "expect": { "error": "INVALID_STOP" }
+      },
+      {
+        "name": "zero size is rejected",
+        "input": { "allocation_available": "40.00", "fee_reserve": "1.00", "entry_limit": "50.05", "stop_trigger": "49.50", "adverse_execution_per_share": "0.07", "planned_loss": "25.00", "liquidity_cap_qty": 120, "exposure_cap_qty": 100, "sizing_ceiling_qty": 500, "lot_size": 1, "stress_exit_price": "48.90", "expected_entry_price": "50.03", "fee_per_execution": "0.10", "expected_executions": 4, "expected_model_cost": "0.84", "other_allocated_cost": "0.16" },
+        "expect": { "error": "ZERO_SIZE" }
+      }
+    ]
+  },
+
+  "gates": {
+    "$comment": "risk::evaluate_gates checks in THIS order and returns the first failure. Messages are the prototype strings verbatim (shown in the review dialog notice, toasts and abstain events). {reservation} formats like '$2,003'.",
+    "order": ["MANDATE_PAUSED", "RESEARCH_ONLY", "STRATEGY_NOT_APPROVED", "INSUFFICIENT_CAPITAL", "LOSS_LIMIT", "MODEL_BUDGET", "OUTSTANDING_ORDER", "AUTHORITY_EXPIRED", "TRADING_WINDOW", "QUOTE_STALE", "ORDER_TYPE_NOT_ALLOWED", "DAILY_LOSS_LATCHED", "DRAWDOWN_LIMIT", "LOSS_COOLDOWN", "MAX_ACTIVE_POSITIONS", "MAX_ORDERS_PER_DAY", "EXPOSURE_LIMIT", "OVERNIGHT_EXPOSURE", "SLIPPAGE_LIMIT", "PARTICIPATION_LIMIT"],
+    "messages": {
+      "MANDATE_PAUSED": "Mandate is paused.",
+      "RESEARCH_ONLY": "Research-only mandate.",
+      "STRATEGY_NOT_APPROVED": "Strategy outside the approved mandate.",
+      "INSUFFICIENT_CAPITAL": "Insufficient capital to reserve {reservation}.",
+      "LOSS_LIMIT": "Proposed exposure exceeds a loss limit.",
+      "MODEL_BUDGET": "Fixture cost exceeds mandate model budget.",
+      "OUTSTANDING_ORDER": "This mandate has an outstanding order.",
+      "SPREAD_LIMIT": "Spread exceeds the 15 bp ceiling.",
+      "ACCOUNT_PAUSED": "Account is paused. New exposure is blocked.",
+      "LIVE_DISABLED": "Live trading is turned off by the operator. Nothing can be sent to a live broker.",
+      "AUTHORITY_EXPIRED": "Mandate authority has expired.",
+      "TRADING_WINDOW": "Outside the mandate trading window.",
+      "QUOTE_STALE": "Quote is older than the mandate allows.",
+      "ORDER_TYPE_NOT_ALLOWED": "Order type is not allowed by the mandate.",
+      "DAILY_LOSS_LATCHED": "Daily loss limit reached. New entries are blocked until reset.",
+      "DRAWDOWN_LIMIT": "Drawdown limit reached. New entries are blocked.",
+      "LOSS_COOLDOWN": "Cooling down after consecutive losses.",
+      "MAX_ACTIVE_POSITIONS": "Maximum active positions reached.",
+      "MAX_ORDERS_PER_DAY": "Daily order limit reached.",
+      "EXPOSURE_LIMIT": "Proposed exposure exceeds a portfolio limit.",
+      "OVERNIGHT_EXPOSURE": "Position would be held overnight.",
+      "SLIPPAGE_LIMIT": "Expected slippage exceeds the mandate limit.",
+      "PARTICIPATION_LIMIT": "Order size exceeds the participation limit."
+    },
+    "rules": {
+      "INSUFFICIENT_CAPITAL": "mandate.capital < cash_reservation OR account.available < cash_reservation",
+      "LOSS_LIMIT": "mandate.planned_loss < planned_loss_at_stop OR mandate.stress_limit < stress_loss OR mandate.daily_loss < planned_loss_at_stop",
+      "MODEL_BUDGET": "mandate.daily_model_budget < expected_model_cost",
+      "OUTSTANDING_ORDER": "another run of the same mandate is in status Accepted | Partial fill | Open | Exiting",
+      "SPREAD_LIMIT": "message uses the mandate's max_spread_bp (default 15)",
+      "AUTHORITY_EXPIRED": "policy.authority_expires_at is set and the evaluation time is at or after it.",
+      "TRADING_WINDOW": "The evaluation time in America/New_York falls outside policy.trading_window start_et..end_et.",
+      "QUOTE_STALE": "The quote age exceeds policy.max_quote_age_ms.",
+      "ORDER_TYPE_NOT_ALLOWED": "An order type the proposal needs is not in policy.allowed_order_types.",
+      "DAILY_LOSS_LATCHED": "The mandate's daily-loss latch is set (realized plus marked loss reached daily_loss and the loss_reset boundary has not passed).",
+      "DRAWDOWN_LIMIT": "Drawdown from the flow-adjusted high-water mark has reached policy.drawdown_limit.",
+      "LOSS_COOLDOWN": "Consecutive losing trades reached policy.consecutive_loss_cooldown and the cooldown is active.",
+      "MAX_ACTIVE_POSITIONS": "Open plus pending positions of the mandate would exceed policy.max_active_positions.",
+      "MAX_ORDERS_PER_DAY": "Entry orders already sent this session reached policy.max_orders_per_day.",
+      "EXPOSURE_LIMIT": "Worst-case pending plus filled exposure would exceed max_gross_exposure, max_issuer_concentration_pct or leverage_cap.",
+      "OVERNIGHT_EXPOSURE": "policy.overnight_exposure is false and the position's exit would not occur within the session.",
+      "SLIPPAGE_LIMIT": "Expected slippage in basis points exceeds policy.max_slippage_bp.",
+      "PARTICIPATION_LIMIT": "Order quantity exceeds policy.max_participation_pct of the reference volume."
+    },
+    "cases": [
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": null },
+      { "mandate": { "paused": true, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Mandate is paused." },
+      { "mandate": { "paused": false, "authority": "research_only", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Research-only mandate." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["range-breakout@2"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Strategy outside the approved mandate." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2000", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Insufficient capital to reserve $2,003." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "24", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Proposed exposure exceeds a loss limit." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "46", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": false, "expect": "Proposed exposure exceeds a loss limit." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "0.5" }, "account_available": "25884.60", "outstanding": false, "expect": "Fixture cost exceeds mandate model budget." },
+      { "mandate": { "paused": false, "authority": "review", "strategies": ["event-continuation@3"], "capital": "2050", "planned_loss": "25", "stress_limit": "55", "daily_loss": "100", "daily_model_budget": "3" }, "account_available": "25884.60", "outstanding": true, "expect": "This mandate has an outstanding order." }
+    ],
+    "proposal_context": { "cash_reservation": "2003.00", "planned_loss_at_stop": "24.80", "stress_loss": "46.60", "expected_model_cost": "0.84", "strategy": "event-continuation@3" }
+  },
+
+  "usage_cost": {
+    "$comment": "Spec ch.11 budget example. Buckets are mutually exclusive: uncached input, cached read, cache write, output (reasoning is a SUBSET of output for this provider contract and is not billed again).",
+    "tariff": { "price_table_version": "example-2026-11", "uncached_input_per_million": "2", "cached_input_per_million": "0.50", "cache_write_per_million": "0", "output_per_million": "8" },
+    "raw": { "input_tokens": 5000, "cached_input_tokens": 1000, "output_tokens": 900, "reasoning_tokens": 300, "reasoning_billing": "subset" },
+    "normalized": { "uncached_input": 4000, "cached_input": 1000, "cache_write": 0, "output": 900, "reasoning_subset": 300 },
+    "expect_cost": "0.0157",
+    "expect_lines": { "uncached_input": "0.0080", "cached_input": "0.0005", "output": "0.0072" },
+    "pending_rule": "An attempt whose usage is missing has finality 'pending' and shows 'Pending' or an estimated range; it is never rendered as $0.00."
+  },
+
+  "allocation": {
+    "$comment": "ledger::allocate(pool_total, weights): weights must sum to exactly 1; each share = round_half_even(pool_total*weight, 2) except the remainder (pool_total - sum of others) goes to the beneficiary with the largest weight (ties: lowest beneficiary id).",
+    "cases": [
+      { "pool_total": "0.12", "weights": { "d1": "1" }, "expect": { "d1": "0.12" } },
+      { "pool_total": "0.10", "weights": { "d1": "0.3333333333", "d2": "0.3333333333", "d3": "0.3333333334" }, "expect": { "d1": "0.03", "d2": "0.03", "d3": "0.04" } },
+      { "pool_total": "0.12", "weights": { "d1": "0.5", "d2": "0.4" }, "expect": { "error": "WEIGHTS_NOT_ONE" } }
+    ]
+  },
+
+  "canonical_digest": {
+    "algorithm": "canonical = JSON with object keys sorted by Unicode code point (recursively), no insignificant whitespace, strings UTF-8 not \\u-escaped (except control chars), integers as JSON numbers, decimals ALWAYS as strings; digest = 'sha256:' + lowercase hex(sha256(canonical bytes)). Rust: serde_json::Value (default BTreeMap map, no preserve_order feature) + serde_json::to_string. Python: json.dumps(obj, sort_keys=True, separators=(',',':'), ensure_ascii=False).",
+    "cases": [
+      { "input": { "b": "2", "a": 1 }, "canonical": "{\"a\":1,\"b\":\"2\"}", "digest": "sha256:f5906d3905fc68a011de64a969e5dc13e3e32a74bfee234fcf8ecd897a5caaca" },
+      { "input": { "z": [3, 1, { "y": "é", "x": null }], "a": true }, "canonical": "{\"a\":true,\"z\":[3,1,{\"x\":null,\"y\":\"é\"}]}", "digest": "sha256:a1efc358628932892abe25ba4f0872f9f3d036e67d465e668b5d8abe7e270ea0" },
+      { "input": { "amount": "2003.00", "qty": 40, "nested": { "k2": "v", "k1": "50.05" } }, "canonical": "{\"amount\":\"2003.00\",\"nested\":{\"k1\":\"50.05\",\"k2\":\"v\"},\"qty\":40}", "digest": "sha256:ed1909ea70f3a04aafbc09f0ba7f61c3fdb4ccd49a703768ff77652c3cb37a24" }
+    ],
+    "proposal_case": {
+      "input": { "schema_version": 1, "run_id": "00000000-0000-4000-8000-000000001042", "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper", "mandate_id": "00000000-0000-4000-8000-000000000010", "mandate_revision": 1, "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "instrument_id": "SYN:KITE", "symbol": "KITE", "side": "buy", "order_type": "limit", "quantity": 40, "limit_price": "50.05", "stop_trigger": "49.50", "fee_reserve": "1.00", "cash_reservation": "2003.00", "planned_loss": "24.80", "stress_exit_price": "48.90", "stress_loss": "46.60", "expected_model_cost": "0.84", "currency": "USD", "strategy_version": "event-continuation@3", "strategy_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "snapshot_id": "snapshot:earnings-session-v1:20261120T151000Z", "snapshot_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "score_bp": "18.00", "runner_up": { "strategy_version": "range-breakout@2", "instrument_id": "SYN:ORLN", "score_bp": "6.00" }, "evidence_refs": ["E-14@1"], "decided_at": "2026-11-20T15:10:00Z", "expires_at": "2026-11-20T15:11:00Z", "exit_policy": { "protective_stop": { "trigger": "49.50", "order_type": "stop", "native_required": true }, "scale_out": { "trigger_close_gte": "50.75", "quantity": 25 }, "trailing_exit": { "after_scale_out": true, "trigger_close_lte": "50.60" }, "review_after_entry_bars": 2, "time_stop_bar": 23 }, "variant": "full_team" },
+      "digest": "sha256:11c08aa0d07ba43d250988dd4ae4dbb397ce61c40c50ddf0ca824013a62c55f9"
+    },
+    "decimal_rendering": "Proposal/receipt money fields: exactly 2 dp (rust_decimal round_dp_with_strategy(2, MidpointNearestEven) then format!(\"{:.2}\")); score_bp: 2 dp; prices: 2 dp; quantities: integers."
+  },
+
+  "decimal_parsing": {
+    "accept": [["2003.00", "2003.00"], ["0.1", "0.1"], ["-27.80", "-27.80"], ["50.05000000", "50.05000000"]],
+    "reject": ["1e3", "NaN", "Infinity", "", " 1.0", "1.000000001", "+1", "01.5", "1,000.00"],
+    "currency_reject": ["usd", "EUR", "US"],
+    "$note": "domain::Decimal parsing for wire values. EUR is rejected only because only USD is enabled."
+  },
+
+  "equity_history": {
+    "$comment": "GET /v1/accounts/{a}/equity-history is the ledger, one point per day: opening cash + cash postings up to that day + open lots at the newest mark known by then (unit cost without a mark), ending on the later of the synthetic session date 2026-11-20 and the newest journal. n = {1W:7, 1M:30, 3M:65}. Values rendered with 6 dp. illustrative=false. 'traded' is two fills owned by no run, so the open lot is carried at cost: buy 10 @ 50 fee 0.10 gives cash 25884.60 - 500.10 = 25384.50 plus lot 500.00 = 25884.50; sell 10 @ 55 fee 0.10 gives cash 25384.50 + 549.90 = 25934.40 and no lot.",
+    "opening_cash": "25884.60",
+    "fresh": [
+      { "range": "1W", "n": 7, "point": "25884.600000", "end": "25884.60", "axis_labels": ["Nov 14", "Nov 17", "Nov 20"] },
+      { "range": "1M", "n": 30, "point": "25884.600000", "end": "25884.60", "axis_labels": ["Oct 22", "Nov 05", "Nov 20"] },
+      { "range": "3M", "n": 65, "point": "25884.600000", "end": "25884.60", "axis_labels": ["Sep 17", "Oct 19", "Nov 20"] }
+    ],
+    "traded": {
+      "range": "1W",
+      "fills": [
+        { "execution_id": "H1", "instrument_id": "SYN:KITE", "side": "buy", "quantity": 10, "price": "50.00", "fee": "0.10", "at": "2026-11-16T15:00:00Z" },
+        { "execution_id": "H2", "instrument_id": "SYN:KITE", "side": "sell", "quantity": 10, "price": "55.00", "fee": "0.10", "at": "2026-11-18T15:00:00Z" }
+      ],
+      "points": ["25884.600000", "25884.600000", "25884.500000", "25884.500000", "25934.400000", "25934.400000", "25934.400000"],
+      "end": "25934.40",
+      "axis_labels": ["Nov 14", "Nov 17", "Nov 20"]
+    },
+    "traded_anchor": {
+      "$comment": "The 'traded' case with ?anchor=2 (Ennead pinned comparison; the UI never subtracts money). dates[i] is the calendar day of points[i]. changes[i] = points[i] - points[i-1] with changes[0] = points[0] - opening_cash, 2 dp half-even. anchor.change = end - points[anchor.index], anchor.change_pct = anchor.change / points[anchor.index] * 100, both 2 dp half-even.",
+      "range": "1W",
+      "dates": ["2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"],
+      "changes": ["0.00", "0.00", "-0.10", "0.00", "49.90", "0.00", "0.00"],
+      "anchor": { "index": 2, "date": "2026-11-16", "change": "49.90", "change_pct": "0.19" }
+    }
+  },
+
+  "evaluation": {
+    "$comment": "POST /v1/strategy-versions/event-continuation@3/evaluations runs three variants on identical triggers in an isolated evaluation account (auto paper authority, instant pace). Earnings values reproduce the prototype. Wide-spread values follow the spec (empty shortlist => no model call) and DIFFER from the prototype's illustrative -$0.16/-$0.84 (design doc conflict C-07).",
+    "cases": [
+      { "dataset": "Earnings session", "expect": [ { "variant": "baseline", "label": "Baseline", "net_result": "27.24", "trade_count": 1, "model_cost": "0.00" }, { "variant": "news_analyst", "label": "News analyst", "net_result": "27.08", "trade_count": 1, "model_cost": "0.16" }, { "variant": "full_team", "label": "Full team", "net_result": "26.40", "trade_count": 1, "model_cost": "0.84" } ] },
+      { "dataset": "Wide-spread session", "expect": [ { "variant": "baseline", "label": "Baseline", "net_result": "0.00", "trade_count": 0, "model_cost": "0.00" }, { "variant": "news_analyst", "label": "News analyst", "net_result": "0.00", "trade_count": 0, "model_cost": "0.00" }, { "variant": "full_team", "label": "Full team", "net_result": "0.00", "trade_count": 0, "model_cost": "0.00" } ] }
+    ],
+    "variant_cost_rules": "baseline: no model roles, other_allocated 0.16 per trade. news_analyst: coordinator+news_analyst direct (0.04+0.12), no shared allocation, other 0.16. full_team: nine roles direct 0.72 + shared allocation 0.12 + other 0.16."
+  }
+}

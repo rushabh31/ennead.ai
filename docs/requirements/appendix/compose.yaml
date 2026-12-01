@@ -1,0 +1,73 @@
+name: research-desk
+# Reference topology. Release engineering supplies real digest-pinned images,
+# deskctl-generated secret files, signed fixtures and the application binaries.
+x-desk: &desk
+  image: ${DESK_IMAGE:?set signed Rust release image by digest}
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  restart: unless-stopped
+services:
+  postgres:
+    image: ${PG_IMAGE:?set tested PostgreSQL image by digest}
+    environment:
+      POSTGRES_DB: desk
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin
+    secrets: [db_admin]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [book]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres -d desk"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *desk
+    command: [migrate, --bootstrap-roles]
+    restart: "no"
+    environment: {DESK_DB_HOST: postgres, DESK_DB_NAME: desk}
+    secrets: [db_admin, db_api, db_worker, db_research]
+    networks: [book]
+    depends_on: {postgres: {condition: service_healthy}}
+  api:
+    <<: *desk
+    command: [serve, --listen, "0.0.0.0:8080"]
+    environment: {DESK_DB_HOST: postgres, DESK_DB_NAME: desk, DESK_MODE: paper}
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [book, front]
+    secrets: [db_api]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    healthcheck:
+      test: [CMD, deskctl, health, --local]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+  account-worker:
+    <<: *desk
+    command: [worker, --gateway, simulator]
+    environment: {DESK_DB_HOST: postgres, DESK_DB_NAME: desk, DESK_MODE: paper}
+    volumes: [evidence:/var/lib/desk/evidence]
+    networks: [book]
+    secrets: [db_worker]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+  research:
+    <<: *desk
+    image: ${RESEARCH_IMAGE:?set signed research image by digest}
+    command: [research-worker, --provider, fixture]
+    environment: {DESK_DB_HOST: postgres, DESK_DB_NAME: desk, DESK_MODE: paper}
+    volumes: [evidence:/var/lib/desk/evidence]
+    networks: [book]
+    secrets: [db_research]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+networks:
+  book: {internal: true}
+  front: {}
+volumes:
+  pgdata: {}
+  evidence: {}
+secrets:
+  db_admin: {file: ./secrets/db_admin}
+  db_api: {file: ./secrets/db_api}
+  db_worker: {file: ./secrets/db_worker}
+  db_research: {file: ./secrets/db_research}

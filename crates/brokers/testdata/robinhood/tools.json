@@ -1,0 +1,11 @@
+{
+  "$comment": "PLACEHOLDER tool names and schemas, invented for the mock MCP server. They are NOT Robinhood's real tools; real onboarding requires Robinhood confirmation.",
+  "tools": [
+    { "name": "get_account", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" } }, "required": ["account_id"], "additionalProperties": false } },
+    { "name": "get_positions", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" } }, "required": ["account_id"], "additionalProperties": false } },
+    { "name": "list_orders", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" } }, "required": ["account_id"], "additionalProperties": false } },
+    { "name": "get_order", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" }, "order_id": { "type": "string" } }, "required": ["account_id", "order_id"], "additionalProperties": false } },
+    { "name": "place_order", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" }, "client_order_id": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string", "enum": ["buy", "sell"] }, "quantity": { "type": "string" }, "order_type": { "type": "string", "enum": ["market", "limit"] }, "limit_price": { "type": ["string", "null"] }, "time_in_force": { "type": "string" } }, "required": ["account_id", "client_order_id", "symbol", "side", "quantity", "order_type", "time_in_force"], "additionalProperties": false } },
+    { "name": "cancel_order", "inputSchema": { "type": "object", "properties": { "account_id": { "type": "string" }, "order_id": { "type": "string" } }, "required": ["account_id", "order_id"], "additionalProperties": false } }
+  ]
+}

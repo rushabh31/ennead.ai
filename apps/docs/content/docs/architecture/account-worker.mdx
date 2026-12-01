@@ -1,0 +1,146 @@
+---
+title: "account-worker"
+description: "The single writer of an account, module by module: writer lease, session driver, dispatch, booking, supervisor, reconciler, feed and ingest."
+---
+
+`services/account-worker` is the only process that moves an account forward after approval. It connects as the `desk_worker` role, holds a writer lease per account, drives run clocks, sends commands to the venue, books what the venue reports, supervises open positions and reconciles with the venue. `deskctl worker` starts it (`account_worker::run(cfg, shutdown)`); the crate is also linked into `desk-api` for the operator reconcile and egress calls.
+
+```text
+ account_worker::run
+   start()              start checks (gateway allowlist, binding, live venue read)
+   run_worker()         the loop, one task, the process is the only writer
+     pass()             every 50 ms when idle
+       per tenant:  leased_accounts -> take()        lease takeover + recovery
+                    account_work_in  -> take() -> reconcile_if_due()
+                                        -> driver::step()  per run
+                                        -> dispatch::drain()
+       poll_feed()      shared broker trade-update stream (Alpaca)
+     renew_leases()     every 10 s
+     mark_in_flight_unknown()   on shutdown
+```
+
+## Configuration
+
+`WorkerConfig::from_env_for(gateway)` in `lib.rs`. The `--gateway` flag overrides `DESK_GATEWAY`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_GATEWAY` | `simulator` | `simulator`, `alpaca-paper`, `robinhood-mcp` (only with `DESK_READ_ONLY=1`), or `alpaca-live` |
+| `DESK_LIVE_TRADING` | off | exactly `enabled` allows the `alpaca-live` gateway to start |
+| `DESK_READ_ONLY` | off | `1` marks a read-only worker; `alpaca-live` refuses it |
+| `DESK_WORKER_ID` | `worker-<random uuid>` | the lease owner id. A restart under the same id takes over at once; a random id waits for the predecessor's lease to lapse (up to 30 s) |
+| `DESK_DATABASE_URL` or `DESK_DB_HOST` / `DESK_DB_NAME` / `DESK_DB_USER` | | connection; password from the `db_worker` secret |
+| `DESK_SIM_STATE_DIR` | `var/sim` | one simulator state file per run, `<run_id>.json` |
+| `DESK_FIXTURES_DIR`, `DESK_STRATEGIES_DIR` | `fixtures`, `strategies` | reference data |
+| `DESK_RECONCILE_SECS` | 30 | periodic venue sweep interval |
+| `DESK_DECISION_DEADLINE_SECS` | 345 | how long a run may wait at the decision barrier (45 s research envelope plus 300 s start grace) |
+| `DESK_SIM_FAULTS` | none | comma list of simulator fault flags (for example `drop_ack_once`, `reject_stop_after_partial`), plus `late_fee_after_close=<usd>` and `disconnect_at_bar=<bar>` |
+| `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE`, `DESK_ALPACA_SYMBOL_MAP` | secret files, empty map | Alpaca paper credentials and desk-to-venue symbol map |
+| `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE`, `DESK_ALPACA_LIVE_SYMBOL_MAP` | | Alpaca live credentials; the live key id must differ from the paper key id |
+
+The Alpaca hosts are constants in `lib.rs` (`PAPER_API`, `PAPER_STREAM`, `LIVE_API`, `LIVE_STREAM`); no variable can point the worker at another host. This allowlist is "layer 4" of the live-disable defence.
+
+<Callout type="warn" title="Live trading is gated and unproven">
+
+The `alpaca-live` gateway starts only with `DESK_LIVE_TRADING=enabled`, the live key files and without `DESK_READ_ONLY=1`. Starting it says nothing about whether an order may go out: every live command passes the live gate again at send time (see Dispatch below). Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service.
+
+</Callout>
+
+## `lease.rs`: writer lease and epoch
+
+`desk.account.writer_epoch` is the fencing token; `desk.account_writer_lease` holds the owner and expiry (30 seconds, `LEASE_SECS` in `crates/storage/src/lease.rs`). The functions in `services/account-worker/src/lease.rs` delegate to `storage::lease`:
+
+| Function | Behaviour |
+|---|---|
+| `try_acquire` | Locks the account row `FOR UPDATE`, then returns `Busy { owner, expires_at }` if another owner holds an unexpired lease. Otherwise bumps `writer_epoch`, upserts the lease row (owner, expiry, gateway) and returns `Acquired(epoch)`. |
+| `acquire` | Same, but a busy lease is `StorageError::Conflict("writer lease busy")` |
+| `renew` | Extends the lease only if `writer_epoch` and `owner_id` still match; otherwise `StorageError::Fenced` |
+| `storage::lease::check(tx, account, epoch)` | Locks the account row and fails `Fenced` unless `epoch` is current. Every claim, booking and outcome transaction calls it |
+| `storage::lease::verify` | `check` in its own transaction; the driver calls it before moving a clock |
+
+A replaced writer is fenced: it cannot claim an outbox row, record an outcome, book a fill, move a clock or save a simulator state. The worker treats `Fenced` as "drop this account": `forsake` removes it from the schedule and `release` reopens cached simulators, and the process carries on with other accounts. Renewal runs every 10 seconds, a third of the lease, so two renewals may fail before the lease lapses (`renew_leases`, `RENEW_EVERY`).
+
+### Takeover and recovery (`ensure_account`)
+
+After a takeover, and before anything new is sent:
+
+1. For Alpaca live, `admit_live_venue` reads `GET /v2/account` and `GET /v2/account/configurations` with the live keys and judges them against the account GO LIVE read. Keys that reach another account are a mismatch and are never served. A venue that is not ACTIVE, is unreadable, or allows shorts opens a live venue break and blocks new exposure, but an account with exposure is still served so its stops, exits and fills go on.
+2. `storage::dispatch::abandon_in_flight(pool, tenant, account, epoch - 1)` turns every attempt the previous epoch left in flight into unknown.
+3. `reconcile::venue` reads the venue, books missed fills, looks up unresolved orders and compares cash and positions.
+
+If recovery fails the account is not marked held, so the next pass starts over. A failed takeover is not retried on every pass: `takeover_backoff` waits the venue's own throttling wait when it gave one, else `TAKEOVER_BACKOFF`.
+
+## `driver.rs`: session driver
+
+`step(ctx, tenant, run, tick_from)` processes the run's current bar to quiescence and reports `Done`, `Waiting` or `Ready(delay)`. Order within one bar of a fixture run (`held_step`):
+
+1. Verify the lease epoch (a fenced writer stops before it moves the clock).
+2. If `tick_from` is the bar this worker processed last, `storage::clock::advance_if` moves the clock one bar, refused unless the clock is still there.
+3. `gateway::adapter_for`: open the persisted simulator for the run and `advance_to(bar)`, then `booking::apply_events` books its reports (T3 for each).
+4. `dispatch::drain`: send everything claimable.
+5. `supervisor::run`: exit rules and protection, each followed by dispatch.
+6. `settle::unfilled` and `storage::clock::settle_bar`, then `settle::deadline`.
+
+The delay before the next bar follows `PaceMode`: zero for `Instant`, zero for `Seed` while `bar < 10`, otherwise `pace_ms / speed`. A run is `Waiting` when paused, at the last bar, or held at a barrier (`storage::clock::held`): the clock cannot pass bar 9 until the run has a decision or an abstention, and it is held at bar 10 while awaiting approval. Ticking only from the bar this worker processed is a determinism rule: if T1 moved the clock to the approval resume bar, that bar is still processed before the clock leaves it, so seed-42 replays do not depend on step ordering.
+
+A **Market run** (no fixture) uses `market_step`: the bar is the minute of the regular session at the worker's wall clock (`storage::clock::market_tick`), polled every second (`MARKET_POLL`). It always trades through a shared venue adapter, never the simulator.
+
+## `dispatch.rs`: T2 gateway loop
+
+`drain(ctx, tenant, account)` claims commands with `storage::dispatch::claim_next_skipping` (up to `MAX_COMMANDS` per drain, skipping commands refused locally in the last `LOCAL_RETRY` window), runs `execute` on each, and stops on shutdown. `execute` is:
+
+```text
+ preflight()
+   gateway of the claimed row == this worker's gateway?        else local:gateway_unavailable
+   run present?                                                else local:no_session
+   alpaca-live: live_refusal() -> storage::live_access::check_send_intent   (fresh read, never cached)
+        + for an entry, the binding still names the verified venue account
+   Market entry: fresh market data, then quote still inside what was decided
+   storage::dispatch::recheck()    revoked / paused / expired intent / egress off
+ send()      adapter.submit | cancel | replace, under a DEADLINE timeout (timeout = Unknown)
+ storage::dispatch::record_outcome()
+```
+
+- A command refused before it can reach a venue gets a `local:*` status (`local:live_disabled`, `local:preflight`, ...) via `refuse_locally`; its row stays claimable and the process just waits.
+- `is_new_risk(event_type, kind, side)` separates entries (new risk) from cancels, protective orders, exits and flattens. Only new risk is held back by stale data, a moved quote or the live entry gate; protective and exit commands are never held back by stale data.
+- After a cancel, fills are read and booked before the reservation is released, because a cancel can race fills.
+- An outcome of `Unknown` (timeout, lost response) is never resent without a venue lookup (`resend_allowed`, `settle_now`).
+
+The live gate is read fresh for every command and `LiveAction` decides what is being asked (entry, or reducing and protecting actions). Any missing or unreadable condition is `LIVE_DISABLED`.
+
+## `booking.rs`: venue reports into the books
+
+- `apply_events` books a simulator's reports in order. Order status reports are not applied here: command responses and lookups are authoritative for order state.
+- `sync_fills` and `sync_shared` list every execution and fee correction a shared broker account reports (cursor kept by `storage::booking::fill_cursor` and `save_fill_cursor`), including external executions, and call `storage::booking::book_execution_fenced` (T3). Fills are dated by their own run's clock.
+- One fill that cannot be booked opens a critical break and does not hold up the others. A listing the adapter cannot read (schema drift) opens one too, without failing the sync, so recovery and the protection of open positions continue.
+- While the venue binding is ambiguous, a critical break stays open and only the account's own orders are booked.
+- `book_correction` books broker fee corrections and reverses a cancelled fee exactly once.
+
+## `supervisor.rs`: position supervision
+
+The deterministic lane for open positions: exit rules and protective orders, each followed by dispatch, for up to a few rounds until nothing more follows. It calls `storage::positions::supervise_fenced` for fixture runs and `supervise_market_fenced` for Market runs (`run_close` reads the close of the last real closed bar). Market supervision also cancels an entry past its intent expiry, enforces the time stop on the wall clock and flattens a held position before the close. On a live account whose authority has expired but which nothing has re-locked yet, `withdraw_if_expired` queues cancels of its working entries (`storage::live_access::withdraw_expired_entries`). A fenced account is dropped and `Fenced` is passed on. See [Supervisor](/docs/trading/supervisor).
+
+## `reconcile.rs`: sweeps and egress
+
+`reconcile::venue` is the full sweep: read every session's venue, book missed fills, look up unresolved orders (`storage::dispatch::unresolved` and `apply_lookup`), compare cash and positions (`storage::reconcile::compare_venue`), then check the local books. A shared broker account is compared once; each simulated session is its own venue account. `reconcile_if_due` runs it every `DESK_RECONCILE_SECS`. `sweep` and `set_egress` are also the entry points used by the API admin routes (operator reconcile, and confirming egress after a restore). See [Reconciliation](/docs/trading/reconciliation).
+
+## `feed.rs`: trade-update stream
+
+For a shared broker account (Alpaca paper or live) the worker subscribes to the venue's trade-update stream and applies fills and venue-side order changes as they happen, booking them for the account the stream was opened for. A failed event is recovered by the next periodic sweep, which covers whatever the stream misses. A stream refused or ended is retried after a wait.
+
+## `ingest.rs`: market-data ingest
+
+`poll_once` reads one connection's universe, fetches latest quotes and trades, recent one-minute bars (only closed ones are stored), the venue calendar (when due) and news since the last stored item, and writes them idempotently. A feed that fails is recorded in `market_feed_status` and retried on the next poll while the others carry on. Entries never trust that status: staleness is computed from venue timestamps when read, so a stopped loop blocks entries by itself. Only `RunSource::Market` sources are accepted: fixture data never enters these tables. See [Market data](/docs/trading/market-data).
+
+## `settle.rs`: runs that can no longer trade
+
+- `unfilled`: an entry that ended with zero fills abstains the run with `EXPIRED`, `REJECTED` or `CANCELED`.
+- `deadline`: a run held at the decision barrier longer than `DESK_DECISION_DEADLINE_SECS` (wall clock, from the `run.created` event's `recorded_at`) abstains with `DEADLINE`, unless the account's agent-timeout guard is switched off. A lost research job or a failed baseline submit cannot leave a run stuck.
+
+## `gateway.rs`: adapters
+
+`adapter_for` returns the configured shared adapter for non-simulator gateways. For `Simulator` it verifies the lease epoch, opens one persisted `SimulatorAdapter` per fixture run (state file `<sim_state_dir>/<run_id>.json`, seed from `workflow_run.seed`) and advances it to the run's bar. `Unavailable` stands in where no shared venue exists (per-run simulators, the read-only MCP gateway) and rejects every command. A worker serves only the accounts whose orders route to its own gateway; a read-only Robinhood worker never takes (and so never fences) an account routed elsewhere.
+
+## Shutdown
+
+On SIGTERM the worker stops claiming, cancels the in-flight call, and `mark_in_flight_unknown` records any attempt it still had in flight as unknown. The next writer's recovery resolves those by lookup. See [Failure modes](/docs/live-trading/failure-modes) for the live consequences.

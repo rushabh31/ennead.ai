@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000e3",
+  "strategy_version_id": "trend-following@4",
+  "name": "Trend following",
+  "semver": "4.0.0",
+  "version": 4,
+  "implementation": "trend_following",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "trend_slope",
+    "volatility"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "slope_lookback_bars": {
+      "value": "5",
+      "min": "2",
+      "max": "20",
+      "unit": "bars"
+    }
+  },
+  "warmup_bars": 5,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "49.50",
+      "order_type": "stop",
+      "native_required": false
+    },
+    "scale_out": {
+      "trigger_close_gte": "50.75",
+      "quantity": 25
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "50.60"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 23
+  },
+  "requires_native_protection": false,
+  "training_window": "synthetic-fixture",
+  "validation_window": "synthetic-fixture",
+  "calibration_artifact": "strategies/trend-following/model.json",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "backtest",
+  "reviewer": "fixture-review",
+  "content_digest": "sha256:154dfec4de5d23c5f3eb69defa208dbbccaaeeca68465fe12ebeff1d52185890",
+  "signature": "unsigned-local"
+}

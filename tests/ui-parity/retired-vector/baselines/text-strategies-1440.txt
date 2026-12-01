@@ -1,0 +1,34 @@
+Strategy library
+
+Compare versioned strategies and their evidence requirements.
+
+S1
+Event continuation
+
+Version 3 · Research fixture
+
+Horizon
+Intraday
+Observed score
+18 bp
+Strategy card
+S2
+Range breakout
+
+Version 2 · Research fixture
+
+Horizon
+Intraday
+Observed score
+6 bp
+Strategy card
+S3
+Trend following
+
+Version 4 · Research fixture
+
+Horizon
+Intraday
+Observed score
+-2 bp
+Strategy card

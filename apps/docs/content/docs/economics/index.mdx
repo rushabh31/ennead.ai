@@ -1,0 +1,80 @@
+---
+title: "Ledger & economics"
+description: "How the desk records money, from a broker fill to a balanced journal, a versioned receipt and an append-only trace."
+---
+
+Every dollar the desk moves or spends ends up in one place: a double-entry journal in PostgreSQL. This section explains how that journal is built, how a fill reaches it exactly once, how the books are summarised into a receipt, and how the trace log ties each of those steps back to a run.
+
+All money in this section is a `Decimal` in Rust and Python and a string on the wire. Nothing here uses `f64`, `float` or a JS `number`. Receipt and proposal money has exactly two decimal places, rounded half-even.
+
+<Callout type="info" title="Where the code lives">
+
+The pure logic is in `crates/ledger` (journal builders, FIFO lot matching, allocation, usage cost, receipt projection, invariant checks). It takes explicit inputs and returns values. The only code that writes SQL for it is `crates/storage` (`ledger.rs`, `booking.rs`, `settlement.rs`, `usage.rs`, `receipts.rs`, `trace.rs`). The account worker (`services/account-worker/src/booking.rs`) feeds it venue reports.
+
+</Callout>
+
+## The pipeline at a glance
+
+```text
+ broker / simulator
+        |  BrokerFill, BrokerFeeCorrection
+        v
+ account-worker/booking.rs        sync_shared, apply_events, book_correction
+        |
+        v
+ storage::booking::book_execution          (T3, one transaction)
+        |-- desk.inbox          dedupe by (consumer, message_key) + payload digest
+        |-- desk.execution      the fill itself
+        |-- ledger::post_execution
+        |       |-- desk.journal_transaction  (source_key UNIQUE)
+        |       |-- desk.posting              (sum = 0 per currency, checked at commit)
+        |       '-- desk.lot / desk.lot_match (FIFO)
+        |-- account / mandate cash columns, reservation consumed
+        |-- ledger::invariants::check_balanced_cash  -> critical break on mismatch
+        '-- desk.trace_event    fill.booked, position.opened, ...
+        |
+        v
+ storage::settlement::settle_receipt      (T4)
+        |-- model_charge / allocation journals
+        |-- ledger::project_receipt  -> desk.receipt_revision (new revision if substance changed)
+        '-- desk.trace_event  receipt.published
+```
+
+## What each page covers
+
+<Cards>
+  <Card title="Ledger" href="/docs/economics/ledger">
+    The chart of accounts, posting sign convention, the balance-per-currency rule, lots, and which tables are append-only.
+  </Card>
+  <Card title="Booking" href="/docs/economics/booking">
+    Exactly-once booking: inbox, `journal_transaction.source_key`, duplicates and conflicts, with a worked example from `accounting.json`.
+  </Card>
+  <Card title="Receipts" href="/docs/economics/receipts">
+    The receipt schema field by field, revisions and adjustments, 2 dp half-even rounding, canonical digest, and how to verify one.
+  </Card>
+  <Card title="Trace" href="/docs/economics/trace">
+    The per-run event log: envelope, gap-free `seq`, idempotent producers, and what each producer appends.
+  </Card>
+  <Card title="Costs" href="/docs/economics/costs">
+    Broker fees and corrections, model usage reservations and attempts, budgets, allocations and billing finality.
+  </Card>
+</Cards>
+
+## Design rules that hold across the section
+
+| Rule | Enforced by |
+|---|---|
+| Each fill is booked once | `journal_transaction.source_key UNIQUE (tenant_id, source_key)` plus `desk.inbox` |
+| Postings balance per currency | Deferred constraint trigger `posting_balanced` in migration `0005` |
+| Ledger and trace tables are never updated | `REVOKE UPDATE` for `desk_api` and `desk_worker` in migration `0006` |
+| Corrections are new rows | Reversal journals, `adjustment` journals and new `receipt_revision` rows |
+| Every private table is tenant scoped | RLS via `storage::tx::scoped(pool, tenant)` |
+| Pure crates never read the wall clock | Time arrives as a parameter (`occurred_at`, `at`) |
+
+See also [invariants](/docs/concepts/invariants), [money and decimals](/docs/concepts/money-and-decimals) and [storage and transactions](/docs/architecture/storage-and-transactions).
+
+<Callout type="warn" title="Live results">
+
+Alpaca live routing is off by default and gated (operator flag `DESK_LIVE_TRADING=enabled` on the API and worker, the five live-access steps and typing GO LIVE, unexpired and unrevoked authority, and an active Alpaca live connection). Robinhood live is refused. The booking and receipt code paths are the same for paper and live, but Alpaca live, and live Target 2, have never been exercised against the real service. Receipts for live runs carry the label `Live receipt · Alpaca live execution · Real money`.
+
+</Callout>

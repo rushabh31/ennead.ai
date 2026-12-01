@@ -1,0 +1,128 @@
+---
+title: "Risk and mandates"
+description: "The mandate fields and policy, and every T1 gate in order with its GateCode, message and the code that evaluates it."
+---
+
+A mandate is the user's standing instruction to the desk: capital, loss ceilings, an approved strategy, an authority level and a policy of mechanical limits. The gates in `crates/risk` are pure functions of a mandate snapshot, the proposal's figures and a few facts the caller supplies. They run inside transaction T1 (see [storage and transactions](/docs/architecture/storage-and-transactions)) when a proposal is approved or auto-authorised.
+
+## Mandate fields
+
+`MandateFields` in `contracts/openapi/desk-api.v1.yaml`; all money values are Decimal strings.
+
+| Field | Meaning |
+|---|---|
+| `name` | 1 to 72 characters |
+| `capital` | The most the mandate may reserve for one entry |
+| `planned_loss` | Loss at the stop a single entry may plan for |
+| `stress_limit` | Ceiling on the stress-scenario loss |
+| `daily_loss` | Session loss ceiling |
+| `daily_model_budget` | Ceiling on model cost |
+| `strategy` | Label: Event continuation, Range breakout or Trend following |
+| `authority` | `review`, `auto_paper` or `research_only` |
+| `policy` | The `MandatePolicy` below |
+
+Cross-field rule (422): `planned_loss <= stress_limit`, `planned_loss <= daily_loss`, `stress_limit <= capital`, all positive. A mandate edit makes a new revision; a run pins its revision and `policy_digest`.
+
+Authority labels in the UI: `review` is "Review every proposal", `auto_paper` is "Automatic paper execution", `research_only` is "Research only". Authority can never be raised by an agent.
+
+### MandatePolicy defaults
+
+`crates/domain/src/policy.rs`, `MandatePolicy::default()`.
+
+| Field | Default | Used by |
+|---|---|---|
+| `max_active_positions` | 1 | `MAX_ACTIVE_POSITIONS` |
+| `allowed_symbols` | KITE, ORLN, VLTA, MRDN | screen |
+| `max_spread_bp` | 15 | screen, scorer |
+| `max_participation_pct` | 5 | `PARTICIPATION_LIMIT` |
+| `max_slippage_bp` | 20 | `SLIPPAGE_LIMIT`, Market send check |
+| `max_quote_age_ms` | 5000 | `QUOTE_STALE` |
+| `max_gross_exposure` | 2050.00 | `EXPOSURE_LIMIT` |
+| `max_issuer_concentration_pct` | 100 | `EXPOSURE_LIMIT` |
+| `leverage_cap` | 1 | `EXPOSURE_LIMIT` |
+| `overnight_exposure` | false | `OVERNIGHT_EXPOSURE` |
+| `drawdown_limit` | 200.00 | `DRAWDOWN_LIMIT` |
+| `consecutive_loss_cooldown` | 3 | `LOSS_COOLDOWN` |
+| `max_orders_per_day` | 10 | `MAX_ORDERS_PER_DAY` |
+| `trading_window` | 09:35 to 15:45 ET | `TRADING_WINDOW` |
+| `allowed_order_types` | limit, stop, market | `ORDER_TYPE_NOT_ALLOWED` |
+| `stop_type` / `trigger_reference` | `native_stop` / `last_trade` | protective stop planning |
+| `protective_limit_offset`, `trailing_distance` | 0 | stop-limit offset; trailing stops unsupported |
+| `fee_buffer` | 1.00 | fee reserve |
+| `per_call_model_cap`, `per_run_model_cap` | 0.40, 1.00 | model charges |
+| `authority_expires_at` | none | `AUTHORITY_EXPIRED` |
+| `loss_reset` | `session` | loss latch reset |
+
+(Money fields are shown to 2 dp; in the source they are `Decimal::new(cents, 2)`.)
+
+## Gate order
+
+Gates are two functions that run one after the other; both return the first failure only, as `(GateCode, message)`.
+
+### Core gates: `evaluate_gates`
+
+`crates/risk/src/gates.rs`. Inputs: `GateMandate`, account availability, environment, `live_ready`, outstanding-order flag and the proposal's reservation, planned loss, stress loss and model cost.
+
+| # | Code | Fails when | Message |
+|---|---|---|---|
+| 1 | `LIVE_DISABLED` | environment is live and `live_ready` is false (absent means false) | Live trading is turned off by the operator. Nothing can be sent to a live broker. |
+| 2 | `ACCOUNT_PAUSED` | account paused | Account is paused. New exposure is blocked. |
+| 3 | `MANDATE_PAUSED` | mandate paused | Mandate is paused. |
+| 4 | `RESEARCH_ONLY` | authority is `research_only` | Research-only mandate. |
+| 5 | `STRATEGY_NOT_APPROVED` | strategy not in the mandate's pinned list | Strategy outside the approved mandate. |
+| 6 | `INSUFFICIENT_CAPITAL` | `capital < reservation` or `available < reservation` | Insufficient capital to reserve $N. |
+| 7 | `LOSS_LIMIT` | planned loss above `planned_loss` or `daily_loss`, or stress loss above `stress_limit` | Proposed exposure exceeds a loss limit. |
+| 8 | `MODEL_BUDGET` | `daily_model_budget < expected_model_cost` | Fixture cost exceeds mandate model budget. |
+| 9 | `OUTSTANDING_ORDER` | the mandate already has a working order | This mandate has an outstanding order. |
+
+`live_ready` is true only when the live gate passed for this entry: the operator flag, all five live-access steps, unexpired and unrevoked authority, an Alpaca live connection and a market-data run. See [live trading](/docs/live-trading).
+
+### Policy gates: `evaluate_policy`
+
+`crates/risk/src/policy.rs`, run after the core gates pass. `at_unix` is run-clock time for simulated runs; the New York offset is computed from the US daylight rule (second Sunday of March to first Sunday of November), with no timezone database.
+
+| # | Code | Fails when | Message |
+|---|---|---|---|
+| 10 | `AUTHORITY_EXPIRED` | guard on and `at >= authority_expires_at` | Mandate authority has expired. |
+| 11 | `TRADING_WINDOW` | outside `trading_window` (both ends inclusive; an unreadable window contains nothing) | Outside the mandate trading window. |
+| 12 | `QUOTE_STALE` | no quote, or guard on and quote age above `max_quote_age_ms`, or guard on and Market data blocks entry | Quote is older than the mandate allows. |
+| 13 | `ORDER_TYPE_NOT_ALLOWED` | an entry or protective order type is not in `allowed_order_types` | Order type is not allowed by the mandate. |
+| 14 | `DAILY_LOSS_LATCHED` | guard on and the daily loss latch is set | Daily loss limit reached. New entries are blocked until reset. |
+| 15 | `DRAWDOWN_LIMIT` | drawdown breached | Drawdown limit reached. New entries are blocked. |
+| 16 | `LOSS_COOLDOWN` | cooldown active after consecutive losses | Cooling down after consecutive losses. |
+| 17 | `MAX_ACTIVE_POSITIONS` | entry adds a position and active count is at the limit | Maximum active positions reached. |
+| 18 | `MAX_ORDERS_PER_DAY` | entry orders created this session at the limit | Daily order limit reached. |
+| 19 | `EXPOSURE_LIMIT` | gross notional, issuer share of capital or leverage exceeded after the entry; overflow refuses | Proposed exposure exceeds a portfolio limit. |
+| 20 | `OVERNIGHT_EXPOSURE` | the exit policy can hold past the close and `overnight_exposure` is off | Position would be held overnight. |
+| 21 | `SLIPPAGE_LIMIT` | `abs(limit - reference) / reference` above `max_slippage_bp`; no reference refuses | Expected slippage exceeds the mandate limit. |
+| 22 | `PARTICIPATION_LIMIT` | quantity above `max_participation_pct` of the reference bar's volume; no volume refuses | Order size exceeds the participation limit. |
+
+`SPREAD_LIMIT` ("Spread exceeds the 15 bp ceiling.") is a `GateCode` and message but is applied during ranking, not in the two evaluators; a spread above the ceiling excludes the candidate.
+
+Comparisons that could divide are written as cross-multiplications (for example `gap * 10000 <= max_slippage_bp * reference`) so no division occurs, and every overflow fails closed.
+
+### Automatic guards
+
+`desk.account_guard` (migration `0010`, `crates/storage/src/guards.rs`) has five switches, each on unless switched off: `daily_loss`, `stale_data`, `agent_timeout`, `uncovered` and `authority_expiry`. `PolicyGuards` carries the first, second and fifth into the policy gates. The `uncovered` guard makes the `uncovered_quantity` reconciliation break critical. On a live account the daily-loss, stale-data, uncovered-shares and authority-expiry guards cannot be switched off (422: `On a live account the daily-loss, stale-data, uncovered-shares and authority-expiry guards cannot be switched off.`).
+
+## Plan negotiation
+
+Before approving, a person may move the stop or Target 2 within a grid. `crates/risk/src/negotiate.rs` computes the grid and each point's losses, rewards and issues; golden values are in `contracts/test-vectors/plan-negotiation.json`. Served by `GET /v1/decisions/{decisionId}/plan-options`.
+
+- Step: `max(0.01, round_half_even(limit * 0.0010, 2))`; 0.05 on the fixture (limit 50.05).
+- Stop range: minimum is the crew stop minus 3 steps (kept so the stress exit stays above 0); maximum is the lower of limit minus 2 steps and trailing minus 1 step.
+- Target 2 range: minimum is the higher of crew T2 minus 4 steps and the scale-out trigger plus 1 step; maximum is crew T2 plus 3 steps.
+- A value off the grid is `OffGrid`; outside the bounds is `OutOfBounds`. Nothing is clamped.
+- Issues are deterministic: `PLANNED_LOSS_OVER_LIMIT`, `DAILY_LOSS_OVER_LIMIT`, `STRESS_OVER_LIMIT` and `GATE` are blocking; `STOP_INSIDE_RECENT_RANGE`, `TARGET2_BELOW_MODEL` and `TARGET2_BEYOND_MODEL` are advisory.
+
+An approved change is stored beside the proposal, never inside it: `desk.decision_amendment` (migration `0023`), written in T1 only on the accept path, append-only, one row per decision. The proposal digest is unchanged. If an entry fills at or below an amended stop, the supervisor sells at once (`stop_breached`).
+
+### Revising a held position
+
+`execution::check_revision` (`crates/execution/src/plan.rs`) allows only risk-reducing edits while a position is held. First violated rule wins: `NOT_HELD`, `PAIR_CHANGED`, `SIZE_ADDED`, `STOP_LOWERED`, `TRAILING_LOWERED`, `TRAILING_BELOW_STOP`, `TIME_EXTENDED`, `SCALE_OUT_ADDED`, `POLICY_SHAPE`, `FINAL_TARGET_SHAPE`, `TARGET_BELOW_SCALE_OUT`, `NOT_TWO_DECIMALS`. Target 2 may move up or down but never appear, vanish or fall to the scale-out trigger. The Python crew has a twin pre-check; Rust is the authority.
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

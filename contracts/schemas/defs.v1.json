@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/defs.v1.json",
+  "title": "Shared definitions v1",
+  "$defs": {
+    "Decimal": {
+      "description": "Decimal string. No exponent, no float. Max 8 fractional digits. Money in USD is rendered to 2 dp in UI; storage scale is 8.",
+      "type": "string",
+      "pattern": "^-?(0|[1-9][0-9]{0,15})(\\.[0-9]{1,8})?$"
+    },
+    "Currency": { "type": "string", "enum": ["USD"], "description": "ISO 4217. Only USD is enabled in this release; the type is extensible." },
+    "Environment": { "type": "string", "enum": ["paper", "live"] },
+    "Uuid": { "type": "string", "format": "uuid" },
+    "Timestamp": { "type": "string", "format": "date-time", "description": "RFC 3339 UTC with Z suffix." },
+    "Digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "StrategyVersionId": { "type": "string", "pattern": "^[a-z0-9-]+@[0-9]+$", "examples": ["event-continuation@3"] },
+    "RoleKey": {
+      "type": "string",
+      "enum": ["coordinator", "news_analyst", "technical_analyst", "quant_researcher", "strategy_selector", "challenger", "portfolio_planner", "position_monitor", "outcome_reviewer"]
+    },
+    "RoleIndex": { "type": "integer", "minimum": -2, "maximum": 8, "description": "Prototype role index 0..8 in RoleKey order; -1 = Paper gateway (broker/simulator; Broker gateway in the live book); -2 = You (the signed-in user: approve, decline, flatten, cancel)." },
+    "TapeKind": { "type": "string", "enum": ["Observe", "Decision", "Order", "Buy", "Sell", "Gate", "Review", "Plan", "Dissent", "Asked", "Answered"], "description": "Plan = a trade plan revision (Portfolio planner); Dissent = a Challenger objection; Asked = an approval request to the user; Answered = the user's reply (role -2)." },
+    "RunStatus": {
+      "type": "string",
+      "enum": ["Researching", "Review ready", "Accepted", "Partial fill", "Open", "Exiting", "Closed", "Declined", "Abstained"],
+      "description": "Prototype display status of a run (projection of research + order + position state)."
+    },
+    "RunVariant": { "type": "string", "enum": ["baseline", "news_analyst", "full_team"] },
+    "FixtureId": { "type": "string", "enum": ["earnings-session", "wide-spread-session", "earnings-session-t2"], "description": "earnings-session-t2 (Ennead_8): the earnings session whose strategy set names event-continuation@5 (Target 2) instead of @3; same bars, quotes, evidence and fills." },
+    "Authority": { "type": "string", "enum": ["review", "auto_paper", "research_only"], "description": "UI labels: review='Review every proposal', auto_paper='Automatic execution', research_only='Research only'. The wire value auto_paper is kept in both books; in the live book it authorizes automatic execution only while live access is unlocked and the live authority is unexpired (GET /v1/live-access)." },
+    "GatewayKind": { "type": "string", "enum": ["simulator", "alpaca_paper", "robinhood_mcp", "alpaca_live"], "description": "Order routing venue of an intent, a writer lease or a routing switch. alpaca_live is used only for an environment=live account whose live access is ready (operator flag DESK_LIVE_TRADING=enabled, five steps plus GO LIVE, unexpired unrevoked authority, active connection Alpaca live)." },
+    "OrderState": {
+      "type": "string",
+      "enum": ["risk_accepted", "ready", "submitting", "acknowledged", "partially_filled", "filled", "rejected", "expired", "canceled", "cancel_pending", "replace_pending", "submission_unknown"]
+    },
+    "GateCode": {
+      "type": "string",
+      "enum": ["MANDATE_PAUSED", "RESEARCH_ONLY", "STRATEGY_NOT_APPROVED", "INSUFFICIENT_CAPITAL", "LOSS_LIMIT", "MODEL_BUDGET", "OUTSTANDING_ORDER", "SPREAD_LIMIT", "ACCOUNT_PAUSED", "LIVE_DISABLED", "AUTHORITY_EXPIRED", "TRADING_WINDOW", "QUOTE_STALE", "ORDER_TYPE_NOT_ALLOWED", "DAILY_LOSS_LATCHED", "DRAWDOWN_LIMIT", "LOSS_COOLDOWN", "MAX_ACTIVE_POSITIONS", "MAX_ORDERS_PER_DAY", "EXPOSURE_LIMIT", "OVERNIGHT_EXPOSURE", "SLIPPAGE_LIMIT", "PARTICIPATION_LIMIT"],
+      "description": "Policy gate codes. Messages are fixed; see test-vectors/numeric.json#gates."
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": ["VALIDATION", "UNAUTHENTICATED", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "IDEMPOTENCY_CONFLICT", "PRECONDITION_FAILED", "REQUOTE_REQUIRED", "EXPIRED", "POLICY_REJECTED", "BUDGET_EXHAUSTED", "PAUSED", "FENCED", "LIVE_DISABLED", "UNSUPPORTED_CAPABILITY", "RATE_LIMITED", "UNAVAILABLE", "INTERNAL", "PROFILE_REVOKED", "NO_CREDENTIAL"]
+    },
+    "RetryClass": { "type": "string", "enum": ["none", "safe", "after_reconcile", "after_requote"] },
+    "Error": {
+      "type": "object",
+      "required": ["code", "message", "correlation_id", "retry_class"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string", "description": "Safe human message. For POLICY_REJECTED this is the exact gate message (test-vectors/gates.json)." },
+        "correlation_id": { "$ref": "#/$defs/Uuid" },
+        "violations": {
+          "type": "array",
+          "items": { "type": "object", "required": ["field", "message"], "properties": { "field": { "type": "string" }, "message": { "type": "string" } }, "additionalProperties": false }
+        },
+        "retry_class": { "$ref": "#/$defs/RetryClass" },
+        "next_action": { "type": "string" },
+        "gate": { "$ref": "#/$defs/GateCode" },
+        "current": { "description": "Latest server state for PRECONDITION_FAILED / REQUOTE_REQUIRED (e.g. the new decision or mandate)." }
+      }
+    }
+  }
+}

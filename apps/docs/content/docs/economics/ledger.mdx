@@ -1,0 +1,120 @@
+---
+title: "Ledger"
+description: "The double-entry journal, chart of accounts, posting rules, FIFO lots and invariants implemented in crates/ledger and storage."
+---
+
+The ledger is a set of balanced journal entries. Each entry (`desk.journal_transaction`) has two or more lines (`desk.posting`). The pure builders live in `crates/ledger/src/journal.rs`; they return a `JournalEntry` and never touch the database. `crates/storage/src/ledger.rs` is the only code that writes them.
+
+## Sign convention
+
+Debit is positive, credit is negative. A journal is valid when its postings are non-empty and sum to zero. `ledger::is_balanced` checks this in Rust; the database checks it again at commit (see below). Only `USD` exists (`domain::money::Currency`), but the balance rule is applied per currency so a second one would not weaken it.
+
+Postings carry `amount` as `numeric(24,8)` with `CHECK (amount <> 0)`. A zero line is not allowed, which is why the builders omit a line instead of writing zero (for example, an exit with no realized result has no `pnl:realized` line, and a zero broker fee returns `None`).
+
+## Chart of accounts
+
+The vocabulary is fixed in `crates/ledger/src/journal.rs` and mirrored in `contracts/test-vectors/accounting.json` (`ledger_accounts`).
+
+| Account | Constant | Meaning |
+|---|---|---|
+| `cash:broker:trade_date` | `CASH_TRADE_DATE` | Cash at the broker, by trade date. Its sum per account is the "ledger cash" |
+| `cash:broker:settled` | none in code | Listed in the vector vocabulary; the builders do not post to it |
+| `securities:<instrument_id>` | `securities_account(id)` | Cost basis of one instrument held by the desk |
+| `securities:external:<symbol>` | `EXTERNAL_SECURITIES` | Securities moved by executions the desk did not originate, at trade price |
+| `equity:opening` | `EQUITY_OPENING` | Counter-account of the opening cash |
+| `expense:broker_fees` | `BROKER_FEES` | Venue commissions and regulatory fees |
+| `expense:research:llm` | `LLM_EXPENSE` | Model charges and the shared-research allocation |
+| `expense:allocated:other` | `OTHER_EXPENSE` | Allocated non-model compute |
+| `payable:model_provider` | `PAYABLE_PROVIDER` | Owed to model providers |
+| `payable:platform_allocation` | `PAYABLE_PLATFORM` | Counter-account of allocations |
+| `pnl:realized` | `REALIZED_PNL` | Realized trading result (credit is a gain) |
+
+## Journal kinds
+
+`JournalKind` is stored in `journal_transaction.kind`, constrained by a `CHECK` to the same nine values.
+
+| Kind | Builder | `source_key` | Postings |
+|---|---|---|---|
+| `opening` | `opening(account, amount, at)` | `opening:<account_id>` | cash +, `equity:opening` - |
+| `entry_fill` | `entry_fill(&ExecutionFact)` | `exec:<execution_id>` | `securities:<id>` +cost, cash -cost |
+| `exit_fill` | `exit_fill(&ExecutionFact, &[LotView])` | `exec:<execution_id>` | cash +proceeds, `securities:<id>` -basis, `pnl:realized` `basis - proceeds` |
+| `fee` | `fee(&ExecutionFact)` or `venue_fee(...)` | `fee:<execution_id>` or `venue_fee:<account>:<activity>` | `expense:broker_fees` +, cash - |
+| `model_charge` | `model_charge(attempt, cost, at, run)` | `usage:<attempt_id>` | `expense:research:llm` +, `payable:model_provider` - |
+| `allocation` | `allocation(pool, kind, decision, amount, at, run)` | `alloc:<pool_id>:<decision_id>` | expense +, `payable:platform_allocation` - |
+| `reversal` | `reversal(&original, key, at)` | caller supplied | every posting of the original negated |
+| `adjustment` | storage `post_fee_correction` | `fee:<execution>:<correction_id>@<account>` | a fee journal re-labelled `adjustment` |
+| `external_activity` | `external_activity(...)` | `external:<inbox key>` | `securities:external:<symbol>` and cash, plus fee lines if any |
+
+Mandate-tagged postings carry `mandate_id`. Receipt "broker cash" is the mandate allocation plus the mandate-tagged `cash:broker:trade_date` postings.
+
+## The balance rule in the database
+
+Migration `0005_books_reconciliation.sql` defines the invariant as a deferred constraint trigger, so a multi-line journal may be inserted line by line and is checked once at commit:
+
+```sql
+CREATE FUNCTION desk.check_journal_balanced() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM desk.posting
+         WHERE tenant_id = NEW.tenant_id AND journal_id = NEW.journal_id
+         GROUP BY currency HAVING sum(amount) <> 0
+    ) THEN
+        RAISE EXCEPTION 'journal % is not balanced per currency', NEW.journal_id;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER posting_balanced AFTER INSERT OR UPDATE ON desk.posting
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION desk.check_journal_balanced();
+```
+
+An unbalanced journal makes the whole booking transaction fail, so the fill, lot, cash and trace writes roll back with it.
+
+## Append-only tables
+
+Migration `0006_experience_billing.sql` grants `INSERT, UPDATE` on the schema to the app roles and then revokes `UPDATE` on the audit and ledger tables:
+
+```sql
+REVOKE UPDATE ON desk.activity, desk.trace_event, desk.pause_event,
+                 desk.journal_transaction, desk.posting, desk.lot_match
+  FROM desk_api, desk_worker;
+```
+
+`DELETE` is granted to the app roles only on `desk.session` and `desk.idempotency_record` (API), so these tables cannot be changed or removed by `desk_api` or `desk_worker`. Corrections are new rows: a `reversal` journal, an `adjustment` journal or a new receipt revision.
+
+Not every table is append-only. `desk.lot.quantity_open` is decremented when a sale matches it, `desk.account` and `desk.mandate_allocation` cash columns move, and `desk.usage_attempt` is updated when an attempt settles. `desk.receipt_revision` is only ever inserted by the code, although migration `0006` does not revoke `UPDATE` on it.
+
+## Lots and FIFO
+
+An entry fill creates a lot (`desk.lot`, one per execution: `quantity_initial`, `quantity_open`, `unit_cost_usd`). `storage::ledger::open_lots_fifo` reads open lots for `(account, mandate, instrument)` ordered by `opened_at, open_execution_id` with `FOR UPDATE`. `ledger::exit_fill` walks them in that order:
+
+```rust
+let basis = Decimal::from(qty) * lot.unit_cost;
+let proceeds = Decimal::from(qty) * e.price;
+matches.push(LotMatchFact { lot_id: lot.lot_id, qty, basis, proceeds, realized: proceeds - basis });
+```
+
+If lots run out, `LedgerError::InsufficientLots` is returned and storage turns it into a `Conflict`. Each match is written to `desk.lot_match` (append-only) and the lot's `quantity_open` is decremented with a guard `quantity_open >= $2`. Realized P&L on a receipt is the sum of `lot_match.realized_usd`, so a position that is still partly open does not count its open part.
+
+## Invariants
+
+`crates/ledger/src/invariants.rs` holds pure checks that return `Result<(), String>`:
+
+| Function | Rule |
+|---|---|
+| `check_balanced_cash` | `available + reserved` equals the ledger's trade-date cash |
+| `check_lots_vs_position` | no negative lot, and open lots sum to the position quantity |
+| `check_filled_matches_executions` | filled quantity equals the sum of active (not busted) executions |
+| `check_fill_bounds` | filled + leaves stays within order quantity unless quarantined |
+| `check_mandate_reservations` | mandate reservations stay within the account-authorized amount |
+| `check_protection_coverage` | protective quantity does not exceed confirmed exposure (unless certified reduce-only) |
+| `check_execution_attributed` | an execution has a local intent or is in the external-activity workflow |
+
+`storage::booking::check_cash` runs the cash check after every booking. A violation logs an error and opens a critical `cash_mismatch` break, which blocks new exposure. See [reconciliation](/docs/trading/reconciliation).
+
+## Opening balance
+
+`ensure_opening` posts `opening:<account_id>` for `account.opening_cash_usd` the first time anything is written to an account, idempotently. An account with zero opening cash posts nothing. Every other journal write calls `ensure_opening` first, so ledger cash is never missing its opening line.
+
+## Allocation helper
+
+`ledger::allocate(pool_total, weights)` splits a pool across beneficiaries. Weights must sum to exactly 1 (`WEIGHTS_NOT_ONE`) and be non-negative (`NEGATIVE_ALLOCATION`). Each share is rounded half-even to cents, and the largest weight (ties: lowest id) takes the remainder so the shares add up to the pool. The vectors are in `contracts/test-vectors/numeric.json` under `allocation`. The posting side is covered in [costs](/docs/economics/costs).

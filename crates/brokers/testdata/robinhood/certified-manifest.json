@@ -1,0 +1,14 @@
+{
+  "unverified": true,
+  "$comment": "PLACEHOLDER manifest. Server name, tool names and schema fingerprints match only the mock MCP server (tools.json), never Robinhood. schema_sha256 = sha256 of the canonical (sorted-key, compact) JSON of the tool inputSchema.",
+  "server_name": "robinhood-trading-mock",
+  "protocol_version": "2025-06-18",
+  "tools": [
+    { "name": "get_account", "schema_sha256": "c764feffa8a6f0df5e5698547a511086d65d15620a3b5044fa7b3ee679e9eef3", "access": "read", "maps_to": "read_account" },
+    { "name": "get_positions", "schema_sha256": "c764feffa8a6f0df5e5698547a511086d65d15620a3b5044fa7b3ee679e9eef3", "access": "read", "maps_to": "list_positions" },
+    { "name": "list_orders", "schema_sha256": "c764feffa8a6f0df5e5698547a511086d65d15620a3b5044fa7b3ee679e9eef3", "access": "read", "maps_to": "list_open_orders" },
+    { "name": "get_order", "schema_sha256": "e04c9588348cd53566b5d5a4c21c45049ff49756ca9912a6f3e2b0e4f360d63f", "access": "read", "maps_to": "get_order" },
+    { "name": "place_order", "schema_sha256": "68b92fc8da7039863b3cfd9ad74aa77ed981a96d4b5399a112b4375f2b450331", "access": "write", "maps_to": "submit" },
+    { "name": "cancel_order", "schema_sha256": "e04c9588348cd53566b5d5a4c21c45049ff49756ca9912a6f3e2b0e4f360d63f", "access": "write", "maps_to": "cancel" }
+  ]
+}

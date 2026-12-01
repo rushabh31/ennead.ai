@@ -1,0 +1,269 @@
+---
+title: "Public API (v1)"
+description: "Every /v1 route of the desk API grouped by area, with scope, request fields, response and notable errors."
+---
+
+This page lists all 94 operations of `contracts/openapi/desk-api.v1.yaml`, grouped the way the handlers are grouped in `services/desk-api/src/routes/`. Path parameters appear in backticks, for example `/v1/runs/{runId}`. The contract is the authority; if this page and the YAML disagree, the YAML wins (see [Contracts](/docs/api/contracts)).
+
+**Reading the tables.**
+
+- **Scope** is the scope `Principal::require` demands in the handler (see [Authentication](/docs/api/authentication)). "any" means any valid session; "none" means no authentication at all.
+- **Idem** marks operations that need an `Idempotency-Key` header: `req` is required (missing is `422 VALIDATION`), `opt` is accepted.
+- **Book** = `environment=paper` or `live` as a query parameter (default: the process `DESK_MODE`).
+- Money fields (`capital`, `planned_loss`, `cost_usd`, prices, equity) are Decimal **strings**, never JSON numbers.
+- Every error body is the envelope described in [Errors](/docs/api/errors). Only the codes that matter for the route are listed; `401`, `403` (missing scope), `404` (path id not visible to the tenant) and `429` can occur on any authenticated route.
+
+<Callout type="warn" title="Live trading is gated, off by default and untested against the real service">
+
+Routes that can reach a live book (`approve`, `activate` connection, every `/v1/live-access` route, `flatten`, strategy approval) answer `403 LIVE_DISABLED` unless the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the five live-access steps are done and GO LIVE was typed, the authority is unexpired and unrevoked, and the active connection is Alpaca live. Robinhood live is refused. Alpaca live and live Target 2 have never been exercised against the real service.
+
+</Callout>
+
+## Identity and health
+
+| Route | Scope | Request | Response and errors |
+|---|---|---|---|
+| `GET /v1/health` | none | none | `200` `Health`: `status`, `ready` (bool), `schema_version`. Liveness plus readiness. |
+| `POST /v1/auth/setup` | none | Query `mode` = `cookie` (default) or `bearer`. Body `{ "token": "..." }` (unknown fields rejected). | `200` `{ "ok": true }` and a `desk_session` cookie, or `{ "ok": true, "bearer_token": "..." }`. `401` bad, expired or used token; `422` bad `mode`. |
+| `POST /v1/auth/logout` | any | none | `204`, clears the cookie, revokes the token. |
+| `GET /v1/me` | any | none | `200` `Me`: `user`, `tenant_id`, `workspace_name`, `scopes`, `accounts`. |
+
+## Workspace
+
+| Route | Scope | Request | Response and errors |
+|---|---|---|---|
+| `GET /v1/workspace/preferences` | any | none | `200` `Preferences`: `workspace_name`, `timezone` (UTC, America/New_York, Europe/London, Asia/Kolkata), `density` (Comfortable or Compact), `show_exposure_alerts`, `watchlist`, `theme` (light or dark). |
+| `PUT /v1/workspace/preferences` | `workspace:write` | Full `Preferences` body. | `200` `Preferences`. `422` on a bad value. Writes an activity row except for watchlist-only changes. |
+| `GET /v1/activity` | any | Query `cursor`, `limit`. | `200` `{ items, next_cursor, total? }`, newest first. |
+| `GET /v1/activity/export` | any | none | `200` array of `{ message, time, kind }`, sent as an attachment. |
+
+## Account economics (reads)
+
+All of these need `performance:read`. Every number is computed on the server from the [ledger](/docs/economics/ledger); the browser never adds or subtracts money.
+
+| Route | Request | Response and errors |
+|---|---|---|
+| `GET /v1/accounts/{accountId}/summary` | none | `200` `AccountSummary`. |
+| `GET /v1/accounts/{accountId}/attention` | none | `200` `Attention`: what needs the person now, in a fixed order: decisions (soonest expiry first), unprotected positions, entries paused, paused mandates, staged models. Read-only. |
+| `GET /v1/accounts/{accountId}/equity-history` | Query `range` (required: `1W`, `1M`, `3M`), `anchor` (0-based index). | `200` `EquityHistory` with an `anchor` block (`index`, `date`, `change`, `change_pct`, ...). `422` for a missing range or an anchor outside the series. |
+| `GET /v1/accounts/{accountId}/receipts` | none | `200` `{ items }`: terminal runs (Closed, Declined, Abstained), newest first. |
+| `GET /v1/trades/{tradeId}/receipt` | Query `revision`. | `200` `receipt.v1.json`. |
+| `GET /v1/accounts/{accountId}/performance` | none | `200` `Performance`. |
+| `GET /v1/runs/{runId}/receipt` | Book, `revision`. | `200` `receipt.v1.json`, latest revision of a terminal run. `404` until the run is terminal. |
+| `GET /v1/runs/{runId}/receipt/export` | Book. | `200` download of `<display_id>-receipt.json`: the receipt merged with the prototype export fields (`traces`, `profile_revisions`, ...). The UUID is under `run_uuid`. |
+
+See [Receipts](/docs/economics/receipts) for the receipt object and its revisions.
+
+## Mandates
+
+A mandate is the user's bounded authority for one strategy. `PATCH` inserts a new draft revision; `activate` is a separately authorised transition.
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/accounts/{accountId}/mandates` | any | | none | `200` `{ items }`. |
+| `POST /v1/accounts/{accountId}/mandates` | `mandate:write` | opt | `MandateInput`: `name` (1 to 72 chars), `capital`, `planned_loss`, `stress_limit`, `daily_loss`, `daily_model_budget` (Decimal strings), `strategy`, `authority` (`review`, `auto_paper` or `research_only`), optional `policy`. | `201` `Mandate` (revision 1, with `ETag`). `422` unless `planned_loss <= stress_limit`, `planned_loss <= daily_loss`, `stress_limit <= capital`, all `> 0`; `403`. |
+| `GET /v1/mandates/{mandateId}` | any | | none | `200` `Mandate`. |
+| `PATCH /v1/mandates/{mandateId}` | `mandate:write` | | Header `If-Match` (required). The full mandate fields (as `MandateInput`) plus optional `reason`. | `200` `Mandate`. `412 PRECONDITION_FAILED` stale revision; `422`. Pending decisions become ineligible once the new revision is active (approve then returns `409 REQUOTE_REQUIRED`). |
+| `POST /v1/mandates/{mandateId}/activate` | `mandate:activate` | opt | `If-Match` required. Body `{ "policy_digest": "<digest>" }`. | `200` `Mandate`. `409`, `412`. |
+| `POST /v1/mandates/{mandateId}/pause` | `risk:pause` | | `{ "paused": bool, "reason"?: string }` | `200` `Mandate`. Pausing blocks new entries (gate `MANDATE_PAUSED`) and keeps protection. |
+| `POST /v1/mandates/{mandateId}/reset-loss-limits` | `mandate:activate` | req | `{ "breakers": ["daily_loss", "drawdown", "consecutive_losses"], "reason"?: string }` | `200` `LossReset`. A breaker that still breaches stays latched and is listed in `latched`. `403`, `404`, `409`, `422`. |
+
+See [Risk and mandates](/docs/trading/risk-and-mandates).
+
+## Runs and research
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `POST /v1/mandates/{mandateId}/runs` | `research:run` | req | `StartRunRequest`: `run_source` (`fixture` or `market`), `symbol` (market), `fixture` (`earnings-session`, `wide-spread-session`, `earnings-session-t2`), `variant` (`baseline`, `news_analyst`, `full_team`), `pace_mode` (`stream`, `instant`, `seed`), `trigger`, `seed` (default 42). A fixture run needs `fixture`; a market run needs `symbol`. | `202` `Run` with status `Researching`, or `Abstained` with the exact gate message in `reason` (no job, no model call). `409` (including `PROFILE_REVOKED` with no run created), `403`. |
+| `GET /v1/accounts/{accountId}/runs` | `research:read` | | Query `cursor`, `limit`. | `200` `{ items, next_cursor }`, newest first. |
+| `GET /v1/accounts/{accountId}/opportunities/latest` | `research:read` | | none | `200` `Opportunities` of the newest run that has candidate scores. |
+| `GET /v1/runs/{runId}` | `research:read` | | Book. | `200` `Run`. `404`. |
+| `GET /v1/runs/{runId}/snapshot` | `research:read` | | Book. | `200` `RunSnapshot`: run, clock, bars, events, role states, `last_seq` and the Agent Room projection (crew, lanes, phases, votes, plan, quote, P&L by bar). Subscribe to `/events` after `last_seq`. |
+| `GET /v1/runs/{runId}/evidence` | `trace:read` | | Book, `bar`. | `200` `RunEvidence`: evidence cards pinned in the run's snapshot, filtered by bar. Market-run news is always `vendor_reported`. |
+| `GET /v1/runs/{runId}/events` | `trace:read` | | Book, `after`, `format` (`sse` or `json`), header `Last-Event-ID`. | SSE stream, or a JSON page `{ items, last_seq }`. See [Run event stream](/docs/api/events). |
+| `GET /v1/runs/{runId}/opportunities` | `research:read` | | Book, `filter`. | `200` `Opportunities`. |
+| `POST /v1/runs/{runId}/clock` | `research:run` (`advance` also `dev:clock`) | | `{ "action": "pause", "resume", "speed" or "advance", "speed"?: 1, 2 or 4, "bars"?: 1..23 }` | `200` `RunClock`. `409` for a wall-clock run: only simulated (fixture) runs have a controllable clock. |
+| `POST /v1/runs/{runId}/requote` | `research:run` and `trade:approve` | req | none | `201` new `Decision`. Starts a NEW Market run on the same mandate and symbol from the newest ingested data; it always needs a person's approval. `409` if the run is not a Market run, its decision has not expired, it already sent an entry or was already requoted, or the new run abstained. |
+
+For the crew behind a run see [Agent crew](/docs/research/agent-crew); for the stages see [Trade lifecycle](/docs/concepts/trade-lifecycle).
+
+## Decisions and trading controls
+
+Approval binds the actor to an exact proposal digest, account, environment and expiry (transaction T1, see [Storage and transactions](/docs/architecture/storage-and-transactions)). The decision expiry is sim time and is checked only in T1 against the run clock; see [Two expiries](/docs/concepts/two-expiries).
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/decisions/{decisionId}` | `research:read` | | none | `200` `Decision`: `status`, `authority`, `proposal`, `proposal_digest`, `expires_at`, `gate_message`. |
+| `POST /v1/decisions/{decisionId}/approve` | `trade:approve` | req | `ApproveRequest`: `proposal_digest`, `account_id`, `environment`, `expires_at` (all required), `live_acknowledged`, `plan_override { stop_trigger, target2?, terms_digest }`. | `200` `Disposition` (`approved`, `declined` or `auto_authorized`, plus `intent_id`, `replayed`). `409 REQUOTE_REQUIRED` (mandate revision, policy or quote changed; `current` carries the new preview), `409 CONFLICT` (digest, account or environment mismatch), `410 EXPIRED`, `412`, `422 POLICY_REJECTED` (exact gate message), `403 LIVE_DISABLED`. |
+| `GET /v1/decisions/{decisionId}/plan-options` | `trade:approve`, session only | | none | `200` `PlanOptions`: the whole grid of stop and Target 2 points the user may approve, computed by Rust. A decision that cannot be edited answers `200` with `editable: false`. `404`. |
+| `POST /v1/decisions/{decisionId}/decline` | `trade:approve` | req | optional `{ "reason" }` | `200` `Disposition`; idempotent. Exempt from the rate limit. |
+| `POST /v1/decisions/{decisionId}/requote` | `trade:approve` | req | none | `201` new `Decision` (the old one becomes `superseded`). `422`. |
+| `POST /v1/accounts/{accountId}/pause` | `risk:pause` | req | `{ "reason": string }` | `200` `PauseResult`: `paused`, `pause_epoch`, `in_flight`. Kill switch for new exposure; protection keeps running. Exempt from the rate limit. |
+| `POST /v1/accounts/{accountId}/resume` | `risk:pause` | req | `{ "reason": string }` | `200` `PauseResult`. `409` while critical reconciliation breaks are open or egress is disabled. Rate limited (adds risk). |
+| `GET /v1/accounts/{accountId}/orders` | `research:read` | | none | `200` `OrderJournal` grouped by run, with protection and reservation detail. |
+| `POST /v1/orders/{intentId}/cancel` | `risk:cancel` | req | none | `202` `OrderSummary` (state `cancel_pending`). `409`. A fill racing the cancel is booked; only the remainder is cancelled. Exempt. |
+| `POST /v1/accounts/{accountId}/orders/cancel-working` | `risk:cancel` | req | optional `{ "reason" }` (1 to 500 chars, default "User request") | `202` `CancelWorkingResult` (`canceled`, `skipped`). Entry orders only; protective stops and exits are never cancelled. `403`, `404`. Exempt. |
+| `GET /v1/accounts/{accountId}/guards` | `research:read` | | none | `200` `AccountGuards`: booleans `daily_loss`, `stale_data`, `agent_timeout`, `uncovered`, `authority_expiry` (defaults all on). |
+| `PUT /v1/accounts/{accountId}/guards` | `risk:pause` | | Full `AccountGuards` body. | `200`. In the live book `daily_loss`, `stale_data`, `uncovered` and `authority_expiry` cannot be false: `422 VALIDATION` naming the field. Unknown or missing members are `422`. |
+| `POST /v1/accounts/{accountId}/flatten/preview` | `risk:flatten` | | optional `{ "mandate_id" }` | `200` `FlattenPlan` with `plan_digest`, `lines`, `cancels`, `blocked_reasons`. No effect. Exempt. |
+| `POST /v1/accounts/{accountId}/flatten` | `risk:flatten` | req | `{ "plan_digest": "<digest>", "reason": string }` | `202` `FlattenPlan`. `409` when quantities changed since the preview. Exempt. |
+
+See [Execution](/docs/trading/execution) and [Supervisor](/docs/trading/supervisor) for what happens after approval.
+
+## Strategy versions, evaluations and live approval
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/strategy-versions` | `research:read` | | none | `200` `{ items }`. |
+| `GET /v1/strategy-versions/{strategyVersionId}` | `research:read` | | none | `200` `StrategyVersion`. The id looks like `range-breakout@3`. |
+| `POST /v1/strategy-versions/{strategyVersionId}/evaluations` | `strategy:evaluate` | req | `{ "dataset": "Earnings session" or "Wide-spread session", "capital": Decimal string }` | `202` `Evaluation`. Creates an isolated evaluation account and three runs (baseline, news_analyst, full_team). |
+| `GET /v1/evaluations` | `research:read` | | none | `200` `{ items }`, newest first. |
+| `GET /v1/evaluations/{evaluationId}` | `research:read` | | none | `200` `Evaluation`. |
+| `GET /v1/strategy-approvals` | `research:read`, session only | | none | `200` `StrategyApprovalList`: per version `manifest_approved`, `approval.current`, `live_eligible`. One live condition only. |
+| `POST /v1/strategy-versions/{strategyVersionId}/approve` | `live:unlock`, session only | req | `{ "confirm": "APPROVE <strategyVersionId>", "content_digest": "<digest>", "note"?: string }` | `200` `StrategyApproval`. `422` unless `confirm` is exact and a digest is given; `404`; `409` for a quarantined version or a digest that is no longer current. Append-only. |
+| `POST /v1/strategy-versions/{strategyVersionId}/withdraw` | `live:unlock` or `risk:pause`, session only | req | `{ "reason": string }` | `200` `StrategyApproval`. New live entries of the version are refused again and its unsent and working live entries are cancelled; exits, stops and positions are untouched. Exempt. |
+
+See [Strategies](/docs/trading/strategies).
+
+## Models, providers and routing
+
+Provider credentials are never returned. Session keys are held in API process memory only (lost on restart).
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/providers` | any | | none | `200` `{ items }`. |
+| `POST /v1/providers` | `models:write` | | `ProviderInput`: `name`, `type` (OpenAI, Anthropic, Google, OpenRouter, Ollama, Groq, Custom), `endpoint` (http or https, no credentials, query or hash), `method` (`fixture`, `session`, `vault`, `none`), `key`, `ref`, `models`. | `201` `Provider` (`verified=false` until probed). `422`. |
+| `PUT /v1/providers/{providerId}` | `models:write` | | `ProviderInput` | `200` `Provider`. `422` when removing a model a published profile uses. |
+| `POST /v1/providers/{providerId}/probe` | `models:test` | | none | `200` `Provider`. Fixture providers: synchronous offline check. Others queue a `provider_probe` model check in `last_check`. `409` for a session provider with no key in memory. |
+| `POST /v1/providers/{providerId}/disable` | `models:write` | | `{ "reason" }` | `200` `Provider`. New usage reservations on its routes are refused with `409 PROFILE_REVOKED`. |
+| `POST /v1/providers/{providerId}/enable` | `models:write` | | none | `200` `Provider`. `404`, `409`. |
+| `GET /v1/providers/{providerId}/models/{model}/capabilities` | any | | none | `200` `ModelCapabilities`. |
+| `GET /v1/model-checks/{checkId}` | any | | none | `200` `ModelCheck`. Poll after a queued probe or test. `404`. |
+| `GET /v1/model-profiles` | any | | Query `environment`. | `200` `{ items }` of role profiles (published plus draft). |
+| `PUT /v1/model-profiles/{profileId}/draft` | `models:write` | | `ProfileInput`: `provider` (uuid), `model`, `reason`, `output` (64 to 65536), `cap`, `day` (Decimal strings), `timeout` (1 to 180 s), `prompt` (1 to 3500 chars), `fallback`, `tools` (min 1), `rounds` (1 to 8), `retries` (0 to 4), `context` (512 to 262144), `memory`. | `200` `RoleProfile`. `422`. Clears `tested_digest` when content changes. `profileId` looks like `paper.quant_researcher` (pattern `(paper or live).[a-z_]+`). |
+| `DELETE /v1/model-profiles/{profileId}/draft` | `models:write` | | none | `200` `RoleProfile`. Idempotent. `404` for an unknown profile. |
+| `POST /v1/model-profiles/{profileId}/test` | `models:test` and `models:write` | | Profile fields plus optional `test_spend_limit` (Decimal). | `200` `ProfileTestResult`. Fixture profiles are synchronous and offline; others queue a metered `profile_test` check. `409`, `422`. |
+| `POST /v1/model-profiles/{profileId}/publish` | `models:write` | | none | `200` `RoleProfile`. `409` unless the draft digest equals the tested digest and the provider is verified. Publishes revision + 1 immutably; running runs keep their pins. |
+| `POST /v1/model-profiles/{profileId}/revoke` | `models:write` | | `{ "reason" }` | `200` `RoleProfile`. New usage reservations for it are refused with `409 PROFILE_REVOKED`. |
+| `GET /v1/model-catalog` | any | | none | `200` `{ items }`: tier, depth, speed, cost per call. `illustrative=true` marks unmeasured traits and prices. |
+| `GET /v1/model-routing/summary` | any | | Query `environment`. | `200` `ModelRoutingSummary`: `est_cost_per_run` (Decimal string), `providers_in_use`, `deep_agents`, `staged`. |
+| `GET /v1/model-routing/presets` | any | | none | `200` `{ items }` (keys `balanced`, `frugal`, `deep`). |
+| `POST /v1/model-routing/presets/{presetKey}/stage` | `models:write` | opt | Query `environment`. | `200` `StagePresetResult`. Saves drafts, publishes nothing. `404`, `422`. |
+| `POST /v1/model-routing/discard` | `models:write` | opt | Query `environment`. | `200` `DiscardRoutingResult`. Deletes every staged draft of the book. |
+| `POST /v1/model-routing/publish` | `models:test` and `models:write` | opt | Query `environment`. | `200` `RoutingPublishResult`: tests every staged draft then publishes all in one transaction or none (`failed` lists every failing role). `409`. |
+
+See [Model gateway](/docs/research/model-gateway).
+
+## Broker connections and market data
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/connections` | `connection:read` | | Query `environment`. | `200` `{ items }`: one tile per broker (simulator, Alpaca, Robinhood MCP). No credential material. |
+| `PUT /v1/connections/{connectionId}` | `connection:write` | | `ConnectionDraft`: `environment`, `alias`, `ref` (credential reference), `endpoint`. | `200` `Connection`. `403` for a live connection (only live-access step 1 writes it); `422`. |
+| `GET /v1/connections/{connectionId}/capabilities` | `connection:read` | | Query `instrument_id`, `session`. | `200` `broker-capabilities.v1.json`. `409 NO_CREDENTIAL` if the credential cannot be resolved. |
+| `POST /v1/connections/{connectionId}/test` | `connection:read` | | none | `200` `ConnectionTestResult`. Read-only probe; never submits orders. `409`. |
+| `POST /v1/connections/{connectionId}/activate` | `trade:approve` and `connection:write` | req | `{ "reason": string }` | `200` `RoutingSwitch`. Routes the paper account to its venue (simulator or Alpaca paper) and back. `403 LIVE_DISABLED` for anything live; `409` with open positions, working orders, reservations or critical breaks; `404`, `422`. |
+| `GET /v1/connections/{connectionId}/market-universe` | `connection:read` | | none | `200` `MarketUniverse`: allowlist of venue symbols Market runs may trade. `404`. |
+| `PUT /v1/connections/{connectionId}/market-universe` | `connection:write` | | `{ "symbols": [..], "max_quote_age_ms"?: 1000..60000, "feed"?: "iex" or "sip" }` | `200` `MarketUniverse` (symbols sorted). `422` for a fixture id (`SYN:*`), a non-upper-case symbol or an out-of-range age. |
+| `GET /v1/connections/{connectionId}/market-feed` | `connection:read` | | none | `200` array of `MarketFeedStatus` poll diagnostics; empty before the first poll. |
+
+See [Brokers](/docs/trading/brokers) and [Market data](/docs/trading/market-data).
+
+## Live access
+
+The five steps are `broker`, `paper_proof`, `limits`, `authority`, `unlock`. All routes are session-only. Changing broker, limits or authority after unlock re-locks the account (a new GO LIVE is needed). See [Live access steps](/docs/live-trading/live-access-steps) and [Revocation and expiry](/docs/live-trading/revocation-and-expiry).
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/live-access` | `connection:read` | | none | `200` `LiveAccess`: `operator_enabled`, `steps`, `unlocked`, `live_ready`, `blocked_reason`, `authority_expires_at`, `revoked_at`, `revision`. Readable with the flag off. |
+| `PUT /v1/live-access/broker` | `live:unlock` | opt | `{ "broker": "Alpaca" or "Robinhood MCP", "alias", "ref" }` | `200` `LiveAccess`. Step 1. Robinhood is saved but `live_ready` stays false ("Robinhood live is not supported."). `409` if positions, working orders or reservations exist. |
+| `PUT /v1/live-access/limits` | `live:unlock` | opt | `{ "capital", "planned_loss", "stress_limit", "daily_loss" }` (Decimal strings) | `200` `LiveAccess`. Step 3, same cross-field rule as a mandate. `409` until step 1 is done. |
+| `PUT /v1/live-access/authority` | `live:unlock` | opt | `{ "authority": "review" or "auto", "expiry": "session", "7d" or "30d" }` | `200` `LiveAccess`. Step 4; `expires_at` is computed on the server in wall time. `409` until steps 1 to 3 are done. |
+| `POST /v1/live-access/unlock` | `live:unlock` | req | `{ "confirm": "GO LIVE" }` | `200` `LiveAccess`. `403 LIVE_DISABLED` when the operator flag is off; `409` unless steps 1 to 4 are done, the authority is unexpired and the broker account is readable and active; `422` unless `confirm` is exactly `GO LIVE`. Opening cash comes from a broker read, never the request. |
+| `POST /v1/live-access/revoke` | `live:unlock` or `risk:pause` | opt | `{ "reason": string }` | `200` `LiveAccess`. Works with the flag on or off, idempotent. Queues cancels of every unfilled live entry; positions are not sold. Exempt from the rate limit. |
+
+## Admin, reconciliation and egress
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/admin/health-report` | `admin:operate` | | none | `200` `HealthReport` (feed, stream lag, model routes, research and account worker heartbeats, egress). Used by `deskctl doctor`. |
+| `POST /v1/admin/accounts/{accountId}/reconcile` | `admin:operate` | | none | `200` `ReconcileReport`: runs a full sweep now and returns open breaks. |
+| `GET /v1/accounts/{accountId}/breaks` | `research:read` | | Query `status`. | `200` `{ items }` of reconciliation breaks. `404`. |
+| `POST /v1/accounts/{accountId}/breaks/{breakId}/disposition` | `admin:operate` | req | `{ "disposition": "acknowledged", "booked_correction", "venue_confirmed" or "written_off", "reason": 10 to 500 chars }` | `200` `ReconciliationBreak`. `409` for `unknown_submission` breaks (resolved by a venue lookup) or an already resolved break; `403`, `404`, `422`. Never re-enables egress. |
+| `POST /v1/admin/accounts/{accountId}/egress` | `admin:operate` | | `{ "enable": bool, "disposition": string }` | `200` `ReconcileReport`. `enable=true` is `409` unless the last reconcile is balanced, no `submission_unknown` intents remain and the writer epoch was bumped. |
+
+See [Reconciliation](/docs/trading/reconciliation).
+
+## curl examples
+
+```bash
+BASE=http://127.0.0.1:8080
+AUTH="Authorization: Bearer $DESK_SESSION_TOKEN"
+
+# scopes and accounts of this session
+curl -s "$BASE/v1/me" -H "$AUTH"
+
+# newest runs of an account (cursor pagination)
+curl -s "$BASE/v1/accounts/$ACCOUNT_ID/runs?limit=20" -H "$AUTH"
+
+# a run's snapshot, then follow its events after last_seq
+curl -s "$BASE/v1/runs/$RUN_ID/snapshot?environment=paper" -H "$AUTH"
+curl -N "$BASE/v1/runs/$RUN_ID/events?after=0&environment=paper" -H "$AUTH"
+```
+
+Start a fixture run (the key makes a retry safe; the same key and body returns the original run):
+
+```http
+POST /v1/mandates/{mandateId}/runs HTTP/1.1
+Authorization: Bearer $DESK_SESSION_TOKEN
+Idempotency-Key: start-run-0001
+Content-Type: application/json
+
+{ "run_source": "fixture", "fixture": "earnings-session", "variant": "full_team", "pace_mode": "instant", "seed": 42 }
+```
+
+Approve exactly what was proposed. The digest, account, environment and expiry must match the decision you read; otherwise the server answers `409`, `410` or `412` rather than approving something else:
+
+```bash
+curl -s -X POST "$BASE/v1/decisions/$DECISION_ID/approve" \
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: approve-$DECISION_ID" \
+  -d '{
+    "proposal_digest": "'"$PROPOSAL_DIGEST"'",
+    "account_id": "'"$ACCOUNT_ID"'",
+    "environment": "paper",
+    "expires_at": "'"$EXPIRES_AT"'"
+  }'
+```
+
+Edit a mandate with optimistic concurrency, then activate the new revision. `PATCH` takes the complete set of mandate fields, so read the mandate first and send it back with your change:
+
+```bash
+curl -s -X PATCH "$BASE/v1/mandates/$MANDATE_ID" \
+  -H "$AUTH" -H 'Content-Type: application/json' -H 'If-Match: "3"' \
+  -d '{
+    "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "50.00",
+    "stress_limit": "100.00", "daily_loss": "120.00", "daily_model_budget": "5.00",
+    "strategy": "Event continuation", "authority": "review"
+  }'
+
+curl -s -X POST "$BASE/v1/mandates/$MANDATE_ID/activate" \
+  -H "$AUTH" -H 'Content-Type: application/json' -H 'If-Match: "4"' \
+  -H "Idempotency-Key: activate-$MANDATE_ID-4" \
+  -d '{ "policy_digest": "'"$POLICY_DIGEST"'" }'
+```
+
+Pause an account (an exempt, risk-reducing call):
+
+```bash
+curl -s -X POST "$BASE/v1/accounts/$ACCOUNT_ID/pause" \
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: pause-$(date +%s)" \
+  -d '{ "reason": "operator check" }'
+```
+
+<Callout type="info" title="Fields marked required in a contract still matter">
+
+Several bodies are closed (`additionalProperties: false` or `unevaluatedProperties: false`), so an unknown field is `422 VALIDATION`. The body extractor (`ApiJson` in `services/desk-api/src/extract.rs`) turns any JSON parse failure into the same `422`.
+
+</Callout>

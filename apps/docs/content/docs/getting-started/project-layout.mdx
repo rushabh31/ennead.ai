@@ -1,0 +1,110 @@
+---
+title: "Project layout"
+description: "The repository tree, what each path owns and which docs section explains it."
+---
+
+The repository is a Cargo workspace plus a Python service and two Node apps. The rule that shapes the layout: **pure logic lives in crates that take explicit time and snapshots, and only two places do IO**: `crates/storage` for SQL and `crates/brokers` for venues.
+
+## Tree
+
+<Files>
+  <Folder name="crates" defaultOpen>
+    <File name="domain/   IDs, Decimal money, enums, canonical digest, Clock trait (no IO)" />
+    <File name="market/   bars, snapshots, staleness, universe, news" />
+    <File name="features/ technical and statistical features" />
+    <File name="strategy/ strategy manifests and scoring" />
+    <File name="risk/     gates, sizing, negotiation, policy" />
+    <File name="execution/ order plans, exits, protection, flatten" />
+    <File name="sim/      deterministic simulated exchange" />
+    <File name="ledger/   journal, allocation, receipt projection, invariants" />
+    <File name="brokers/  BrokerAdapter, Simulator, Alpaca, Robinhood MCP" />
+    <File name="storage/  SQL, RLS-scoped transactions, trace append, T1-T4" />
+  </Folder>
+  <Folder name="services" defaultOpen>
+    <File name="desk-api/         Axum: /v1, /internal/v1, SSE hub" />
+    <File name="account-worker/   lease, driver, dispatch, booking, supervisor, reconciler" />
+    <File name="research-worker/  Python 3.13, LangGraph, model gateway" />
+  </Folder>
+  <Folder name="apps" defaultOpen>
+    <File name="desk-web/  React 19 + TypeScript + Vite, the Ennead UI" />
+    <File name="deskctl/   CLI: serve, worker, migrate, replay, receipt, backup, restore" />
+    <File name="docs/      this documentation site (Fumadocs)" />
+  </Folder>
+  <Folder name="db">
+    <File name="migrations/  sqlx migrations 0001 to 0024 (no 0012)" />
+    <File name="reference/   core.sql reference data" />
+  </Folder>
+  <Folder name="contracts">
+    <File name="openapi/     public and internal HTTP contracts" />
+    <File name="asyncapi/    event contracts" />
+    <File name="schemas/     JSON Schemas" />
+    <File name="test-vectors/ golden values" />
+    <File name="db/          reference DDL" />
+    <File name="examples/" />
+  </Folder>
+  <Folder name="fixtures">
+    <File name="earnings-session/" />
+    <File name="earnings-session-t2/" />
+    <File name="wide-spread-session/" />
+  </Folder>
+  <Folder name="strategies">
+    <File name="event-continuation/, range-breakout/, trend-following/ (fixture manifests)" />
+    <File name="event-continuation-5/" />
+    <File name="market/  Market manifests, including event-continuation-6" />
+  </Folder>
+  <Folder name="tests">
+    <File name="contract/    contract validation and OpenAPI conformance" />
+    <File name="acceptance/  end-to-end acceptance (Rust)" />
+    <File name="ui-parity/   screenshot parity against the Ennead reference" />
+  </Folder>
+  <Folder name="deploy">
+    <File name="compose.yaml and overlays: build, paper-broker, live, model-egress" />
+    <File name="release.lock, env.example" />
+  </Folder>
+  <Folder name="docs">
+    <File name="requirements/  authoritative spec (read-only)" />
+    <File name="design/        Ennead reference HTML files" />
+    <File name="superpowers/   design spec, implementation plan, ownership map" />
+  </Folder>
+  <Folder name="scripts">
+    <File name="dev-db.sh, dev-seed.sh, gen-contract-types.sh, release-lock.sh" />
+  </Folder>
+</Files>
+
+Top-level files: `Cargo.toml` and `Cargo.lock` (workspace), `rust-toolchain.toml`, `Makefile`, `Dockerfile.desk`, `Dockerfile.research`, `CLAUDE.md` (project rules), `PRODUCT.md` and `DESIGN.md` (product and design context).
+
+## Crates and their dependencies
+
+```text
+domain  <──  market, features, strategy, risk, execution, sim, ledger   (pure: time and data in, decisions out)
+   ▲
+   ├── brokers   (the only code that talks to a venue)
+   └── storage   (the only code that touches SQL; pure crates are used inside its transactions)
+
+services/desk-api, services/account-worker  ──>  storage, brokers, pure crates
+apps/deskctl                                 ──>  talks to Compose and the API
+```
+
+`crates/domain` never reads the wall clock; time is a parameter or a `Clock`. See [Crates](/docs/architecture/crates) and [Determinism](/docs/concepts/determinism).
+
+## Services
+
+| Path | Role | Docs |
+|---|---|---|
+| `services/desk-api/src` | `config.rs`, `routes/`, `platform/`, `research/`, `trading/`, `economics/`, `sse.rs`, `ratelimit.rs`. Public `/v1`, service-token `/internal/v1`, SSE hub | [desk-api](/docs/architecture/desk-api) |
+| `services/account-worker/src` | `lease.rs`, `driver.rs`, `dispatch.rs`, `booking.rs`, `supervisor.rs`, `reconcile.rs`, `settle.rs`, `ingest.rs`, `gateway.rs` | [account-worker](/docs/architecture/account-worker) |
+| `services/research-worker/src/research_worker` | `cli.py`, `config.py`, `graph/`, `autonomy/`, `gateway/` (`fixture.py`, `providers.py`, `registry.py`, `usage.py`), `checkpoint.py`, `api_client.py` | [research-worker](/docs/architecture/research-worker) |
+
+## Web app
+
+`apps/desk-web/src` holds `screens/`, `components/`, `shell/`, `room/`, `state/`, `api/` (generated `schema.d.ts`), `styles/`, `theme/`, `copy.ts` and `routes.ts`. `apps/desk-web/src/styles/ennead8.css` is a byte-for-byte copy of the `<style>` block of `docs/design/ennead-v8-reference.html`, verified by sha256, so it is never edited. See [UI architecture](/docs/ui/architecture).
+
+## Reference data
+
+- `fixtures/` holds deterministic sessions. Fixture facts use simulated time: bar *i* is `2026-11-20T15:00:00Z` plus *i* minutes. The golden copy of the earnings session is `contracts/test-vectors/earnings-session.json`.
+- `strategies/` holds manifests loaded as reference data by `deskctl migrate --load-reference`. See [Strategies](/docs/trading/strategies).
+- `db/migrations` runs 0001 to 0024 (there is no 0012). New changes go in the next number; see [New migration](/docs/development/new-migration).
+
+## Ownership
+
+`docs/superpowers/plans/ownership.md` maps each task to the paths it may edit. See [Ownership](/docs/development/ownership) and [Contributing](/docs/development/contributing).

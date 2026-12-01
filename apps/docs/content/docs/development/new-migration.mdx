@@ -1,0 +1,79 @@
+---
+title: "New migration"
+description: "The /new-migration procedure, the RLS and grants checklist, and migration numbering."
+---
+
+Schema changes go in a new file `db/migrations/NNNN_<snake_name>.sql`, where `NNNN` is the next free number after `ls db/migrations`. Use the `/new-migration` skill (`.claude/skills/new-migration/SKILL.md`, user-invoked only). Applied migrations are never edited.
+
+## Numbering
+
+The tree currently contains migrations `0001` through `0024`, and there is **no `0012`** (that number was never used). The latest are `0021_alpaca_paper_taken.sql`, `0022_live_connection_exposure_guard.sql`, `0023_decision_amendment.sql` and `0024_workflow_run_fixture_t2.sql`. Always take the next number after the highest file present, and do not fill gaps.
+
+<Callout type="warn" title="Stale wording in CLAUDE.md">
+
+`CLAUDE.md` and the `new-migration` skill describe `0001`-`0006` as frozen, and `CLAUDE.md` also says not to edit `0001`-`0008`. The path-guard hook only asks before `0001`-`0006`. The repository has since grown to `0024`, so treat every existing migration as immutable. Add a new file instead of editing one.
+
+</Callout>
+
+## Checklist for the SQL
+
+- **New private table:** add `tenant_id uuid NOT NULL`, then `ALTER TABLE ... ENABLE ROW LEVEL SECURITY; ALTER TABLE ... FORCE ROW LEVEL SECURITY;` and a policy:
+
+  ```sql
+  CREATE POLICY tenant_scope ON desk.<table>
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+  ```
+
+  This mirrors the RLS loop in `0006_experience_billing.sql`, which covers only the tables listed there, so every new table needs its own statements.
+- **Grants:** grant only what each role needs. The app roles are `desk_api`, `desk_worker` and `desk_research`. They never get `UPDATE` or `DELETE` on append-only tables (`activity`, `trace_event`, `pause_event`, `journal_transaction`, `posting`, `lot_match`).
+- **Money columns:** `numeric` with an explicit scale. Never `float`, `double precision` or `real`.
+- **Never weaken** the live-trading CHECK on `desk.account` or any ledger balance trigger.
+- **Idempotent where reasonable** (`IF NOT EXISTS`). No data-destroying statements without the user's explicit OK.
+- **`SECURITY DEFINER` functions** return IDs only and `SET search_path` explicitly.
+- **Mirror it in `contracts/db/schema.sql`** only if you own contracts this wave. Otherwise report `CONTRACT ISSUE`.
+
+## Test it
+
+<Steps>
+
+<Step>
+
+Add or extend a database test using a fresh database per test:
+
+```rust
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn new_table_is_tenant_scoped(pool: PgPool) { /* ... */ }
+```
+
+The test must run as the app role (not the superuser) and prove two things: tenant A cannot see tenant B's rows, and forbidden writes fail. Helpers are in `crates/storage/src/testkit.rs` (`seeded`, `role_pool`, `second_tenant`). Existing examples are `crates/storage/tests/v8_tenancy.rs` and `crates/storage/tests/migration_0015.rs`.
+
+</Step>
+
+<Step>
+
+Run the storage suite:
+
+```bash
+cargo test -p storage --locked
+```
+
+`storage::MIGRATOR` applies every migration to a fresh database, so a syntax error in the new file fails every storage test.
+
+</Step>
+
+<Step>
+
+**Do not apply it to `desk_dev` yourself.** `make dev-db` drops and recreates the shared database. Tell the user the migration is ready to apply.
+
+</Step>
+
+</Steps>
+
+## Applying migrations
+
+Migrations are applied by `deskctl migrate` (with `--load-reference` and `--seed` for first-time setup). See [deskctl](/docs/operations/deskctl) and [database](/docs/operations/database). For the data model they produce, see [data model](/docs/architecture/data-model).
+
+## Ownership
+
+Before adding a migration check who owns the schema slice in the current wave in `docs/superpowers/plans/ownership.md`. In the Ennead wave each backend slice owned one migration number (BE-LIVE `0009`, BE-GUARDS `0010`, BE-ROUTING `0011`, BE-MARKET `0013` and `0014`). Parallel slices must not claim the same number; ask the lead which one is free. See [ownership](/docs/development/ownership).

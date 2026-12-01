@@ -1,0 +1,134 @@
+---
+title: "Trade lifecycle"
+description: "One trade followed end to end, from research proposal to receipt, with the real function or transaction at every step."
+---
+
+This page follows a single entry through the system. The path is the same for the deterministic fixture session (the simulator) and for a Market run on the wall clock; where they differ, the difference is called out. Function names are real and live in the files shown.
+
+## Sequence
+
+```text
+Research worker      desk-api (/internal/v1, /v1)     storage (SQL)                 account-worker            Venue
+(Python, no cash)    ------------------------------   ---------------------------   ----------------------    -----
+     |                         |                              |                            |                    |
+     | roles propose           |                              |                            |                    |
+     |--- POST /internal/v1/runs/{runId}/proposals ---------->|                            |                    |
+     |                         |-- decisions::submit_proposal |                            |                    |
+     |                         |   (score, size, gates)       |                            |                    |
+     |                         |   decision: pending_approval |                            |                    |
+     |                         |   or mandate_authorized      |                            |                    |
+     |                         |                              |                            |                    |
+ human: POST /v1/decisions/{id}/approve   (or auto_paper mandate authority)               |                    |
+     |                         |-- admission::accept  (T1) -->| lock, verify, gates,       |                    |
+     |                         |                              | recompute size,            |                    |
+     |                         |                              | desk.reserve_entry         |                    |
+     |                         |                              | -> intent + reservation    |                    |
+     |                         |                              |    + outbox "entry.ready"  |                    |
+     |                         |                              |                            |                    |
+     |                         |                              |<-- dispatch::claim_next ---|                    |
+     |                         |                              |    (T2, SKIP LOCKED)       |                    |
+     |                         |                              |<-- dispatch::recheck ------|                    |
+     |                         |                              |                            |-- adapter.submit ->|
+     |                         |                              |<-- dispatch::record_outcome|<-- ack / reject ---|
+     |                         |                              |                            |                    |
+     |                         |                              |<-- booking::book_execution_fenced (T3) <-- fills|
+     |                         |                              |    ledger postings, lots,  |                    |
+     |                         |                              |    cash, position episode  |                    |
+     |                         |                              |<-- positions::supervise_fenced (stop/targets)   |
+     |                         |                              |                            |-- exit orders ---->|
+     |                         |                              |<-- settlement::settle_receipt (T4)              |
+     |                         |                              |    receipt_revision        |                    |
+```
+
+## 1. Research proposes
+
+The research worker runs a LangGraph graph (`services/research-worker/src/research_worker/graph/build.py`, `GRAPH_REVISION = "desk-graph@1"`). Its role order is fixed in `ROLE_ORDER`: coordinator, news analyst, technical analyst, quant researcher, strategy selector, challenger, portfolio planner, position monitor, outcome reviewer. See [Agent crew](/docs/research/agent-crew) and [Graph](/docs/research/graph).
+
+The graph reaches the deterministic core only through the internal API. A proposal is posted to `POST /internal/v1/runs/{runId}/proposals` (operation `submitProposal`), which calls `storage::decisions::submit_proposal` (or `submit_proposal_gated`, which also carries the operator live flag). The call takes a `&dyn Clock`, so the decision's timestamps come from the injected clock, not the wall clock.
+
+A model can propose, abstain (`abstainRun`) or fail. It cannot size, approve, reserve or send.
+
+## 2. Score, size, gate
+
+Scoring, sizing and gating are pure crates that take explicit inputs and return decisions.
+
+| Step | Code | Notes |
+|---|---|---|
+| Screen and rank candidates | `strategy::screen`, `strategy::rank` (`crates/strategy/src/rank.rs`), `storage::scoring::score_pairs` | Golden values in `contracts/test-vectors/numeric.json#scoring` |
+| Size a long entry | `risk::size_long` (`crates/risk/src/sizing.rs`) | Quantity is the minimum of cash, planned-loss, liquidity, exposure and ceiling caps, floored to whole lots. Errors: `INVALID_STOP`, `ZERO_SIZE` |
+| Evaluate gates | `risk::evaluate_gates` (`crates/risk/src/gates.rs`) | Returns the first failing gate and its exact message |
+| Assess on current state | `storage::research` (`assess`, `assess_sized`) | Calls `strategy::sizing_input_for`, then `size_long`, then `evaluate_gates` |
+
+Gate order is fixed: `LIVE_DISABLED` (live environment without `live_ready`), `ACCOUNT_PAUSED`, `MANDATE_PAUSED`, `RESEARCH_ONLY`, `STRATEGY_NOT_APPROVED`, `INSUFFICIENT_CAPITAL`, `LOSS_LIMIT`, `MODEL_BUDGET`, `OUTSTANDING_ORDER`.
+
+The result is a `decision` row. Its authority is either `approval_required` (a person must approve) or `mandate_authorized` (the mandate's `auto_paper` authority approves it without a human, via `admit_mandate_authorized`). All proposal money is a Decimal string with exactly 2 dp; see [Money and decimals](/docs/concepts/money-and-decimals).
+
+## 3. T1: accept, gate, reserve
+
+`POST /v1/decisions/{decisionId}/approve` (or the mandate path) calls `storage::admission::accept` (`accept_gated`, `accept_acknowledged` and `accept_with_plan` are the live-gated and plan-amending variants). It runs inside `tx::with_retry`, so it is `SERIALIZABLE` and retried on conflict. In order:
+
+1. **Idempotency.** `replay` looks up the scope `POST /v1/decisions/{id}/approve` and the `Idempotency-Key` (8 to 200 characters). A repeat with the same request hash returns the stored response with `replayed = true`.
+2. **Live pre-check.** A live decision without `gate.operator_enabled` fails `LIVE_DISABLED` before anything else is locked.
+3. **Locks in stable order.** `decisions::lock_admission` takes `desk.account`, then `desk.mandate_allocation`, then `desk.mandate`, each `FOR UPDATE`, then the decision and run clock.
+4. **Live gate.** For live, `live_access::check_entry` and `live_access::check_strategy` run under that account lock.
+5. **Decision expiry.** `run.now_at(...) >= d.expires_at` marks the decision `expired` and commits, then returns `410 EXPIRED`. See [Two expiries](/docs/concepts/two-expiries).
+6. **Gates again** on the effective terms (`decisions::gate_live`), plus the account's writer epoch (`account_open`).
+7. **Recompute.** `decisions::recompute_run` re-sizes on current state. If quantity or cash reservation moved, the call fails `REQUOTE_REQUIRED` ("The sized terms changed since this decision. Requote it.").
+8. **Reserve.** `SELECT desk.reserve_entry(...)` (migration `0004_decisions_commands.sql`) decrements account and mandate `available_usd`, increments `reserved_usd`, and inserts `order_intent`, `risk_reservation` and an `outbox` row of type `entry.ready` in one statement. It raises `invalid or expired terms`, `account admission failed` or `mandate allocation exceeded`, which `reservation_error` maps to API errors.
+9. **Record.** The `approval` row, decision status, trace events `approval.granted` and `risk.reserved`, and the stored idempotency response.
+
+## 4. T2: dispatch to the venue
+
+`services/account-worker/src/dispatch.rs` drains the outbox for one account (`drain`, at most 32 commands per pass):
+
+1. `storage::dispatch::claim_next` / `claim_next_skipping` claims an `entry.ready` row with `FOR UPDATE SKIP LOCKED` and a lease; it is fenced by the account's writer epoch (`storage::lease::check`).
+2. `preflight` makes the last local checks, none of which can leave an unknown outcome: the gateway must match the account's connection, the run must exist, market data must be fresh for a Market run, and for live `live_refusal` calls `storage::live_access::check_send_intent`.
+3. `storage::dispatch::recheck` re-reads the intent in a transaction. It refuses an entry whose intent `expires_at <= clock_timestamp()` (wall clock) or whose mandate revision changed.
+4. `send` calls the broker adapter with a 10 second deadline (`DEADLINE`).
+5. `storage::dispatch::record_outcome` writes the result: accepted becomes `acknowledged`, rejected releases the reservation, unknown becomes `submission_unknown` and the reservation is held until reconciliation resolves it.
+
+Brokers live only in `crates/brokers`; see [Brokers](/docs/trading/brokers) and [Execution](/docs/trading/execution).
+
+## 5. T3: fills are booked exactly once
+
+Each venue report goes through `services/account-worker/src/booking.rs` to `storage::booking::book_execution_fenced`, which calls `book_execution`:
+
+- the fill is inserted into `inbox` keyed by execution id, so a duplicate with the same digest is a no-op disposition and a different digest opens a `conflicting_execution` break;
+- `storage::ledger::post_execution` posts balanced journals through `ledger::journal::entry_fill` (entry) or `exit_fill` (exit), plus `fee`;
+- `journal_transaction` has `UNIQUE (tenant_id, source_key)` (migration `0005_books_reconciliation.sql`), so `exec:E1` cannot be posted twice;
+- the reservation is consumed and account and mandate cash move by the same amounts; `position_episode` and lots are updated.
+
+See [Booking](/docs/economics/booking) and [Ledger](/docs/economics/ledger).
+
+## 6. Supervisor exits
+
+After each bar the driver (`services/account-worker/src/driver.rs`, `held_step`) runs `supervisor::run`, which calls `storage::positions::supervise_fenced`. It evaluates the stop, scale-out, trailing exit, targets and time stop using `execution::exits::next_exit`, and enqueues exit and protective-order commands on the same outbox. They go through T2 and T3 exactly as the entry did. A Market run uses `supervisor::run_close` on the last closed real bar. See [Supervisor](/docs/trading/supervisor).
+
+## 7. T4: receipt
+
+`storage::settlement::settle_receipt` is called when a position closes (booking, positions) and when an outcome review or usage settles (`submit_review`). It matches usage attempts to the decision, posts `model_charge` journals, allocates shared compute cost, and writes a `receipt_revision` via `ledger::receipt::project_receipt`. A late fee or correction posts a compensating journal and a new revision rather than editing the old one. `storage::receipts::latest` and `export` read it back; `deskctl receipt` prints it. See [Receipts](/docs/economics/receipts).
+
+## Per-bar driver loop
+
+`run_fixture_session` calls `step` once per bar. One step is idempotent, so a restarted worker simply processes the bar again:
+
+```rust
+// services/account-worker/src/driver.rs (held_step, abridged)
+let epoch = crate::held_epoch(ctx, run.account_id).await?;
+storage::lease::verify(&ctx.pool, tenant, run.account_id, epoch).await?;
+// advance the clock only if it is still at the bar this worker processed
+storage::clock::advance_if(&ctx.pool, tenant, run_id, from).await?;
+dispatch::drain(ctx, tenant, run.account_id).await?;      // T2
+supervisor::run(ctx, tenant, &run).await?;                // exits
+settle::unfilled(ctx, tenant, &run).await?;
+storage::clock::settle_bar(&ctx.pool, tenant, run_id).await?;
+settle::deadline(ctx, tenant, &run).await?;
+```
+
+A barrier holds the fixture clock at bar 9 until the run has a decision or an abstention, and at bar 10 while awaiting approval. A run held at the decision barrier longer than `DESK_DECISION_DEADLINE_SECS` (default 345) abstains with `DEADLINE`.
+
+<Callout type="warn" title="Live is gated, and untested against the real service">
+
+Everything above is described for the simulator and Alpaca paper. A live entry takes the same path but is additionally checked in T1 (`live_access::check_entry`), in T2 (`live_access::check_send_intent`) and by the worker's gateway allowlist, and only when `DESK_LIVE_TRADING=enabled` is set on the API and the worker. Alpaca live, including live Target 2, has never been exercised against the real service. Robinhood live is refused.
+
+</Callout>

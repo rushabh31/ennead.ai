@@ -1,0 +1,61 @@
+Opportunities
+
+Compare candidates and inspect the strategy behind each score.
+
+All
+Eligible
+Skipped
+Watchlist
+Ranked candidates
+Instrument	Strategy	Score	Decision	
+
+KI
+KITE
+Kite Systems
+	
+Event continuation
+	
+18 bp
+	
+Eligible
+	
+Inspect
+
+
+OR
+ORLN
+Orlin Networks
+	
+Range breakout
+	
+6 bp
+	
+Eligible
+	
+Inspect
+
+
+VL
+VLTA
+Volta Instruments
+	
+Trend following
+	
+-2 bp
+	
+Skipped
+	
+Inspect
+
+
+MR
+MRDN
+Meridian Labs
+	
+Event continuation
+	
+—
+	
+Skipped
+	
+Inspect

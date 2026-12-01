@@ -1,0 +1,1000 @@
+{
+  "$comment": "One instance per schema added or changed by the fix wave (batch P0-C). tests/contract/validate_contracts.py validates `instance` against `schema` (a document under contracts/ plus a JSON pointer); entries with valid=false must be rejected.",
+  "examples": [
+    {
+      "name": "mandate (CA-34)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/Mandate",
+      "instance": {
+        "name": "Event-driven equities",
+        "capital": "2050.00",
+        "planned_loss": "25.00",
+        "stress_limit": "55.00",
+        "daily_loss": "100.00",
+        "daily_model_budget": "3.00",
+        "strategy": "Event continuation",
+        "authority": "review",
+        "mandate_id": "00000000-0000-4000-8000-000000000010",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "revision": 1,
+        "active_revision": 1,
+        "status": "active",
+        "paused": false,
+        "policy": {},
+        "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "strategy_version_ids": [
+          "event-continuation@3"
+        ],
+        "preview": {
+          "freeze_event": "New entries freeze.",
+          "reset": "Next regular session open.",
+          "can_exceed_planned_loss": "A gap can exceed it."
+        }
+      }
+    },
+    {
+      "name": "mandate rejects unknown member",
+      "valid": false,
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/Mandate",
+      "instance": {
+        "name": "Event-driven equities",
+        "capital": "2050.00",
+        "planned_loss": "25.00",
+        "stress_limit": "55.00",
+        "daily_loss": "100.00",
+        "daily_model_budget": "3.00",
+        "strategy": "Event continuation",
+        "authority": "review",
+        "mandate_id": "00000000-0000-4000-8000-000000000010",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "revision": 1,
+        "active_revision": 1,
+        "status": "active",
+        "paused": false,
+        "policy": {},
+        "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "strategy_version_ids": [
+          "event-continuation@3"
+        ],
+        "preview": {
+          "freeze_event": "a",
+          "reset": "b",
+          "can_exceed_planned_loss": "c"
+        },
+        "surprise": 1
+      }
+    },
+    {
+      "name": "patchMandate body (CA-34)",
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1mandates~1{mandateId}/patch/requestBody/content/application~1json/schema",
+      "instance": {
+        "name": "Event-driven equities",
+        "capital": "2050.00",
+        "planned_loss": "25.00",
+        "stress_limit": "55.00",
+        "daily_loss": "100.00",
+        "daily_model_budget": "3.00",
+        "strategy": "Event continuation",
+        "authority": "review",
+        "reason": "Lower the stress limit."
+      }
+    },
+    {
+      "name": "testProfileDraft body (CA-34)",
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1model-profiles~1{profileId}~1test/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "provider": "00000000-0000-4000-8000-000000000020",
+        "model": "fixture-model",
+        "reason": "default",
+        "output": 1800,
+        "cap": "0.08",
+        "day": "3.00",
+        "timeout": 15,
+        "prompt": "Challenge.",
+        "fallback": "",
+        "tools": [
+          "evidence.read"
+        ],
+        "rounds": 2,
+        "retries": 1,
+        "context": 8192,
+        "memory": "Run and mandate",
+        "test_spend_limit": "0.10"
+      }
+    },
+    {
+      "name": "role profile with published and draft (CA-34, revoked)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RoleProfile",
+      "instance": {
+        "profile_id": "paper.challenger",
+        "role": "challenger",
+        "index": 5,
+        "name": "Challenger",
+        "duty": "Challenges assumptions",
+        "allowed_tools": [
+          "evidence.read"
+        ],
+        "draft_tested": false,
+        "published": {
+          "provider": "00000000-0000-4000-8000-000000000020",
+          "model": "fixture-model",
+          "reason": "default",
+          "output": 1800,
+          "cap": "0.08",
+          "day": "3.00",
+          "timeout": 15,
+          "prompt": "Challenge.",
+          "fallback": "",
+          "tools": [
+            "evidence.read"
+          ],
+          "rounds": 2,
+          "retries": 1,
+          "context": 8192,
+          "memory": "Run and mandate",
+          "rev": 2,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "status": "revoked"
+        },
+        "draft": {
+          "provider": "00000000-0000-4000-8000-000000000020",
+          "model": "fixture-model",
+          "reason": "default",
+          "output": 1800,
+          "cap": "0.08",
+          "day": "3.00",
+          "timeout": 15,
+          "prompt": "Challenge.",
+          "fallback": "",
+          "tools": [
+            "evidence.read"
+          ],
+          "rounds": 2,
+          "retries": 1,
+          "context": 8192,
+          "memory": "Run and mandate",
+          "rev": 3,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    },
+    {
+      "name": "error PROFILE_REVOKED",
+      "schema": "schemas/defs.v1.json#/$defs/Error",
+      "instance": {
+        "code": "PROFILE_REVOKED",
+        "message": "Profile revision is revoked.",
+        "correlation_id": "00000000-0000-4000-8000-00000000abcd",
+        "retry_class": "none"
+      }
+    },
+    {
+      "name": "error NO_CREDENTIAL",
+      "schema": "schemas/defs.v1.json#/$defs/Error",
+      "instance": {
+        "code": "NO_CREDENTIAL",
+        "message": "No credential is available.",
+        "correlation_id": "00000000-0000-4000-8000-00000000abcd",
+        "retry_class": "none"
+      }
+    },
+    {
+      "name": "error with a new gate",
+      "schema": "schemas/defs.v1.json#/$defs/Error",
+      "instance": {
+        "code": "POLICY_REJECTED",
+        "message": "Daily order limit reached.",
+        "correlation_id": "00000000-0000-4000-8000-00000000abcd",
+        "retry_class": "none",
+        "gate": "MAX_ORDERS_PER_DAY"
+      }
+    },
+    {
+      "name": "break list",
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1accounts~1{accountId}~1breaks/get/responses/200/content/application~1json/schema",
+      "instance": {
+        "items": [
+          {
+            "break_id": "00000000-0000-4000-8000-000000000030",
+            "account_id": "00000000-0000-4000-8000-000000000002",
+            "kind": "cash_mismatch",
+            "severity": "critical",
+            "status": "open",
+            "details": {},
+            "disposition": null,
+            "created_at": "2026-11-20T15:10:00Z",
+            "resolved_at": null,
+            "resolved_by": null
+          },
+          {
+            "break_id": "00000000-0000-4000-8000-000000000031",
+            "account_id": "00000000-0000-4000-8000-000000000002",
+            "kind": "external_activity",
+            "severity": "warning",
+            "status": "resolved",
+            "details": {},
+            "disposition": "acknowledged: reviewed with the venue",
+            "created_at": "2026-11-20T15:10:00Z",
+            "resolved_at": "2026-11-20T15:12:00Z",
+            "resolved_by": "00000000-0000-4000-8000-000000000001"
+          }
+        ]
+      }
+    },
+    {
+      "name": "break disposition body",
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1accounts~1{accountId}~1breaks~1{breakId}~1disposition/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "disposition": "venue_confirmed",
+        "reason": "Venue statement matches the books."
+      }
+    },
+    {
+      "name": "break disposition reason too short",
+      "valid": false,
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1accounts~1{accountId}~1breaks~1{breakId}~1disposition/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "disposition": "acknowledged",
+        "reason": "short"
+      }
+    },
+    {
+      "name": "reconcile open break summary",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ReconcileBreakSummary",
+      "instance": {
+        "break_id": "b",
+        "kind": "cash_mismatch",
+        "severity": "critical"
+      }
+    },
+    {
+      "name": "revoke or disable body",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ReasonInput",
+      "instance": {
+        "reason": "Credential leaked."
+      }
+    },
+    {
+      "name": "queued model check",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ModelCheck",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000040",
+        "kind": "provider_probe",
+        "status": "queued",
+        "cost_usd": "0",
+        "detail": {},
+        "created_at": "2026-11-20T15:10:00Z",
+        "finished_at": null
+      }
+    },
+    {
+      "name": "disabled provider with last check",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/Provider",
+      "instance": {
+        "id": "00000000-0000-4000-8000-000000000020",
+        "name": "Router",
+        "type": "OpenRouter",
+        "endpoint": "https://openrouter.ai/api/v1",
+        "models": [
+          "m"
+        ],
+        "credential": "session",
+        "credential_label": "Session key loaded",
+        "verified": false,
+        "assigned_roles": 0,
+        "disabled_at": "2026-11-20T15:10:00Z",
+        "disabled_reason": "Credential leaked.",
+        "last_check": {
+          "check_id": "00000000-0000-4000-8000-000000000040",
+          "kind": "provider_probe",
+          "status": "failed",
+          "cost_usd": "0.0001",
+          "detail": {
+            "error": "auth"
+          },
+          "created_at": "2026-11-20T15:10:00Z",
+          "finished_at": "2026-11-20T15:10:05Z"
+        }
+      }
+    },
+    {
+      "name": "profile test with queued check",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ProfileTestResult",
+      "instance": {
+        "passed": false,
+        "draft_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "checks": [],
+        "projected_max_cost": "0.08",
+        "probe_cost": "0",
+        "check": {
+          "check_id": "00000000-0000-4000-8000-000000000041",
+          "kind": "profile_test",
+          "status": "queued",
+          "cost_usd": "0",
+          "detail": {},
+          "created_at": "2026-11-20T15:10:00Z",
+          "finished_at": null
+        }
+      }
+    },
+    {
+      "name": "account summary with daily loss",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/AccountSummary",
+      "instance": {
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "currency": "USD",
+        "equity": "25000.00",
+        "cash": "25000.00",
+        "reserved": "0.00",
+        "available": "25000.00",
+        "net_trade_contribution": "0.00",
+        "closed_trades": 0,
+        "open_shares": 0,
+        "active_mandates": 1,
+        "configured_mandates": 1,
+        "session_label": "Synthetic market session",
+        "market_session": "synthetic",
+        "data_age_ms": 0,
+        "pending_approvals": 0,
+        "connection_health": "ok",
+        "partial_fill_unprotected": false,
+        "watermark": 0,
+        "daily_loss": {
+          "used": "10.00",
+          "limit": "100.00",
+          "headroom": "90.00",
+          "latched": false
+        }
+      }
+    },
+    {
+      "name": "node result",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/NodeResult",
+      "instance": {
+        "node_id": "collect",
+        "logical_invocation": "news_analyst:collect:1",
+        "attempt": 1,
+        "status": "accepted",
+        "result_ref": {},
+        "actual_cost_usd": null
+      }
+    },
+    {
+      "name": "session provider credential",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ProviderCredential",
+      "instance": {
+        "provider_type": "openrouter",
+        "endpoint": "https://openrouter.ai/api/v1",
+        "method": "session",
+        "key": "demo-placeholder"
+      }
+    },
+    {
+      "name": "pending usage attempts",
+      "schema": "openapi/internal.v1.yaml#/paths/~1internal~1v1~1usage~1attempts/get/responses/200/content/application~1json/schema",
+      "instance": {
+        "items": [
+          {
+            "attempt_id": "00000000-0000-4000-8000-000000000050",
+            "run_id": "00000000-0000-4000-8000-000000001042",
+            "provider_type": "openrouter",
+            "provider_request_id": null,
+            "reserved_usd": "0.08"
+          }
+        ]
+      }
+    },
+    {
+      "name": "usage reconcile body",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/UsageReconcile",
+      "instance": {
+        "finality": "final",
+        "cost_usd": "0.0157",
+        "provider_request_id": "req-1"
+      }
+    },
+    {
+      "name": "settled attempt",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/SettledAttempt",
+      "instance": {
+        "attempt_id": "00000000-0000-4000-8000-000000000050",
+        "finality": "final",
+        "cost": "0.0157"
+      }
+    },
+    {
+      "name": "model check job payload",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckJob",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000040"
+      }
+    },
+    {
+      "name": "probe job detail",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckJobDetail",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000040",
+        "kind": "provider_probe",
+        "status": "queued",
+        "provider": {
+          "id": "00000000-0000-4000-8000-000000000020",
+          "type": "openrouter",
+          "endpoint": "https://openrouter.ai/api/v1"
+        },
+        "model": null,
+        "profile": null,
+        "spend_limit": "0"
+      }
+    },
+    {
+      "name": "profile test job detail",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckJobDetail",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000041",
+        "kind": "profile_test",
+        "status": "queued",
+        "provider": {
+          "id": "00000000-0000-4000-8000-000000000020",
+          "type": "openrouter",
+          "endpoint": "https://openrouter.ai/api/v1"
+        },
+        "model": "router-model-demo",
+        "spend_limit": "0.10",
+        "profile": {
+          "role": "challenger",
+          "environment": "paper",
+          "profile_id": "paper.challenger",
+          "revision": 2,
+          "provider": "openrouter",
+          "provider_id": "00000000-0000-4000-8000-000000000020",
+          "model_ref": "router-model-demo",
+          "reasoning": {
+            "kind": "effort",
+            "value": "default"
+          },
+          "limits": {
+            "max_output_tokens": 1800,
+            "timeout_ms": 15000,
+            "max_attempts": 2,
+            "context_tokens": 8192
+          },
+          "budget": {
+            "currency": "USD",
+            "max_call": "0.08",
+            "max_day": "3.00"
+          },
+          "tools": [
+            "evidence.read"
+          ],
+          "prompt_ref": "challenger@2",
+          "prompt_body": "Challenge.",
+          "secret_ref": null,
+          "fallback_routes": [],
+          "harness": {
+            "research_rounds": 2,
+            "retry_limit": 1,
+            "memory_scope": "Run and mandate"
+          }
+        }
+      }
+    },
+    {
+      "name": "job detail must not carry a key",
+      "valid": false,
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckJobDetail",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000040",
+        "kind": "provider_probe",
+        "status": "queued",
+        "provider": {
+          "id": "00000000-0000-4000-8000-000000000020",
+          "type": "openrouter",
+          "endpoint": "https://openrouter.ai/api/v1",
+          "key": "demo-placeholder"
+        },
+        "model": null,
+        "profile": null,
+        "spend_limit": "0"
+      }
+    },
+    {
+      "name": "profile test job detail needs a profile",
+      "valid": false,
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckJobDetail",
+      "instance": {
+        "check_id": "00000000-0000-4000-8000-000000000041",
+        "kind": "profile_test",
+        "status": "queued",
+        "provider": {
+          "id": "00000000-0000-4000-8000-000000000020",
+          "type": "openrouter",
+          "endpoint": "https://openrouter.ai/api/v1"
+        },
+        "model": "m",
+        "profile": null,
+        "spend_limit": "0.10"
+      }
+    },
+    {
+      "name": "model check result",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/ModelCheckResult",
+      "instance": {
+        "passed": true,
+        "detail": {},
+        "cost_usd": "0.0001",
+        "usage_attempt_ids": []
+      }
+    },
+    {
+      "name": "role event with audit fields",
+      "schema": "openapi/internal.v1.yaml#/paths/~1internal~1v1~1runs~1{runId}~1events/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "role_output": {
+          "schema_version": 1,
+          "role": "news_analyst",
+          "run_id": "00000000-0000-4000-8000-000000001042",
+          "logical_invocation": "news_analyst:collect:1",
+          "summary": "s",
+          "display": {
+            "bar": 4,
+            "kind": "Observe",
+            "title": "t",
+            "detail": "d"
+          },
+          "output": {
+            "kind": "news_analyst",
+            "claim": "c",
+            "novelty": "new_information",
+            "evidence_ids": [
+              "E-14@1"
+            ],
+            "observed_at": "2026-11-20T15:04:00Z",
+            "contradiction_ids": [],
+            "missing_inputs": []
+          }
+        },
+        "node_id": "collect",
+        "attempt": 1,
+        "lease_epoch": 1,
+        "input_hash": "h",
+        "occurred_at": "2026-11-20T15:04:00Z",
+        "tool_calls": [
+          {
+            "tool": "news.read",
+            "result_id": "r-1",
+            "latency_ms": 12
+          }
+        ],
+        "reasoning_tokens": null,
+        "evidence": [
+          {
+            "ref": "E-14@1",
+            "publisher": "Issuer",
+            "observed_at": "2026-11-20T15:04:00Z"
+          }
+        ],
+        "parent_event_ids": [
+          "coordinator:plan:1"
+        ],
+        "causation_id": null
+      }
+    },
+    {
+      "name": "abstain on invalid terms",
+      "schema": "openapi/internal.v1.yaml#/paths/~1internal~1v1~1runs~1{runId}~1abstain/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "reason_code": "TERMS_INVALID",
+        "message": "Proposed terms are invalid."
+      }
+    },
+    {
+      "name": "abstain on policy rejection",
+      "schema": "openapi/internal.v1.yaml#/paths/~1internal~1v1~1runs~1{runId}~1abstain/post/requestBody/content/application~1json/schema",
+      "instance": {
+        "reason_code": "POLICY_REJECTED",
+        "message": "Daily order limit reached."
+      }
+    },
+    {
+      "name": "run context exit policy",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/RunContext/properties/exit_policy",
+      "instance": {
+        "protective_stop": {
+          "trigger": "49.50",
+          "order_type": "stop",
+          "native_required": true
+        },
+        "scale_out": {
+          "trigger_close_gte": "51.00",
+          "quantity": 20
+        },
+        "trailing_exit": {
+          "after_scale_out": true,
+          "trigger_close_lte": "50.50"
+        },
+        "review_after_entry_bars": 2,
+        "time_stop_bar": 20
+      }
+    },
+    {
+      "name": "run context decision ttl",
+      "schema": "openapi/internal.v1.yaml#/components/schemas/RunContext/properties/decision_ttl_s",
+      "instance": 60
+    },
+    {
+      "name": "fallback route with endpoint",
+      "schema": "schemas/model-profile.v1.json#/properties/fallback_routes",
+      "instance": [
+        {
+          "provider_id": "00000000-0000-4000-8000-000000000020",
+          "model_ref": "m",
+          "endpoint": "http://localhost:11434",
+          "provider_type": "ollama"
+        }
+      ]
+    },
+    {
+      "name": "break.dispositioned event",
+      "schema": "schemas/event-envelope.v1.json",
+      "instance": {
+        "schema_version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000060",
+        "type": "break.dispositioned",
+        "seq": 1,
+        "tenant_id": "00000000-0000-4000-8000-000000000001",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "environment": "paper",
+        "parent_event_ids": [],
+        "correlation_id": "00000000-0000-4000-8000-000000001042",
+        "producer": "api",
+        "occurred_at": "2026-11-20T15:12:00Z",
+        "recorded_at": "2026-11-20T15:12:00Z",
+        "evidence_refs": [],
+        "summary": "Operator resolved a break.",
+        "payload": {
+          "break_id": "00000000-0000-4000-8000-000000000030",
+          "disposition": "acknowledged"
+        },
+        "tape": false
+      }
+    },
+    {
+      "name": "unlockLiveAccess 200: unlocked and ready (Ennead B2)",
+      "covers": "unlockLiveAccess",
+      "$comment": "Example only: a 2xx from unlockLiveAccess needs the operator flag and a real Alpaca live account read, which no automated test makes (Alpaca live has never been exercised against the real service). Shape as the GET/PUT responses the acceptance run records, with the unlock step done.",
+      "schema": "openapi/desk-api.v1.yaml#/paths/~1v1~1live-access~1unlock/post/responses/200/content/application~1json/schema",
+      "instance": {
+        "account_id": "00000000-0000-4000-8000-000000000004",
+        "operator_enabled": true,
+        "steps": [
+          {
+            "key": "broker",
+            "done": true,
+            "summary": "Alpaca · Main · vault:alpaca-live",
+            "broker": "Alpaca",
+            "alias": "Main",
+            "ref": "vault:alpaca-live"
+          },
+          {
+            "key": "paper_proof",
+            "done": true,
+            "closed_trades": 1,
+            "net": "26.40"
+          },
+          {
+            "key": "limits",
+            "done": true,
+            "capital": "2050.00",
+            "planned_loss": "25.00",
+            "stress_limit": "55.00",
+            "daily_loss": "100.00"
+          },
+          {
+            "key": "authority",
+            "done": true,
+            "authority": "review",
+            "expires_at": "2026-12-01T21:00:00Z",
+            "expiry_choice": "session"
+          },
+          {
+            "key": "unlock",
+            "done": true,
+            "unlocked_at": "2026-12-01T15:00:00Z"
+          }
+        ],
+        "unlocked": true,
+        "live_ready": true,
+        "blocked_reason": null,
+        "authority_expires_at": "2026-12-01T21:00:00Z",
+        "revoked_at": null,
+        "revocable": true,
+        "revision": 5
+      }
+    },
+    {
+      "name": "live access, locked (Ennead B2)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/LiveAccess",
+      "instance": {
+        "account_id": "00000000-0000-4000-8000-000000000004",
+        "operator_enabled": false,
+        "steps": [
+          {
+            "key": "broker",
+            "done": true,
+            "summary": "Alpaca · Main · vault:alpaca/live",
+            "broker": "Alpaca",
+            "alias": "Main",
+            "ref": "vault:alpaca/live"
+          },
+          {
+            "key": "paper_proof",
+            "done": true,
+            "closed_trades": 1,
+            "net": "26.40"
+          },
+          {
+            "key": "limits",
+            "done": true,
+            "capital": "2050.00",
+            "planned_loss": "25.00",
+            "stress_limit": "55.00",
+            "daily_loss": "100.00"
+          },
+          {
+            "key": "authority",
+            "done": true,
+            "authority": "review",
+            "expires_at": "2026-11-30T21:00:00Z",
+            "expiry_choice": "session"
+          },
+          {
+            "key": "unlock",
+            "done": false,
+            "unlocked_at": null
+          }
+        ],
+        "unlocked": false,
+        "live_ready": false,
+        "blocked_reason": "Live trading is turned off by the operator. Nothing can be sent to a live broker.",
+        "authority_expires_at": "2026-11-30T21:00:00Z",
+        "revoked_at": null,
+        "revision": 3
+      }
+    },
+    {
+      "name": "live access unlock must say GO LIVE exactly",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/LiveUnlockInput",
+      "valid": false,
+      "instance": {
+        "confirm": "go live"
+      }
+    },
+    {
+      "name": "guards (Ennead B3)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/AccountGuards",
+      "instance": {
+        "daily_loss": true,
+        "stale_data": true,
+        "agent_timeout": false,
+        "uncovered": true,
+        "authority_expiry": true
+      }
+    },
+    {
+      "name": "guards reject unknown members",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/AccountGuards",
+      "valid": false,
+      "instance": {
+        "daily_loss": true,
+        "stale_data": true,
+        "agent_timeout": true,
+        "uncovered": true,
+        "authority_expiry": true,
+        "kill_switch": true
+      }
+    },
+    {
+      "name": "routing summary (Ennead B4)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ModelRoutingSummary",
+      "instance": {
+        "est_cost_per_run": "0.70",
+        "providers_in_use": 6,
+        "deep_agents": 5,
+        "staged": 0
+      }
+    },
+    {
+      "name": "routing publish, all or none (Ennead B4)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RoutingPublishResult",
+      "instance": {
+        "published": [],
+        "failed": [
+          {
+            "role": "challenger",
+            "message": "A metered check is queued. Publish after it passes."
+          }
+        ]
+      }
+    },
+    {
+      "name": "cancel working orders (Ennead B3)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/CancelWorkingResult",
+      "instance": {
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "canceled": [],
+        "skipped": []
+      }
+    },
+    {
+      "name": "preferences with theme (Ennead B6)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/Preferences",
+      "instance": {
+        "workspace_name": "Personal workspace",
+        "timezone": "America/New_York",
+        "density": "Comfortable",
+        "show_exposure_alerts": true,
+        "watchlist": [
+          "KITE"
+        ],
+        "theme": "dark"
+      }
+    },
+    {
+      "name": "equity history with anchor (Ennead B5)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/EquityHistory",
+      "instance": {
+        "range": "1W",
+        "currency": "USD",
+        "illustrative": false,
+        "end": "25934.40",
+        "points": [
+          "25884.600000",
+          "25884.600000",
+          "25884.500000",
+          "25884.500000",
+          "25934.400000",
+          "25934.400000",
+          "25934.400000"
+        ],
+        "axis_labels": [
+          "Nov 14",
+          "Nov 17",
+          "Nov 20"
+        ],
+        "dates": [
+          "2026-11-14",
+          "2026-11-15",
+          "2026-11-16",
+          "2026-11-17",
+          "2026-11-18",
+          "2026-11-19",
+          "2026-11-20"
+        ],
+        "changes": [
+          "0.00",
+          "0.00",
+          "-0.10",
+          "0.00",
+          "49.90",
+          "0.00",
+          "0.00"
+        ],
+        "anchor": {
+          "index": 2,
+          "date": "2026-11-16",
+          "change": "49.90",
+          "change_pct": "0.19",
+          "changes": [
+            "0.10",
+            "0.10",
+            "0.00",
+            "0.00",
+            "49.90",
+            "49.90",
+            "49.90"
+          ],
+          "change_pcts": [
+            "0.00",
+            "0.00",
+            "0.00",
+            "0.00",
+            "0.19",
+            "0.19",
+            "0.19"
+          ]
+        }
+      }
+    },
+    {
+      "name": "strategy approval input (FIX-APPROVE)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/StrategyApproveInput",
+      "instance": {
+        "confirm": "APPROVE range-breakout@3",
+        "content_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "note": "reviewed"
+      }
+    },
+    {
+      "name": "strategy approval input without the reviewed digest is rejected (FIX2-GATE, V-8)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/StrategyApproveInput",
+      "instance": {
+        "confirm": "APPROVE range-breakout@3",
+        "note": "reviewed"
+      },
+      "valid": false
+    },
+    {
+      "name": "strategy approval input without the typed phrase is rejected (FIX-APPROVE)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/StrategyApproveInput",
+      "instance": {
+        "confirm": "approve",
+        "content_digest": "sha256:abababababababababababababababababababababababababababababababab"
+      },
+      "valid": false
+    },
+    {
+      "name": "strategy approval view (FIX-APPROVE)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/StrategyApproval",
+      "instance": {
+        "strategy_version_id": "range-breakout@3",
+        "name": "Range breakout",
+        "version": 3,
+        "semver": "3.0.0",
+        "status": "draft",
+        "reviewer": "unreviewed",
+        "content_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "run_sources": [
+          "market"
+        ],
+        "manifest_approved": false,
+        "approval": {
+          "action": "approve",
+          "manifest_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "actor_user_id": "00000000-0000-4000-8000-000000000002",
+          "actor_name": "Owner",
+          "note": "reviewed the market manifest",
+          "occurred_at": "2026-12-01T15:00:00Z",
+          "current": true
+        },
+        "live_eligible": true
+      }
+    },
+    {
+      "name": "strategy approval list, one unapproved (FIX-APPROVE)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/StrategyApprovalList",
+      "instance": {
+        "items": [
+          {
+            "strategy_version_id": "range-breakout@3",
+            "name": "Range breakout",
+            "version": 3,
+            "semver": "3.0.0",
+            "status": "draft",
+            "reviewer": "unreviewed",
+            "content_digest": "sha256:abababababababababababababababababababababababababababababababab",
+            "run_sources": [
+              "market"
+            ],
+            "manifest_approved": false,
+            "approval": null,
+            "live_eligible": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "live approval with acknowledgement (R1-13)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/ApproveRequest",
+      "instance": {
+        "proposal_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "account_id": "00000000-0000-4000-8000-000000000003",
+        "environment": "live",
+        "expires_at": "2026-12-01T15:01:00Z",
+        "live_acknowledged": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "$comment": "Hand-authored from Alpaca's public Trading API docs (GET /v2/account). Not a captured response; synthetic values.",
+  "body": { "id": "00000000-0000-4000-8000-0000000000a1", "account_number": "PA0SYNTHETIC", "status": "ACTIVE", "currency": "USD", "cash": "25884.60", "buying_power": "51769.20", "equity": "25884.60" }
+}

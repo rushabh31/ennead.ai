@@ -1,0 +1,164 @@
+---
+title: "Deployment"
+description: "The two Docker images, the Compose topology in deploy/, its overlays, secrets and environment variables, and what is design intent only."
+---
+
+The desk ships as two OCI images and a Compose bundle in `deploy/`. This page describes what is actually in the repository. The hosted, multi-cell deployment in the specification is design intent and is marked as such below.
+
+## Images
+
+| Image | Dockerfile | Contents |
+|---|---|---|
+| `desk` (`DESK_IMAGE`) | `Dockerfile.desk` | `deskctl` (API with the embedded UI, account worker, migrator), the built UI, fixtures and strategies, the PostgreSQL 16 client tools (`postgresql-client-16`) |
+| `desk-research` (`RESEARCH_IMAGE`) | `Dockerfile.research` | The Python 3.13 research worker in a `uv`-built virtualenv, plus fixtures |
+
+### Dockerfile.desk
+
+Three stages:
+
+1. `web`: `node:25-slim`, installs pnpm, runs `pnpm install --frozen-lockfile` and `pnpm exec vite build` for `apps/desk-web`. Runs on the build machine's own architecture, because the UI is static files.
+2. `build`: `rust:1-bookworm` with `SQLX_OFFLINE=true`. It cross-compiles `cargo build --release --locked -p deskctl` for `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu` (build argument `TARGETARCH`, `CARGO_BUILD_JOBS` default 3). Migrations, fixtures, strategies and contracts are copied in because they are compiled into the binary.
+3. `runtime`: `debian:bookworm-slim`, system user `desk` (uid and gid 10001, no shell), directories `/var/lib/desk/evidence` and `/var/lib/desk/simstate`. Entry point `deskctl`, default command `--help`.
+
+Runtime environment baked in: `DESK_WEB_DIR=/usr/share/desk/web`, `DESK_FIXTURES_DIR=/usr/share/desk/fixtures`, `DESK_STRATEGIES_DIR=/usr/share/desk/strategies`, `DESK_SIM_STATE_DIR=/var/lib/desk/simstate`. The container runs as `10001:10001`.
+
+### Dockerfile.research
+
+`python:3.13-slim` and `ghcr.io/astral-sh/uv:0.10.8`. It runs `uv sync --frozen --no-dev`, runs as uid 10001, and starts `research-worker --provider fixture` by default (Compose overrides this to `--provider profile`).
+
+### Pinned base images
+
+Every base image is pinned by digest. `deploy/release.lock` holds `PG_IMAGE`, `DEBIAN_IMAGE`, `PYTHON_IMAGE`, `NODE_IMAGE`, `RUST_IMAGE`, `UV_IMAGE` and `OLLAMA_IMAGE`. `scripts/release-lock.sh` resolves the tags to digests with `docker buildx imagetools inspect`, rewrites `deploy/release.lock` and the `ARG` defaults of both Dockerfiles (it needs registry access). `deskctl init` refuses a lock line that is not pinned with `@sha256:`. The lock has no `DESK_IMAGE` or `RESEARCH_IMAGE` line yet, so `init` uses the local tags `desk:local` and `desk-research:local`.
+
+### Build context
+
+`.dockerignore` is an allow-list: everything is excluded except `Cargo.toml`, `Cargo.lock`, `crates`, `services`, `apps`, `tests/acceptance`, `db`, `fixtures`, `strategies` and `contracts`, minus `target`, `node_modules`, `dist`, virtualenvs, caches, any `.env` file and test output. Secrets and local state never enter a build.
+
+## Compose topology
+
+`deploy/compose.yaml` (project name `research-desk`) is the local paper topology, derived from `docs/requirements/appendix/compose.yaml`.
+
+```text
+                127.0.0.1:8080
+                      │
+   ┌──────────────────┴───────────────────────────────────────────┐
+   │ network "front"                                              │
+   │   api ──────────────────────────────── ollama (profile only) │
+   └───┬──────────────────────────────────────────────────────────┘
+       │
+   ┌───┴──────────────────────────────────────────────────────────┐
+   │ network "book" (internal: true, no outbound access)          │
+   │   postgres   migrate (one-shot)   account-worker   research  │
+   └──────────────────────────────────────────────────────────────┘
+   volumes: pgdata, evidence, simstate, ollama
+```
+
+| Service | Image | Command | Secrets | Notes |
+|---|---|---|---|---|
+| `postgres` | `PG_IMAGE` | stock | `db_admin` | Volume `pgdata`; healthcheck `pg_isready` over TCP; limit 1 CPU, 1 GB |
+| `migrate` | `DESK_IMAGE` | `migrate --bootstrap-roles --load-reference --seed --setup-token-file /run/secrets/setup_token` | `db_admin`, `db_api`, `db_worker`, `db_research`, `setup_token` | One-shot (`restart: "no"`); waits for a healthy postgres |
+| `api` | `DESK_IMAGE` | `serve --listen 0.0.0.0:8080` | `db_api`, `service_token` | Published only on `127.0.0.1:8080`; networks `book` and `front`; health check `deskctl health --local` |
+| `account-worker` | `DESK_IMAGE` | `worker --gateway simulator` | `db_worker` | Mounts `evidence` and `simstate`; simulator state is the venue's truth, so no other service mounts it |
+| `research` | `RESEARCH_IMAGE` | `research-worker --provider profile` | `db_research`, `service_token` | `DESK_API_URL=http://api:8080`; waits for a healthy `api`; limit 1 CPU, 1 GB |
+| `ollama` | `OLLAMA_IMAGE` | stock | none | Only with `--profile ollama`; third-party image, never started by default |
+
+All desk services share hardening: `read_only: true` root filesystem with `tmpfs: /tmp`, `no-new-privileges`, `cap_drop: [ALL]`, `restart: unless-stopped`, and 1 CPU with 512 MB (1 GB for `research`). Start order is enforced by `depends_on`: `postgres` healthy, then `migrate` completed, then `api` healthy, then `research`.
+
+The `book` network is `internal: true`, so no desk service can reach the internet by default: the default stack has no broker egress and no model egress. Outbound access exists only in the overlays below, for exactly one service each.
+
+### Common environment
+
+Set on `migrate`, `api`, `account-worker` and `research`: `DESK_DB_HOST=postgres`, `DESK_DB_NAME=desk`, `DESK_MODE=paper`. Passwords come from the mounted secret files, never from environment values.
+
+| Variable | Where | Meaning |
+|---|---|---|
+| `DESK_SERVICE_TOKEN_FILE` | `api`, `research` | Path to the service token for `/internal/v1` |
+| `DESK_LIVE_TRADING` | `api`, `account-worker` | Operator flag. Passed from `deploy/.env` or the shell; only the exact value `enabled` turns live on. Default unset |
+| `DESK_SIM_STATE_DIR` | `account-worker` | `/var/lib/desk/simstate` |
+| `DESK_API_URL` | `research` | `http://api:8080` |
+| `DESK_FIXTURES_DIR` | `research` | `/usr/share/desk/fixtures` |
+
+## Installing
+
+```bash
+# 1. secrets, deploy/.env and the one-use sign-in URL
+deskctl init
+
+# 2. build the images from this checkout (omit the overlay file to use released images)
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+
+# 3. verify
+deskctl doctor
+```
+
+`deploy/compose.build.yaml` builds `desk:local` (service `migrate`) and `desk-research:local` (service `research`) and sets `pull_policy: never` on the services that reuse them.
+
+The sign-in URL printed by `init` is `http://127.0.0.1:8080/setup?token=...`, usable once within 24 hours. `init` binds to `127.0.0.1` only and `--mode paper` only in this release.
+
+## Secrets
+
+`deskctl init` creates `deploy/secrets/` (mode 0700) with six random 64-character files: `db_admin`, `db_api`, `db_worker`, `db_research`, `service_token`, `setup_token`. File mode is 0600 on macOS and 0644 on Linux (the non-root containers need the read bit on a bind mount; the 0700 directory keeps other host users out). Compose mounts them at `/run/secrets/<name>`.
+
+<Callout type="warn" title="Keep secrets out of the backup and out of git">
+
+`deploy/secrets` is not part of `deskctl backup`; keep it separately and protected. Never put a key or secret value into `deploy/.env` or `deploy/env.example`; name a file under `deploy/secrets` instead (paths are relative to `deploy/`).
+
+</Callout>
+
+## Overlays
+
+Overlays are extra `-f` files layered over `deploy/compose.yaml`. They only ever add egress to one named service.
+
+### compose.paper-broker.yaml
+
+Routes the account worker to **Alpaca paper**. The worker fixes the base URLs to Alpaca's paper hosts (`https://paper-api.alpaca.markets`, `wss://paper-api.alpaca.markets/stream`); no variable can point it elsewhere. It sets `DESK_ALPACA_CHECK=worker` on the API, `command: [worker, --gateway, alpaca-paper]`, `DESK_GATEWAY=alpaca-paper`, the key files `alpaca_key_id` and `alpaca_secret` from `deploy/secrets/`, and adds the `broker-egress` network. Optional variables: `DESK_ALPACA_SYMBOL_MAP` (maps the synthetic `SYN:KITE` to a real paper-tradable ticker), `DESK_MARKET_DATA=paper`, `DESK_MARKET_POLL_SECS` (1 to 3600, default 5), `DESK_MARKET_FEED` (`iex` or `sip`, default `iex`) and the `ALPACA_DATA_PAPER_*_FILE` key files. The header of the file documents the full switch-on sequence, ending with `deskctl connection switch --to alpaca --reason "..."`.
+
+One desk account per Alpaca key: the worker refuses to start unless exactly one paper Alpaca connection exists. Switching back to the simulator is only possible while the account has no fill from Alpaca.
+
+### compose.model-egress.yaml
+
+Lets only the research worker call model providers. Sets `DESK_ALLOW_MODEL_EGRESS=1`, adds the `model-egress` network and mounts optional key files (`MODEL_OPENAI_KEY_FILE`, `MODEL_ANTHROPIC_KEY_FILE`, `MODEL_GOOGLE_KEY_FILE`, `MODEL_OPENROUTER_KEY_FILE`, `MODEL_GROQ_KEY_FILE`, `MODEL_CUSTOM_KEY_FILE`, and `MODEL_PRICE_TABLE_FILE` for prices). An unset key mounts `/dev/null`, which the worker treats as no credential. The research worker still holds no broker token and no cash access. See [Model gateway](/docs/research/model-gateway).
+
+### compose.live.yaml
+
+<Callout type="error" title="Live trading: off by default, gated, never exercised against the real service">
+
+This overlay adds a separate worker `account-worker-live` (profile `live`, gateway `alpaca-live`) and the live key mounts. Alpaca live, and live Target 2, have never been exercised against the real service. It does nothing unless **all** of the following hold, each checked by the API and again by the worker at send time: `DESK_LIVE_TRADING=enabled` on the API and the worker; the user completed all five live-access steps and unlocked by typing GO LIVE; the live authority is unexpired and unrevoked; the account's active connection is Alpaca live; and the run is a Market run (fixture runs never route live). Robinhood live is refused. Any missing or unreadable condition fails closed as `LIVE_DISABLED`.
+
+</Callout>
+
+Without `--profile live` the live worker never starts; without the flag it refuses to start. Unset live key files mount `/dev/null`, which also fails closed. Do not treat this overlay as a recommendation: read [Live trading](/docs/live-trading) first and start, if at all, with the smallest limits you can set.
+
+## Optional local inference
+
+```bash
+docker compose -f deploy/compose.yaml --profile ollama up -d
+```
+
+`research` reaches Ollama at `http://ollama:11434` over the internal `book` network; no key is needed.
+
+## Environment reference
+
+`deploy/env.example` lists the optional variables of `deploy/.env`:
+
+| Variable | Meaning |
+|---|---|
+| `DESK_LIVE_TRADING` | Operator flag, exact value `enabled` |
+| `ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE` | Live order key files |
+| `DESK_ALPACA_LIVE_SYMBOL_MAP` | JSON desk symbol to live ticker for the live worker |
+| `DESK_MARKET_DATA` | `paper` turns on the Alpaca data ingest for the paper worker; unset is off |
+| `DESK_MARKET_DATA_LIVE` | `live` (default when the live overlay runs) |
+| `DESK_MARKET_POLL_SECS` | Poll interval, 1 to 3600, default 5 |
+| `DESK_MARKET_FEED` | `iex` or `sip`, default `iex` |
+| `ALPACA_DATA_PAPER_KEY_ID_FILE`, `ALPACA_DATA_PAPER_SECRET_FILE` | Paper data key files |
+| `ALPACA_DATA_LIVE_KEY_ID_FILE`, `ALPACA_DATA_LIVE_SECRET_FILE` | Live data key files |
+
+Worker-side tuning variables read by the account worker include `DESK_RECONCILE_SECS` (default 30 s), `DESK_DECISION_DEADLINE_SECS` (default 345) and `DESK_SIM_FAULTS` (simulator fault injection, for tests). For the full inventory see [Configuration](/docs/getting-started/configuration).
+
+## Design intent (not yet implemented)
+
+<Callout type="info" title="Specification only">
+
+The specification chapter "Local package and hosted deployment" describes versioned releases as signed OCI images for Linux amd64 and arm64 with a signed checksum manifest and an `./deskctl init` run from an extracted bundle; a hosted profile (stateless regional edge, account-cell execution fleet, autoscaled research workers behind a private model egress gateway, managed PostgreSQL with replication and PITR, encrypted object storage); optional telemetry and analytics profiles; and a local baseline target of 4 CPU cores, 8 GB RAM and 20 GB free disk. None of the hosted pieces exist in this repository. What exists is the local Compose bundle above, with images built from the checkout and an unpublished `release.lock`.
+
+</Callout>

@@ -1,0 +1,71 @@
+---
+title: "Candidate ranking"
+description: "The two-stage screen and the scorer@1 formula that pick the instrument and strategy pair, with the rejection codes and tie-breaks."
+---
+
+Ranking is in `crates/strategy/src/screen.rs` (stage 1) and `crates/strategy/src/rank.rs` (stage 2). Both are pure: they read a `SessionFixture`, a `ScreenPolicy` and the list of approved strategy ids, and return rows. Golden values are in `contracts/test-vectors/numeric.json#scoring`.
+
+## Stage 1: screen
+
+`screen(fx, policy)` walks the fixture's `screen.rows` and assigns the first applicable exclusion, in this order:
+
+| Order | Condition | `RejectionCode` |
+|---|---|---|
+| 1 | Symbol not in `allowed_symbols` of the mandate policy | `NOT_IN_UNIVERSE` |
+| 2 | No quote at the decision time | `NO_EXECUTABLE_QUOTE` |
+| 3 | `warmup_ok` is false | `WARMUP` |
+| 4 | Quote spread above `max_spread_bp` | `SPREAD_LIMIT` |
+
+Rows sort by `conservative_edge_upper` descending, then `dollar_volume` descending, then instrument id ascending. Eligible rows beyond `top_k` (3 in the fixtures) are marked `CAPACITY` and are not evaluated further. Spread is `market::spread_bp(bid, ask)` from the decision quote, not a stored number.
+
+## Stage 2: score_pair
+
+For each shortlisted instrument, every `(instrument, strategy version)` pair in the fixture's `pairs.rows` is scored. `PairInput` carries `lower_bound`, `es95`, `lambda`, `reserved_capital`, the observed `spread_bp`, and the booleans `model_support`, `executable_quote`, `capacity_ok` and `stress_ok`.
+
+```text
+score_bp = round_half_even( (lower_bound - lambda * es95) * 10000 / reserved_capital , 2 )
+```
+
+All of it is `Decimal`, with checked arithmetic; an overflow or a non-positive `reserved_capital` returns `NO_MODEL_SUPPORT`. Worked case from the vector: KITE with `event-continuation@3`, `lower_bound` 7.20, `es95` 36.00, `lambda` 0.10, reserved capital 2000.00 gives `(7.20 - 3.60) * 10000 / 2000.00 = 18.00` bp, `Eligible`.
+
+### Rejection order inside `score_pair`
+
+No score is computed when the first three hold; after a score exists the rest apply in order.
+
+| Order | Check | Code | Score returned |
+|---|---|---|---|
+| 1 | `spread_bp > max_spread_bp` | `SPREAD_LIMIT` | none |
+| 2 | `model_support` false | `NO_MODEL_SUPPORT` | none |
+| 3 | no executable quote (needs bid > 0, ask at least bid, both sizes > 0) | `NO_EXECUTABLE_QUOTE` | none |
+| 4 | `lower_bound` or `es95` missing | `NO_MODEL_SUPPORT` | none |
+| 5 | `lower_bound <= 0` | `LOWER_BOUND_NOT_POSITIVE` | yes |
+| 6 | `score <= 0` | `SCORE_NOT_POSITIVE` | yes |
+| 7 | `capacity_ok` false | `CAPACITY` | yes |
+| 8 | `stress_ok` false | `STRESS_LIMIT` | yes |
+
+A pair passing all checks is `Eligible` with `score_bp`. Otherwise it is `Skipped` with the code. A pair whose instrument was excluded in stage 1, or whose strategy version is not in the mandate's approved list, is forced to `Skipped` with the stage-1 code or `NOT_IN_UNIVERSE` and loses its score.
+
+## Ordering and selection
+
+`display_order` sorts in three classes: Eligible, then Skipped with a score, then Skipped without one (screen order is kept). Within a scored class: higher `score_bp`, then lower `es95`, then strategy version id ascending. The vector adds "lower incremental cost" before the id; the code has no cost input at this stage, so the tie-break is `es95` then id.
+
+The `Ranking` result holds:
+
+- `pairs`: the display order,
+- `selected` and `runner_up`: the first two Eligible pairs across instruments,
+- `strongest_rejection`: the code of the best Skipped pair, shown when nothing is eligible,
+- `ranking_id`: the canonical digest of `pairs`, and `scorer_version` `scorer@1`.
+
+If `selected` is empty the run abstains with the strongest rejection (for example `SPREAD_LIMIT` on `wide-spread-session`, where the KITE quote spread is 24 bp against the default 15 bp ceiling).
+
+## Why text
+
+`why_for` produces the one-line "why" per candidate from the codes, never from a model. Examples: `Observed spread of 24 bp exceeds the 15 bp mandate limit.`, `Tail-loss penalty exceeds the lower bound on mean payoff.`, `No calibrated model supports this pair.` For an eligible top pair it says whether a confirmed issuer release (evidence with `known_at` before the decision cutoff, not syndicated, not commentary) backed it.
+
+## From a pick to a proposal
+
+`strategy::build_proposal` (`crates/strategy/src/baseline.rs`) turns `ranking.selected` into the baseline `Proposal`: side `buy`, order type `limit`, quantity from `risk::size_long`, the strategy's `exit_policy`, evidence refs of the confirmed releases in the snapshot, and the runner-up. It refuses a manifest that does not match the selected pair and validates the final target against the sized quantity. The Python crew can propose instead; the server recomputes the same figures. See [sizing](/docs/trading/execution) and [proposals](/docs/research/proposals).
+
+## Market runs
+
+A Market run has no fixture pairs. The scoring source is `storage::scoring`: `NoCalibration` is the default, so with no calibration the run abstains with `NO_MODEL_SUPPORT`. A qualifying calibration builds the proposal from the run's own snapshot in `storage::market_proposal`: the entry limit is the latest ask and exits resolve from `relative_exit` at that limit.

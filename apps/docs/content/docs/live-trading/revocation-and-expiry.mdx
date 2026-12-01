@@ -1,0 +1,96 @@
+---
+title: "Revocation and expiry"
+description: "How live authority ends - by revoke, by wall-clock expiry or by re-lock - and what happens to open orders and positions afterwards."
+---
+
+<Callout type="error" title="Never exercised live">
+
+The behaviour below is verified by tests against mocks and loopback servers. Alpaca live and live Target 2 have never been exercised against the real service, so cancel and exit behaviour at the real venue is unproven.
+
+</Callout>
+
+Live authority can end in three ways. All three make the account stop taking new risk; none of them sells a position.
+
+| Way | Trigger | Recorded as |
+|---|---|---|
+| **Revoke** | A human calls `POST /v1/live-access/revoke` | `revoked_at`, `revoked_by`, `revoke_reason`; event `revoke` |
+| **Expiry** | Wall clock reaches `authority_expires_at` | `unlocked_at` cleared; event `expire` |
+| **Re-lock** | A human edits broker, limits or authority after unlock | `unlocked_at` cleared; event `relock` |
+
+## Authority lifetime
+
+Step 4 stores an absolute wall-clock `authority_expires_at` chosen from `session`, `7d` or `30d` (see [the five steps](/docs/live-trading/live-access-steps#step-4-authority)). The gate compares `now >= authority_expires_at` with the **wall clock** passed as a parameter, never the run's simulated clock. At the exact expiry instant the authority is already expired.
+
+Nothing in the database fires at expiry, so `desk.account.entry_enabled` can briefly outlive the authority. That gap is closed by checks, not by a timer:
+
+- **T1** and the **worker's send-time check** compare `now` against `authority_expires_at` on every entry (`live_ready` returns `AuthorityExpired`).
+- **Lazy downgrade.** The next `GET /v1/live-access` or any live-access write runs `expire_if_due` in `crates/storage/src/live_access.rs`: it clears `unlocked_at`, sets `live_disabled_reason = 'Live authority expired.'`, turns `entry_enabled` off, withdraws live entries and logs an `expire` event.
+- **Worker sweep.** The account worker's supervisor calls `withdraw_expired_entries` for live accounts (`services/account-worker/src/supervisor.rs`, `withdraw_if_expired`), so working entries are cancelled without waiting for an API read. A failure there is logged and never holds back supervision of the position.
+- The web client schedules a re-read at the expiry (`apps/desk-web/src/state/liveWatch.ts`), and also re-reads on every `LIVE_DISABLED` answer.
+
+The `authority_expiry` account guard is locked on in the live book (see below).
+
+## Revoke
+
+`POST /v1/live-access/revoke` with `{reason}` (1 to 500 characters after trim). Human session only, scope `live:unlock` or `risk:pause`; a service or research principal is 403 `FORBIDDEN`. It works with the operator flag on or off.
+
+In one transaction it:
+
+1. sets `revoked_at`, `revoked_by`, `revoke_reason`, and clears `unlocked_at`;
+2. sets `desk.account.entry_enabled = false` with reason `Live trading was revoked.`;
+3. queues the cancel of every live entry that is not yet filled;
+4. bumps `revision`, logs a `revoke` event and an activity line of kind `Live`.
+
+Revoke is idempotent: revoking a locked account returns 200 with the current state. The Revoke button stays enabled whenever `revocable` is true, including after expiry. In the UI it is under Safety controls.
+
+A revoked account stays revoked until a new GO LIVE. While `revoked_at` is set, `live_ready` refuses with `Live trading was revoked. Unlock again to trade live.`
+
+## What happens to orders
+
+The three withdrawn entry states, from `WITHDRAWN_ENTRY_STATES` in `crates/storage/src/live_access.rs`:
+
+| Intent state | What happens |
+|---|---|
+| `risk_accepted`, `ready` (not yet sent) | Cancelled locally by the worker; the cash reservation is released |
+| `acknowledged`, `partially_filled` (working at the venue) | State moves to `cancel_pending` and a `cancel.requested` outbox row is written; the cancel goes to Alpaca live |
+| `submitting`, `submission_unknown` | Not withdrawn directly: the worker resolves them first, because a send already under way may still land |
+
+A fill that races the cancel is booked, and only the unfilled remainder is cancelled (see [ledger](/docs/economics/ledger) and [booking](/docs/economics/booking)).
+
+## What happens to open positions
+
+**They are not sold.** Risk-reducing orders still route after a revoke or expiry, as long as the operator flag is on:
+
+- protective stops and exits,
+- cancels,
+- the user's flatten of an open live position.
+
+The gate for these (`LiveAction::Exit` in `crates/domain/src/live.rs`) needs only `operator_enabled` and a live account. It deliberately ignores the step-1 connection, the paper proof, revoke, unlock and expiry. The order goes to the intent's own `alpaca_live` gateway, so changing the account's chosen connection later cannot strand a position.
+
+The consequences to plan for:
+
+- **Flag on:** the live worker keeps supervising. Stops, exits and flatten keep working.
+- **Flag off:** the live worker does not run, so nothing from the desk can exit. An open live position relies on the stop already resting at the broker. Turning the flag off while holding a position is therefore not a safe "stop button".
+
+## Re-lock
+
+Any change to broker, limits or authority after unlock clears `unlocked_at`, turns `entry_enabled` off (`Live trading is locked.`), withdraws working entries and logs `relock` with the changed step. A new GO LIVE is required. Re-choosing the broker or its credential reference while the account holds exposure is refused with 409.
+
+## Guards that stay on
+
+Migration `0017_live_gate_hardening.sql` adds the CHECK `account_guard_live_locked`: in the live book the guards `daily_loss`, `stale_data`, `uncovered` and `authority_expiry` cannot be switched off (422 `VALIDATION`, nothing changes). The paper book has none locked. See `contracts/test-vectors/live-access.json#guards`.
+
+## Strategy approvals can void an entry too
+
+Separately from authority, the worker's sweep also cancels live entries whose strategy version no longer passes `check_strategy` (for example a manifest digest changed after approval, or the approval was withdrawn). See [failure modes](/docs/live-trading/failure-modes#the-strategy-gate).
+
+## Diagnosing
+
+```sql
+-- as an authorised role, tenant-scoped (RLS): the audit trail of live access
+SELECT event_id, step, actor_user_id, revision, detail, occurred_at
+  FROM desk.live_access_event
+ ORDER BY event_id DESC LIMIT 20;
+```
+
+`step` is one of `broker`, `limits`, `authority`, `unlock`, `revoke`, `relock`, `expire`. The table is append-only. See also [troubleshooting](/docs/operations/troubleshooting).

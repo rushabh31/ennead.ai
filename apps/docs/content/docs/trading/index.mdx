@@ -1,0 +1,74 @@
+---
+title: "Trading"
+description: "How a proposal becomes a scored, sized, gated, executed and supervised paper (or gated live) trade, and which crate owns each step."
+---
+
+The research crew proposes. Everything on this page is deterministic Rust: it scores candidates, sizes the position, applies the mandate gates, sends the order through a broker adapter, supervises the position, and reconciles the books with the venue. A model's text never advances a trade; see [invariants](/docs/concepts/invariants).
+
+## Pipeline
+
+```text
+ fixture session or Market data
+        |
+        v
+  screen (stage 1)        crates/strategy/src/screen.rs
+        |  shortlist (top_k)
+        v
+  score pairs (stage 2)   crates/strategy/src/rank.rs        scorer@1
+        |  selected + runner-up
+        v
+  size_long               crates/risk/src/sizing.rs
+        |  quantity, reservation, planned loss, stress loss
+        v
+  T1 gates                crates/risk/src/gates.rs + policy.rs
+        |  first failing GateCode, or accept
+        v
+  order reducer + T2      crates/execution/src/order.rs, services/account-worker/src/dispatch.rs
+        |  BrokerAdapter.submit
+        v
+  venue (simulator | Alpaca paper | Alpaca live, gated)
+        |  fills
+        v
+  booking + ledger        see /docs/economics/booking
+        |
+        v
+  supervisor              crates/execution/src/exits.rs, crates/storage/src/positions.rs
+        |  stop, scale-out, Target 2, trailing, time stop
+        v
+  reconciliation          crates/storage/src/reconcile.rs
+```
+
+Each arrow is a pure function or a single transaction. Pure crates take time and snapshots as parameters and never read the wall clock; the DB-touching code lives only in `crates/storage` and the worker.
+
+## Two run sources
+
+A run is either a **fixture** run or a **Market** run, fixed at start and frozen afterwards (migration `0014`).
+
+| | Fixture run | Market run |
+|---|---|---|
+| Prices | Synthetic session in `fixtures/` | Ingested Alpaca quotes, bars and news ([market data](/docs/trading/market-data)) |
+| Clock | Simulated, bar *i* = `2026-11-20T15:00:00Z + i min` | Wall clock, session minute |
+| Venue | Simulator, or Alpaca paper | Alpaca paper, or Alpaca live behind the gate; never the simulator |
+| Strategy versions | `strategies/*/manifest.json` | `strategies/market/*/manifest.json` |
+| Exits | Absolute prices in the manifest | `relative_exit` resolved from the actual fills |
+
+## Money
+
+Every money, price and quantity field in this section is a `Decimal` (Rust `rust_decimal`, Python `Decimal`) and a string in JSON and TypeScript. Receipt and proposal money is exactly 2 dp, half-even.
+
+<Callout type="warn" title="Live trading is off by default and gated">
+
+Alpaca live routing exists but needs all of: operator flag `DESK_LIVE_TRADING=enabled` on the API and worker, the five live-access steps plus typing GO LIVE, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. Alpaca live, and live Target 2, have never been exercised against the real service. See [live trading](/docs/live-trading).
+
+</Callout>
+
+<Cards>
+  <Card title="Strategies" href="/docs/trading/strategies">Manifests, versions, approval and the Target 2 versions.</Card>
+  <Card title="Candidate ranking" href="/docs/trading/candidate-ranking">The two-stage screen and the scorer.</Card>
+  <Card title="Risk and mandates" href="/docs/trading/risk-and-mandates">Mandate fields and every gate with its code.</Card>
+  <Card title="Execution" href="/docs/trading/execution">Sizing, the order state machine and the dispatch loop.</Card>
+  <Card title="Brokers" href="/docs/trading/brokers">The adapter trait and the four venues.</Card>
+  <Card title="Supervisor" href="/docs/trading/supervisor">Stops, targets, Target 2 and the session-close flatten.</Card>
+  <Card title="Reconciliation" href="/docs/trading/reconciliation">Breaks and operator dispositions.</Card>
+  <Card title="Market data" href="/docs/trading/market-data">Feeds, universe and staleness.</Card>
+</Cards>

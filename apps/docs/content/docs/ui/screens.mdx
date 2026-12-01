@@ -1,0 +1,181 @@
+---
+title: "Screens"
+description: "Every route of the Ennead app, grouped as the navigation rail groups them, with what each screen shows and the API endpoints that feed it."
+---
+
+The app has 17 routes, defined in `apps/desk-web/src/routes.ts` (`names`, `groups`, `quick`) and mapped to components in `apps/desk-web/src/screens/index.ts`. Routing is hash based: `#desk`, `#room`, `#golive` and so on. An unknown hash falls back to `desk`. `go(key)` closes any open dialog before navigating.
+
+Paper and Live share every screen. The book switch changes which account's data a screen reads (`Screen key={mode}` in `App.tsx` remounts the screen on a switch); it does not change the layout.
+
+All endpoints below are on the public `/v1` surface and are listed in [Public API v1](/docs/api/public-v1). Money fields in every response are Decimal strings, and the screens only format them.
+
+## Navigation
+
+```text
+Rail groups (routes.ts `groups`)
+  Trading             desk  opportunities  room  orders  receipts  mandates  guard
+  Agents & research   models  studio  strategies  lab  performance
+  Administration      providers  brokers  golive  settings  audit
+
+Bottom navigation on small screens (`quick`)
+  Desk  Ideas(opportunities)  Agents(room)  Positions(orders)  More
+```
+
+`Ctrl/Cmd+K` opens "Ask the desk" from anywhere (`App.tsx` registers the listener once in a layout effect). The room entry in the rail and bottom nav carries a badge with the number of decisions waiting on you.
+
+## Trading
+
+### Desk (`#desk`)
+
+Decisions first. A strip of five account stats and a "New research run" button; below it, "Needs you" (a queue of items that need a human, one at a time, or an all-clear card) beside "What the crew is watching" (the nine roles and the next triggers); then the equity chart and an "Opportunity radar" of the top three candidates.
+
+| Data | Endpoint |
+|---|---|
+| Account stats | `GET /v1/accounts/{accountId}/summary` |
+| Needs-you queue | `GET /v1/accounts/{accountId}/attention` (the queue is built only from this read; all-clear also needs the guard to pass) |
+| Runs and crew state | `GET /v1/accounts/{accountId}/runs` |
+| Candidates / radar | `GET /v1/accounts/{accountId}/opportunities/latest` |
+| Equity chart | `GET /v1/accounts/{accountId}/equity-history` |
+| Held shares for the flatten dialog | `GET /v1/accounts/{accountId}/orders` |
+| New run | `POST /v1/mandates/{mandateId}/runs` |
+
+### Opportunities (`#opportunities`)
+
+The ranked candidate list from the latest evaluation, with a filter (All, per state, Watchlist), the last-evaluation time in the workspace time zone and the next trigger. A row opens a candidate dialog.
+
+Feeds: `GET /v1/accounts/{accountId}/opportunities/latest`, `GET /v1/workspace/preferences` (watchlist, time zone).
+
+### Agent Room (`#room`)
+
+The live view of one run, in `apps/desk-web/src/room/`. A run picker and run header, then four views chosen by a segmented switch: Live, Story, Crew and Evidence (`room/ViewSwitch.tsx`). It shows the trade view and chart, the transcript, the plan, the call card with your decision, and the clock controls. Market (wall-clock) runs show the market-data line, have no scrub or speed controls and count down the decision expiry; an expired decision can be requoted into a new run.
+
+| Data | Endpoint |
+|---|---|
+| Run header | `GET /v1/runs/{runId}` |
+| Room projection (crew, lanes, phases, votes, quote) | `GET /v1/runs/{runId}/snapshot` |
+| Event stream | `GET /v1/runs/{runId}/events` (SSE; JSON page for gap fill), see [Architecture](/docs/ui/architecture) |
+| Evidence cards | `GET /v1/runs/{runId}/evidence` |
+| Plan options for a decision | `GET /v1/decisions/{decisionId}/plan-options` |
+| Approve / decline / requote | `POST /v1/decisions/{decisionId}/approve`, `.../decline`, `.../requote` |
+| Requote a Market run | `POST /v1/runs/{runId}/requote` |
+| Clock | `POST /v1/runs/{runId}/clock` |
+| Receipt | `GET /v1/runs/{runId}/receipt` |
+
+In the live book, Approve opens a "Review live order" dialog (`components/ReviewDialog.tsx`) showing the final terms with an acknowledgement before the order can be sent.
+
+### Positions & orders (`#orders`)
+
+The order journal for the active book: active runs (Accepted, Partial fill, Open, Exiting) and closed ones. A partial fill with unprotected shares shows a notice. A closed run whose receipt is still provisional says so beside its state.
+
+Feeds: `GET /v1/accounts/{accountId}/orders`, `GET /v1/accounts/{accountId}/summary`, and `GET /v1/accounts/{accountId}/receipts` for receipt status.
+
+### Trade receipts (`#receipts`)
+
+The receipt archive: reconciled fills, retained decisions and attributed costs. A row opens the receipt dialog. See [Receipts](/docs/economics/receipts).
+
+Feeds: `GET /v1/accounts/{accountId}/receipts`, `GET /v1/trades/{tradeId}/receipt`.
+
+### Mandates (`#mandates`)
+
+One tile per mandate with pause/resume and edit. "Pause all entries" is the account pause, so every mandate then shows as paused. A mandate with no active revision is a draft.
+
+Feeds: `GET /v1/accounts/{accountId}/mandates`. Writes: `POST /v1/accounts/{accountId}/mandates`, `PATCH /v1/mandates/{mandateId}`, `POST .../activate`, `POST .../pause`, `POST .../reset-loss-limits`. See [Risk and mandates](/docs/trading/risk-and-mandates).
+
+### Safety controls (`#guard`)
+
+Four slabs, each stating what it stops and what it leaves alone, plus the automatic guards.
+
+| Slab | Action |
+|---|---|
+| Pause new entries | `POST /v1/accounts/{accountId}/pause` and `/resume` |
+| Cancel working orders | `POST /v1/accounts/{accountId}/orders/cancel-working` |
+| Flatten everything | `POST /v1/accounts/{accountId}/flatten/preview`, then `POST /v1/accounts/{accountId}/flatten` |
+| Revoke live authority | `POST /v1/live-access/revoke` |
+
+The automatic guards read and write `GET`/`PUT /v1/accounts/{accountId}/guards`. In the live book the guards `stale_data`, `uncovered` and `authority_expiry` are shown checked and disabled, because the server answers 422 if you try to switch them off (`LIVE_LOCKED_GUARDS` in `src/api/types.ts`). An unreadable journal never blocks pausing, since pausing reduces risk.
+
+## Agents and research
+
+### Model routing (`#models`)
+
+One model per agent, staged, then published together. Cards show capability pips and speed; presets stage a whole routing at once.
+
+Feeds: `GET /v1/model-catalog`, `GET /v1/model-routing/summary`, `GET /v1/model-routing/presets`, `GET /v1/model-profiles`, `GET /v1/providers`. Writes: `POST /v1/model-routing/presets/{presetKey}/stage`, `POST /v1/model-routing/discard`, `POST /v1/model-routing/publish`. See [Model gateway](/docs/research/model-gateway).
+
+### Agent Studio (`#studio`)
+
+The role list and the profile form for one role: instructions, tools, budgets, fallbacks. Test on fixture evidence, then publish.
+
+Feeds: `GET /v1/model-profiles`. Writes: `PUT /v1/model-profiles/{profileId}/draft`, `DELETE .../draft`, `POST .../test`, `POST .../publish`, `POST .../revoke`; `GET /v1/model-checks/{checkId}` for a test result.
+
+### Strategy library (`#strategies`)
+
+Strategy versions with their lifecycle (draft, backtest, holdout, shadow, forward_paper, canary, approved, quarantined). A version at forward paper or beyond is labelled "Paper certified"; the rest are "Research". The strategy card has a "Live approval" form: only an approved version may trade in the live book, and approval is typed as `APPROVE <strategy_version_id>` together with the content digest.
+
+Feeds: `GET /v1/strategy-versions`, `GET /v1/strategy-versions/{strategyVersionId}`, `GET /v1/strategy-approvals`. Writes: `POST .../approve`, `POST .../withdraw`. See [Strategies](/docs/trading/strategies).
+
+### Evaluation lab (`#lab`)
+
+Start and follow evaluations of a strategy version against a dataset. A running evaluation is re-read every 3 seconds while the tab is visible.
+
+Feeds: `GET /v1/evaluations`, `GET /v1/evaluations/{evaluationId}`, `GET /v1/strategy-versions`, mandates. Write: `POST /v1/strategy-versions/{strategyVersionId}/evaluations`.
+
+### Performance (`#performance`)
+
+Four KPI tiles (gross realized, broker fees, model charges and net contribution), the equity chart and the contribution table. The paper book's subtitle says "simulated results"; the live book's does not.
+
+Feeds: `GET /v1/accounts/{accountId}/performance`, summary. See [Costs](/docs/economics/costs).
+
+## Administration
+
+### Providers & API (`#providers`)
+
+Model-provider connection tiles, a "Check fixture" probe and the provider form. Credentials are vault references or a temporary session key held in server memory, never in the browser.
+
+Feeds: `GET /v1/providers`, `GET /v1/model-catalog`, `GET /v1/model-profiles`. Writes: `POST /v1/providers`, `PUT /v1/providers/{providerId}`, `POST .../probe`, `POST .../disable`, `POST .../enable`; `GET /v1/providers/{providerId}/models/{model}/capabilities`.
+
+### Broker connections (`#brokers`)
+
+Three tiles (simulator, Alpaca, Robinhood MCP) and the integration form. For a connection with a market feed, a "Market symbols" form sets the connection's market universe and data feed, which decide what a Market run may trade. Robinhood live stays refused.
+
+Feeds: `GET /v1/connections`, `GET /v1/connections?environment=live`, `GET /v1/connections/{connectionId}/market-universe` and `/market-feed`. Writes: `PUT /v1/connections/{connectionId}`, `PUT .../market-universe`, `POST .../test`, `POST .../activate`. See [Brokers](/docs/trading/brokers).
+
+### Live access (`#golive`)
+
+The five-step stepper that ends in typing GO LIVE. Full description in [Live mode](/docs/ui/live-mode). Feeds `GET /v1/live-access`.
+
+### Workspace settings (`#settings`)
+
+Preferences (theme, density, time zone, watchlist, workspace name), the data store and schema version rows. There is no "Reset workspace" button; the desk keeps its data in PostgreSQL.
+
+Feeds: `GET`/`PUT /v1/workspace/preferences`, `GET /v1/health`, `GET /v1/activity` (event count).
+
+### Activity log (`#audit`)
+
+Workspace configuration changes plus trading events, with export. The subtitle says "simulated" in the paper book and "paper and live" in the live book.
+
+Feeds: `GET /v1/activity`, `GET /v1/activity/export`.
+
+## What each screen polls
+
+`apps/desk-web/src/state/routeKeys.ts` declares which store keys a screen reads, and only those are loaded and polled while it is on view.
+
+| Route | Store keys |
+|---|---|
+| desk | candidates, mandates, orders, strategies |
+| opportunities | candidates, strategies |
+| room | orders, mandates |
+| orders | orders |
+| receipts | receipts |
+| mandates | mandates, orders |
+| guard | mandates, orders, guards |
+| models, studio | providers, profiles, catalog, presets, routingSummary |
+| strategies | strategies |
+| lab | evaluations, strategies, mandates |
+| performance | performance |
+| providers | providers, catalog, profiles |
+| brokers | connections |
+| settings, audit | activity |
+| golive | mandates (live access is read by the screen itself) |
+
+The chrome on every screen reads `me`, `prefs`, `summary`, `runs` and `liveAccess` (`SHELL_KEYS`).

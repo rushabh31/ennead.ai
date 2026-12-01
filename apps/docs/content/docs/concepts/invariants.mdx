@@ -1,0 +1,119 @@
+---
+title: "Invariants"
+description: "The non-negotiable rules of the desk, why each exists, and exactly where in the code it is enforced."
+---
+
+These are the rules the desk is built around. Each is enforced in code, not by convention, and most are enforced in more than one layer so that a bug in one does not open a hole. Reviewers check every change to `crates/`, `services/`, `db/` or UI economics against this list (the `invariants-reviewer` subagent exists for that; see [Claude Code workflow](/docs/development/claude-code-workflow)).
+
+| Invariant | Short form |
+|---|---|
+| [Live is gated](#live-orders-are-gated-not-banned) | Four conditions, checked in four layers, failing closed |
+| [Money is Decimal](#money-is-decimal-everywhere) | No floats; 2 dp half-even on receipts and proposals |
+| [Determinism](#determinism) | Pure crates take time as a parameter; digests use sorted keys |
+| [Two expiries](#two-expiries-never-mixed) | Decision expiry on the run clock, intent expiry on the wall clock |
+| [Tenancy](#tenancy) | Every private table is under RLS via `storage::tx::scoped` |
+| [Ledger](#ledger) | Each fill booked once; postings balance; append-only |
+| [Models never advance a trade](#a-models-text-never-advances-a-trade) | Agents propose; Rust decides |
+| [Research worker is sandboxed](#the-research-worker-has-no-money-access) | No broker token, no cash access |
+
+## Live orders are gated, not banned
+
+**Why.** The desk supports real-money routing to Alpaca, but it must never happen by accident, by a model, or by a stale setting. The default is off, and the rule is to fail closed: any missing or unreadable condition means `LIVE_DISABLED`.
+
+A live order is allowed only when all four hold:
+
+1. the operator flag `DESK_LIVE_TRADING=enabled` is set (exactly that string) on the API and on the worker;
+2. the user completed all five live-access steps and unlocked by typing GO LIVE;
+3. the live authority has not expired and has not been revoked;
+4. the account's active connection is Alpaca live.
+
+Robinhood live stays refused. A live strategy must also pass `live_access::check_strategy`. Agents and the research worker can never unlock live, change live limits or widen authority.
+
+**Where it is enforced.**
+
+| Layer | Location |
+|---|---|
+| Operator flag, API | `services/desk-api/src/config.rs` (`live_trading_from`: only `enabled` turns it on) |
+| Operator flag, worker | `services/account-worker/src/lib.rs` (`live_trading_enabled`) |
+| DB check | `desk.account` constraint `account_live_entry_check` (migration `0009_live_access.sql`): a live row is `entry_enabled = false` with a reason, or unlocked with `live_unlocked_at` set |
+| Gate in T1 | `storage::admission` (`accept_in_tx`): `live_disabled()` without the operator flag, then `live_access::check_entry` and `live_access::check_strategy` under the account lock |
+| Gate in risk | `risk::evaluate_gates` (`crates/risk/src/gates.rs`): a live context without `live_ready` yields `LIVE_DISABLED`; `live_ready` defaults to false |
+| Gate in T2 | `services/account-worker/src/dispatch.rs` (`live_refusal`, `live_action`) calls `storage::live_access::check_send_intent`; refusal is `local:live_disabled` |
+| Gateway allowlist | The worker only has the Alpaca live gateway when started with the flag (`GatewayKind::AlpacaLive`), so the operator flag is the sender's authority |
+| API | `LIVE_DISABLED` maps to HTTP 403 (`crates/domain/src/error.rs`) |
+
+<Callout type="warn" title="Never exercised against the real service">
+
+Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Wherever results are reported, say so. `event-continuation@6` (Market, with the Target 2 final-target exit) is the intended live version, but there is no fixed allowlist: live eligibility is decided by `check_strategy` in `crates/storage/src/live_access.rs`: a version qualifies only if its manifest lists the `market` run source and it is either `approved` with a named reviewer or approved by a tenant user (`APPROVE`) at its current content digest. `@6` ships `draft`/`unreviewed`, so it can trade live only after that approval. The fixture version `@5` has no `market` run source, so it is never live. Do not widen live further without an explicit decision. See [Live trading](/docs/live-trading).
+
+</Callout>
+
+## Money is Decimal everywhere
+
+**Why.** Binary floats cannot represent cents, and a rounding difference between components breaks reconciliation and canonical digests.
+
+- Rust uses `rust_decimal` (`Decimal`); Python uses `decimal.Decimal`; TypeScript carries money as strings and never adds or subtracts it.
+- Receipt and proposal money is exactly 2 dp, half-even.
+- Never `f64`, `float` or JS `number` for money, prices or quantities.
+
+**Where.** `crates/domain/src/money.rs` (`parse_decimal`, `fmt_dp`, `fmt2`, `Money`, `Price`, `Quantity`); `Cargo.toml` enables `rust_decimal` with `serde-with-str` so Decimals serialize as strings; the DB stores `numeric(24,8)` (for example `desk.lot.unit_cost_usd`), and `reserve_entry` rejects prices and fees not equal to `round(x, 8)`. Detail in [Money and decimals](/docs/concepts/money-and-decimals).
+
+## Determinism
+
+**Why.** The desk must be replayable: two seed-42 replays produce identical economic events, which is how regressions in sizing, gating, fills and booking are caught.
+
+- Pure crates take time as a parameter and never call `Utc::now()`. In `crates/{domain,market,features,strategy,risk,execution,sim,ledger}` the only wall-clock read is `SystemClock::now` in `crates/domain/src/time.rs`.
+- Fixture facts use sim time: bar *i* is `2026-11-20T15:00:00Z + i minutes` (`domain::time::bar_time`).
+- `serde_json` must not enable `preserve_order`: canonical digests rely on sorted keys (`crates/domain/src/digest.rs`).
+
+Detail in [Determinism](/docs/concepts/determinism).
+
+## Two expiries, never mixed
+
+**Why.** A fixture run lives in 2026-11-20 sim time. If the sim-time decision expiry were passed to the database's `reserve_entry`, which compares with `clock_timestamp()`, every fixture approval would be rejected as `invalid or expired terms`.
+
+- Decision expiry (`decision.expires_at`): run clock, checked only in T1 (`storage::admission`, `run.now_at(Some(gate.now)) >= d.expires_at`).
+- Intent expiry (`order_intent.expires_at`, `p_expiry` of `reserve_entry`): wall clock, rechecked in T2 (`storage::dispatch::recheck`, `i.expires_at <= clock_timestamp()`).
+
+Detail in [Two expiries](/docs/concepts/two-expiries).
+
+## Tenancy
+
+**Why.** One database serves several tenants. A query that forgets a tenant filter must return nothing, not another tenant's money.
+
+- Every private table has row-level security with the policy `tenant_scope`, forced for the table owner too (`ENABLE` and `FORCE ROW LEVEL SECURITY`, migration `0006_experience_billing.sql`).
+- All access goes through `storage::tx::scoped(pool, tenant)` (or `scoped_read`, `scoped_snapshot`, `with_retry`), which sets `desk.tenant_id` for the transaction.
+- Tests run handlers as the `desk_api` and `desk_worker` roles, never the superuser, or RLS proves nothing.
+
+Detail in [Tenancy](/docs/concepts/tenancy).
+
+## Ledger
+
+**Why.** The ledger is the economic source of truth, and the reconciler asserts that account cash equals the sum of broker cash postings.
+
+| Rule | Enforcement |
+|---|---|
+| Each fill is booked exactly once | `desk.journal_transaction` has `UNIQUE (tenant_id, source_key)`; keys look like `exec:E1`, `fee:E1`, `usage:<attempt>`. T3 also records the fill in `inbox` keyed by execution id (`storage::booking::book_execution`) |
+| Postings balance per currency | `desk.posting_balanced`, a deferred constraint trigger calling `desk.check_journal_balanced()`; `ledger::journal::is_balanced` in Rust; `ledger::invariants::check_balanced_cash` |
+| Append-only tables are never UPDATEd | `REVOKE UPDATE ON desk.activity, desk.trace_event, desk.pause_event, desk.journal_transaction, desk.posting, desk.lot_match FROM desk_api, desk_worker`. Corrections are reversal journals (`ledger::journal::reversal`) or new receipt revisions |
+| Lots match position, fills match executions | `ledger::invariants` (`check_lots_vs_position`, `check_filled_matches_executions`, `check_fill_bounds`, `check_mandate_reservations`, `check_protection_coverage`, `check_execution_attributed`) |
+
+See [Ledger](/docs/economics/ledger) and [Booking](/docs/economics/booking).
+
+## A model's text never advances a trade
+
+**Why.** Language models are not a control surface for money. They produce proposals as structured data; nothing in their free text can approve, size, reserve or send.
+
+**Where.** The only path from research to the core is `POST /internal/v1/runs/{runId}/proposals`, which lands in `storage::decisions::submit_proposal`. Sizing (`risk::size_long`), gating (`risk::evaluate_gates`) and the T1 recompute (`decisions::recompute_run`) are deterministic Rust and ignore any model-supplied quantity or cash figure: if the recomputed terms differ, the approval fails `REQUOTE_REQUIRED`.
+
+## The research worker has no money access
+
+**Why.** Least privilege. A compromised or confused research process must not be able to move cash or reach a broker.
+
+**Where.** The `desk_research` database role is granted only `SELECT, UPDATE ON desk.research_job` and its own `research` schema (migration `0006_experience_billing.sql`): no money and no account tables. Every effect the worker has goes through `/internal/v1` with a service token, where the tenant comes from the job row and RLS applies. Contract: `contracts/openapi/internal.v1.yaml`.
+
+## Other guard rails
+
+- **Frozen contracts and migrations.** Code conforms to `contracts/`; a disagreement is reported as `CONTRACT ISSUE`, not silently fixed. Migrations already applied are never edited; new changes go in a new numbered migration. See [Contract changes](/docs/development/contract-changes) and [New migration](/docs/development/new-migration).
+- **No network I/O inside a transaction.** T2 commits the claim, then calls the venue, then commits the outcome in a separate transaction (`dispatch::record_outcome`).
+- **Fencing.** Account-worker writes carry the writer epoch (`storage::lease::check`, `verify`); a stale writer gets `Fenced` and stops.

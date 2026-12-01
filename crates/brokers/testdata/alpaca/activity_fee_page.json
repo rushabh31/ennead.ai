@@ -1,0 +1,8 @@
+{
+  "$comment": "Hand-authored from Alpaca's public docs (GET /v2/account/activities/FEE, non-trade activities). Not a captured response; synthetic values. ASSUMPTION to verify against paper: a charge has a negative `net_amount`, and a FEE activity normally names no execution; `execution_id` on the first element is hypothetical.",
+  "body": [
+    { "id": "20261120000000000::00000000-0000-4000-8000-0000000000f1", "activity_type": "FEE", "date": "2026-11-20", "net_amount": "-0.02", "symbol": "KITE", "execution_id": "00000000-0000-4000-8000-0000000000e1", "description": "TAF fee", "status": "executed" },
+    { "id": "20261120000000000::00000000-0000-4000-8000-0000000000f2", "activity_type": "FEE", "date": "2026-11-20", "net_amount": "-0.01", "description": "REG fee", "status": "executed" },
+    { "id": "20261120000000000::00000000-0000-4000-8000-0000000000f3", "activity_type": "FEE", "date": "2026-11-20", "net_amount": "-0.03", "description": "canceled charge", "status": "canceled" }
+  ]
+}

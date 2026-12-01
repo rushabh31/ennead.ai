@@ -1,0 +1,25 @@
+# Allow-list: secrets, local state and build output never enter the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!services
+!apps
+!tests/acceptance
+!db
+!fixtures
+!strategies
+!contracts
+**/target
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.env
+**/*.tsbuildinfo
+**/.DS_Store
+**/test-results
+**/playwright-report

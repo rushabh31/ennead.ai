@@ -1,0 +1,11 @@
+{
+  "title": "Live trading",
+  "icon": "ShieldExclamationPoint",
+  "pages": [
+    "index",
+    "enabling",
+    "live-access-steps",
+    "revocation-and-expiry",
+    "failure-modes"
+  ]
+}

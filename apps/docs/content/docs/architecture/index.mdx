@@ -1,0 +1,122 @@
+---
+title: "Architecture overview"
+description: "The processes, crates and data stores of the Agent Trading Desk and how they talk to each other."
+---
+
+The desk is a small set of cooperating processes around one PostgreSQL database. Research roles (Python, LangGraph) only propose. Deterministic Rust code scores, sizes, gates, reserves cash, sends orders to a venue, books fills into a balanced ledger and supervises the position. The Ennead UI (React) shows every step. No process other than the account worker may send an order to a venue.
+
+<Callout type="info" title="Live trading is off by default and gated">
+
+An order reaches Alpaca live only when all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on both the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service. See [Live trading](/docs/live-trading).
+
+</Callout>
+
+## Processes
+
+```text
+                       browser
+                          |
+                          |  HTTPS  /v1/*  (session cookie or bearer)
+                          |  SSE    /v1/runs/{runId}/events
+                          v
+ +--------------------------------------------------+
+ |  desk-api   (Axum, role desk_api)                |
+ |   /v1            public API, human sessions      |
+ |   /internal/v1   service token, research worker  |
+ |   SSE hub: one LISTEN on channel desk_trace      |
+ |   serves the built desk-web (SPA fallback)       |
+ +-----+------------------^---------------+---------+
+       | SQL (RLS-scoped) | /internal/v1  | in-process call
+       |                  | HTTP + bearer | (reconcile sweep, egress)
+       v                  |               v
+ +-------------+   +------+---------+   +------------------+
+ |  PostgreSQL |<->| research-worker|   | account-worker   |
+ |  16         |   | Python 3.13,   |   | (library linked  |
+ |  schema     |   | LangGraph,     |   |  into desk-api   |
+ |  desk +     |   | role           |   |  and deskctl)    |
+ |  research   |   | desk_research  |   +------------------+
+ +------^------+   +----------------+
+        | SQL (role desk_worker)
+        |
+ +------+-----------------------------+      HTTPS / WSS
+ |  account-worker process            |----> Alpaca paper (or live, gated)
+ |  writer lease, session driver,     |----> Robinhood MCP (read-only)
+ |  dispatch, booking, supervisor,    |      Simulator (in process, per run)
+ |  reconciler, market-data ingest    |
+ +------------------------------------+
+```
+
+| Process | Language and entry point | Database role | Talks to |
+|---|---|---|---|
+| `desk-api` | Rust, `services/desk-api`, started by `deskctl serve` | `desk_api` | Postgres, browser, research worker (inbound) |
+| `account-worker` | Rust, `services/account-worker`, started by `deskctl worker` | `desk_worker` | Postgres, venues (Alpaca, Robinhood MCP, simulator), market-data vendors |
+| `research-worker` | Python 3.13, `services/research-worker`, console entry `research-worker` | `desk_research` | Postgres (job queue and checkpoints only), `desk-api` `/internal/v1`, model providers |
+| `desk-web` | React 19 + TypeScript + Vite, `apps/desk-web` | none | `desk-api` `/v1` and SSE; the built bundle is served by `desk-api` when `DESK_WEB_DIR` is set |
+| PostgreSQL 16 | `db/migrations` | owner role for migrations | all of the above |
+
+### How the processes are coupled
+
+The processes do not call each other over private RPC. They meet in the database and through two HTTP surfaces.
+
+1. **desk-api to account-worker: through rows.** Approval (T1) inserts an `order_intent`, a `risk_reservation` and an `outbox` row. The worker claims the outbox row (T2). Pause, flatten, cancel and clock controls are all rows the worker reads. The API only calls worker code in-process for the operator reconcile and egress actions (`account_worker::reconcile::sweep` and `set_egress`, used by `services/desk-api/src/routes/admin.rs`).
+2. **desk-api to research-worker: through the `research_job` queue.** The API enqueues `run.start`, `run.resume`, `run.watch` and `run.review` jobs; the worker leases them with `SKIP LOCKED`. Model checks use a `model.check` job.
+3. **research-worker to desk-api: `/internal/v1`.** Every effect of a role (trace events, proposals, abstentions, usage reservations) is an HTTP call with the service token. The worker has no broker token and no cash access.
+4. **desk-api to the browser: SSE.** An `AFTER INSERT` trigger on `desk.trace_event` calls `pg_notify('desk_trace', 'tenant:run:seq')`. The API keeps one `LISTEN` connection and fans the new `seq` out to open streams. A notification only says "look again": the stream re-reads under the caller's tenant.
+5. **Health.** `GET /v1/admin/health-report` derives the account worker's health from its writer lease expiry and the research worker's from the last `POST /internal/v1/heartbeat`.
+
+## Layers of the Rust workspace
+
+```text
+ apps/deskctl            CLI: serve, worker, migrate, replay, receipt, backup/restore ...
+ services/desk-api      HTTP surface, SSE hub, rate limit, config
+ services/account-worker  single writer of an account
+        |
+        v
+ crates/storage         the only code that touches SQL (RLS-scoped tx, T1-T4, trace)
+        |
+        v
+ crates/brokers         the only code that talks to a venue
+ crates/{market,features,strategy,risk,execution,sim,ledger}   pure logic
+ crates/domain          IDs, Decimal money, enums, canonical digest, Clock trait
+```
+
+Pure crates take time, snapshots and configuration as arguments and return decisions. The dependency graph and each crate's purity are in [Crates](/docs/architecture/crates).
+
+## Design rules that shape the architecture
+
+- **Deterministic code decides, models propose.** A model's text never advances a trade. See [Invariants](/docs/concepts/invariants).
+- **One writer per account.** `desk.account.writer_epoch` is a fencing token. A replaced writer cannot book, claim or move a clock. See [Account worker](/docs/architecture/account-worker).
+- **SQL only in `crates/storage`.** Every private table is under row-level security keyed by `desk.tenant_id`. See [Tenancy](/docs/concepts/tenancy) and [Storage and transactions](/docs/architecture/storage-and-transactions).
+- **Two expiries, never mixed.** The decision expiry is checked in T1 against the run clock; the intent expiry is wall clock. See [Two expiries](/docs/concepts/two-expiries).
+- **Money is Decimal everywhere.** `rust_decimal` in Rust, `Decimal` in Python, strings in TypeScript and JSON. See [Money and decimals](/docs/concepts/money-and-decimals).
+- **Contracts lead, code follows.** OpenAPI, AsyncAPI, JSON Schemas and the reference DDL live in `contracts/`. See [Contracts](/docs/api/contracts).
+
+## In this section
+
+<Cards>
+
+<Card title="Crates" href="/docs/architecture/crates">
+Responsibility, key types, dependencies and purity of every workspace crate.
+</Card>
+
+<Card title="desk-api" href="/docs/architecture/desk-api">
+Router composition, route modules, extractors, SSE hub and rate limiting.
+</Card>
+
+<Card title="account-worker" href="/docs/architecture/account-worker">
+Writer lease, session driver, dispatch, booking, supervisor, reconciler and ingest.
+</Card>
+
+<Card title="research-worker" href="/docs/architecture/research-worker">
+Job queue, LangGraph graph, model gateway and the autonomous team, at overview level.
+</Card>
+
+<Card title="Storage and transactions" href="/docs/architecture/storage-and-transactions">
+Scoped transactions, retries, trace append and the T1 to T4 money transactions.
+</Card>
+
+<Card title="Data model" href="/docs/architecture/data-model">
+Schemas and key tables grouped by domain, with the migration that introduced each.
+</Card>
+
+</Cards>

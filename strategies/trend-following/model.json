@@ -1,0 +1,19 @@
+{
+  "strategy_version_id": "trend-following@4",
+  "lambda": "0.10",
+  "reserved_capital": "2000.00",
+  "rows": [
+    {
+      "instrument_id": "SYN:VLTA",
+      "strategy_version": "trend-following@4",
+      "ev_net": "8.60",
+      "lower_bound": "2.80",
+      "es95": "32.00",
+      "sample_size": 980,
+      "effective_sample": 244,
+      "model_support": true,
+      "capacity_ok": true,
+      "stress_ok": true
+    }
+  ]
+}

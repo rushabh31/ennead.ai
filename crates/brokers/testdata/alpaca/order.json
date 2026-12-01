@@ -1,0 +1,4 @@
+{
+  "$comment": "Hand-authored from Alpaca's public Trading API docs (the order object). Not a captured response; synthetic values.",
+  "body": { "id": "00000000-0000-4000-8000-0000000000c1", "client_order_id": "example", "created_at": "2026-11-20T15:11:00Z", "submitted_at": "2026-11-20T15:11:00Z", "symbol": "KITE", "asset_class": "us_equity", "qty": "40", "filled_qty": "0", "filled_avg_price": null, "order_class": "", "type": "limit", "side": "buy", "time_in_force": "day", "limit_price": "50.05", "stop_price": null, "status": "new", "replaced_by": null, "replaces": null, "extended_hours": false }
+}

@@ -1,0 +1,139 @@
+---
+title: "Tenancy"
+description: "How the desk isolates tenants with Postgres row-level security, the storage::tx::scoped transaction helpers, the three database roles and the rules tests must follow."
+---
+
+One database can hold several tenants. The desk makes cross-tenant access structurally impossible rather than relying on every query remembering a `WHERE tenant_id = ...`. Isolation has three parts: a Postgres setting that names the tenant for a transaction, row-level security policies that read it, and database roles that cannot bypass the policies.
+
+## The mechanism
+
+```text
+HTTP request ---> auth extractor ---> TenantId ---> storage::tx::scoped(pool, tenant)
+                                                       |
+                       BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+                       SELECT set_config('desk.tenant_id', '<tenant uuid>', true);   -- local to the tx
+                                                       |
+                  every statement: RLS policy  tenant_id = desk.current_tenant()
+```
+
+### `desk.current_tenant()`
+
+Defined in `db/migrations/0001_identity.sql`:
+
+```sql
+CREATE FUNCTION desk.current_tenant() RETURNS uuid
+LANGUAGE sql STABLE AS $$
+    SELECT NULLIF(current_setting('desk.tenant_id', true), '')::uuid
+$$;
+```
+
+If the setting is absent or empty it is `NULL`, and `tenant_id = NULL` matches no row, so a statement outside a scoped transaction sees and writes nothing. That is the fail-closed default.
+
+### The policy
+
+Migration `0006_experience_billing.sql` enables **and forces** RLS on every private table and attaches one policy per table. `FORCE` means even the table owner is subject to it:
+
+```sql
+ALTER TABLE desk.%I ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.%I FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_scope ON desk.%I
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+```
+
+`USING` filters reads, updates and deletes; `WITH CHECK` stops an insert or update from writing a row for another tenant. The list covers identity, accounts and leases, mandates, runs and clocks, decisions and approvals, intents, reservations, outbox, executions, inbox, the ledger (`journal_transaction`, `posting`, `lot`, `lot_match`), positions, reconciliation, trace, receipts and usage. Later migrations that add private tables repeat the same pattern (for example `0008_fix_wave.sql` for `model_check` and `mandate_risk_state`, `0010_guards_prefs.sql` for `account_guard`). A new private table without it is a bug; see [New migration](/docs/development/new-migration).
+
+### The scoped transaction
+
+`crates/storage/src/tx.rs` is the only way application code opens a transaction:
+
+```rust
+// crates/storage/src/tx.rs
+async fn open(pool: &PgPool, tenant: TenantId, isolation: &'static str)
+    -> Result<Tx<'static>, StorageError>
+{
+    let mut tx = pool.begin().await?;
+    sqlx::query(isolation).execute(&mut *tx).await?;
+    sqlx::query("SELECT set_config('desk.tenant_id', $1, true)")   // true = local to this tx
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+```
+
+The setting is transaction-local (`is_local = true`), so a pooled connection never carries one tenant's id into the next request.
+
+| Helper | Isolation | Use |
+|---|---|---|
+| `scoped(pool, tenant)` | `SERIALIZABLE` | Money and state changes (T1 to T4) |
+| `scoped_read(pool, tenant)` | `READ COMMITTED` | Read-only projections |
+| `scoped_snapshot(pool, tenant)` | `REPEATABLE READ, READ ONLY` | Several reads that must agree |
+| `with_retry(pool, tenant, f)` | `SERIALIZABLE`, commits | Runs `f`, retries serialization failures and deadlocks up to 5 times with `10 * 2^n` ms plus jitter |
+
+`with_retry` re-runs the whole closure, so `f` must re-read everything it checks and must not perform network I/O. T1 (`storage::admission::accept`), T2 (`storage::dispatch`) and T3 (`storage::booking`) all run inside it. `crates/storage` is the only crate that touches SQL; routes and workers call its functions and never write queries.
+
+## Where the tenant comes from
+
+| Caller | Source of `TenantId` | Code |
+|---|---|---|
+| Browser or CLI (`/v1`) | A session token. The API hashes it and calls `desk.resolve_session(token_sha256)`, which returns `(tenant_id, user_id, scopes, expires_at)` for an unrevoked, unexpired session | `services/desk-api/src/extract.rs` (`Principal`) |
+| Research worker (`/internal/v1`) | A service token plus the `X-Desk-Tenant` header, compared in constant time (`token_matches`); a missing or malformed tenant is a validation error | `ServicePrincipal` in the same file |
+| Account worker | Its own pool; each run and account carries its tenant | `services/account-worker` |
+
+Session and setup-token lookups happen before a tenant is known, so they use narrow `SECURITY DEFINER` functions with a pinned `search_path` (`desk.resolve_session`, `desk.consume_setup_token`) instead of reading the RLS-protected tables.
+
+The one table deliberately outside RLS is `desk.research_job`, the cross-tenant queue the research worker leases from (`SKIP LOCKED`). It carries `tenant_id`, and every effect of a job goes through `/internal/v1` with that tenant, where RLS applies to everything else.
+
+## Database roles
+
+`scripts/dev-db.sh` creates three login roles, each `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`. Migrations run as the owner; the application never does.
+
+| Role | Used by | Privileges (from `0006_experience_billing.sql` unless noted) |
+|---|---|---|
+| `desk_api` | `services/desk-api` | `SELECT, INSERT, UPDATE` on desk tables (not `DELETE`, except `session` and `idempotency_record`); `EXECUTE` on `desk.reserve_entry` |
+| `desk_worker` | `services/account-worker` | Same table grants as `desk_api`; no `DELETE` on money or audit tables |
+| `desk_research` | `services/research-worker` | `SELECT, UPDATE` on `desk.research_job` and `USAGE, CREATE` on its own `research` schema (LangGraph checkpoints). No account, cash or ledger tables |
+
+Further guards:
+
+- `REVOKE UPDATE` on append-only tables (`activity`, `trace_event`, `pause_event`, `journal_transaction`, `posting`, `lot_match`) from `desk_api` and `desk_worker`. Corrections are new rows.
+- `REVOKE INSERT, UPDATE` on registry and market reference tables (`strategy_version`, `evidence_item`, `mark`), seeded by the migrator.
+- `desk.live_access` and `desk.live_access_event` have all privileges revoked from all three roles (`0009_live_access.sql`).
+- `desk.reserve_entry` is `SECURITY INVOKER`, so it runs under the caller's RLS context.
+
+The `desk_research` role is why the research worker "has no cash access": it cannot read or write the tables that hold money, regardless of what its code tries.
+
+## Rules for tests
+
+RLS only proves something if the code under test is subject to it. The project rules (see [Testing](/docs/development/testing)):
+
+1. DB tests use `#[sqlx::test(migrator = "storage::MIGRATOR")]`, which gives each test a fresh database. Nothing writes to `desk_dev` except `scripts/dev-db.sh`.
+2. Run the handler or function under test through a role pool, **never the superuser**. `crates/storage/src/testkit.rs` provides it:
+
+```rust
+// crates/storage/src/testkit.rs
+/// Pool on the same database as `owner`, logged in as `role` ('desk_api' | 'desk_worker' |
+/// 'desk_research', password 'dev') so that row-level security applies.
+pub async fn role_pool(owner: &PgPool, role: &str) -> PgPool { ... }
+
+/// A second, fully seeded tenant with random ids (call `seeded` first for reference data).
+pub async fn second_tenant(owner: &PgPool) -> SeededTenant { ... }
+```
+
+3. Use `second_tenant` to assert isolation: data created for tenant A must be invisible to tenant B and impossible for B to modify, through the same code path.
+4. Use the owner pool only to arrange or inspect state, as in the driver test that sets `desk.run_clock.bar` directly with `w.owner`.
+5. `desk-api` test modules must contain their area word (`research`, `trading`, `economics` or `platform`) in the module path so `cargo test -p desk-api --locked <area>` finds them.
+6. Anything that listens binds `127.0.0.1:0`.
+
+The roles must exist before role-pool tests run. `scripts/dev-db.sh` creates them once; if a role is missing the test helper panics with a pointer to that script.
+
+## Inspection
+
+The `desk-postgres` MCP server in `.mcp.json` connects read-only as `desk_mcp`. RLS applies and it shows the seed tenant only. It is for inspection, not for tests or fixes; after `make dev-db` recreates the database, reconnect it with `/mcp` to restore its grants.
+
+<Callout type="warn" title="Do not bypass RLS in application code">
+
+Never connect the API or worker as the owner or a superuser, never `SET ROLE` to one, and never add `BYPASSRLS` to a role to make a test pass. If a query returns nothing in a test, the usual cause is a missing `tx::scoped` or a pool logged in as the wrong role, not a missing grant. See also [Invariants](/docs/concepts/invariants).
+
+</Callout>

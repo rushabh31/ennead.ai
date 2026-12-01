@@ -1,0 +1,9 @@
+{
+  "$comment": "Ennead_8 (rulings §13, review item 4): the earnings-session (@3) outputs that must not move when more fixture manifests exist. Recorded by slice A3 from the untouched earnings-session golden with three fixture manifests (seed 42, the seed mandate pinned to event-continuation@3, a Baseline run at seed pace), then frozen. earnings-session.json itself is not edited. Asserted by crates/storage/tests/fixture_scope.rs.",
+  "fixture": "earnings-session",
+  "fixture_versions": ["event-continuation@3", "range-breakout@2", "trend-following@4"],
+  "snapshot_id": "snapshot:earnings-session-v1:20261120T151000Z",
+  "snapshot_digest": "sha256:6c56af5c9abddc4e5f3b17bf5a5ada0c6f173f555d29f947051bf9eadd79948c",
+  "ranking_id": "sha256:3e3288e5dba22382bcc39cd9d9037d944a340578394b4ec6777f80414e7840ed",
+  "proposal_digest": "sha256:242279deabba53a5bb874a2d61d38620d037b8c1057f991428b52ade717741bb"
+}

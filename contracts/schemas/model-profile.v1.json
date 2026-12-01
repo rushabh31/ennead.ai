@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desk.local/contracts/schemas/model-profile.v1.json",
+  "title": "Pinned role route configuration v1 (spec ch. 9 example + prototype Agent Studio fields)",
+  "description": "Immutable per revision. The research worker receives the pinned profile for each role from GET /internal/v1/runs/{r}/context and never reads drafts. secret_ref is resolved only inside the model gateway; values never enter prompts, traces or the browser.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role", "environment", "profile_id", "revision", "provider", "provider_id", "model_ref", "reasoning", "limits", "budget", "tools", "prompt_ref", "prompt_body", "secret_ref", "fallback_routes", "harness"],
+  "properties": {
+    "role": { "$ref": "defs.v1.json#/$defs/RoleKey" },
+    "environment": { "$ref": "defs.v1.json#/$defs/Environment" },
+    "profile_id": { "type": "string", "pattern": "^(paper|live)\\.[a-z_]+$" },
+    "revision": { "type": "integer", "minimum": 1 },
+    "provider": { "type": "string", "enum": ["openai", "anthropic", "google", "openrouter", "ollama", "groq", "custom"] },
+    "provider_id": { "$ref": "defs.v1.json#/$defs/Uuid" },
+    "credential_method": { "type": "string", "enum": ["fixture", "session", "vault", "none"] },
+    "endpoint": { "type": "string" },
+    "model_ref": { "type": "string" },
+    "reasoning": {
+      "type": "object", "required": ["kind", "value"], "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["effort", "adaptive", "tokens", "toggle", "none"] },
+        "value": { "type": "string", "description": "effort/adaptive: default|low|medium|high; toggle: default|enabled|disabled; tokens: integer string 0..32768; none: default" }
+      }
+    },
+    "limits": {
+      "type": "object", "required": ["max_output_tokens", "timeout_ms", "max_attempts", "context_tokens"], "additionalProperties": false,
+      "properties": { "max_output_tokens": { "type": "integer" }, "timeout_ms": { "type": "integer" }, "max_attempts": { "type": "integer", "minimum": 1 }, "context_tokens": { "type": "integer" } }
+    },
+    "budget": {
+      "type": "object", "required": ["currency", "max_call", "max_day"], "additionalProperties": false,
+      "properties": { "currency": { "$ref": "defs.v1.json#/$defs/Currency" }, "max_call": { "$ref": "defs.v1.json#/$defs/Decimal" }, "max_day": { "$ref": "defs.v1.json#/$defs/Decimal" } }
+    },
+    "tools": { "type": "array", "items": { "type": "string", "enum": ["snapshot.read", "run.plan", "news.read", "source.resolve", "features.read", "quotes.read", "scenario.evaluate", "model.read", "strategy.read", "scores.read", "evidence.read", "risk.preview", "account.read", "position.read", "exits.read", "ledger.read", "usage.read"] } },
+    "prompt_ref": { "type": "string", "examples": ["challenger@4"] },
+    "prompt_body": { "type": "string" },
+    "secret_ref": { "type": ["string", "null"], "examples": ["vault:workspace/research", "fixture", null] },
+    "fallback_routes": { "type": "array", "items": { "type": "object", "required": ["provider_id", "model_ref"], "properties": { "provider_id": { "$ref": "defs.v1.json#/$defs/Uuid" }, "model_ref": { "type": "string" }, "endpoint": { "type": "string" }, "provider_type": { "type": "string", "enum": ["openai", "anthropic", "google", "openrouter", "ollama", "groq", "custom"] } } } },
+    "harness": {
+      "type": "object", "required": ["research_rounds", "retry_limit", "memory_scope"], "additionalProperties": false,
+      "properties": { "research_rounds": { "type": "integer" }, "retry_limit": { "type": "integer" }, "memory_scope": { "type": "string" } }
+    }
+  }
+}

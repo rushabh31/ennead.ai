@@ -1,0 +1,11 @@
+{
+  "title": "Ennead UI",
+  "icon": "LayoutDashboard",
+  "pages": [
+    "index",
+    "screens",
+    "design-system",
+    "live-mode",
+    "architecture"
+  ]
+}

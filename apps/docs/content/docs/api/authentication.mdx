@@ -1,0 +1,144 @@
+---
+title: "Authentication"
+description: "How people and scripts sign in with session tokens, which scopes gate which routes, and how the research worker authenticates to /internal/v1."
+---
+
+The desk has two unrelated credentials. A person (or a script acting for one) holds a **session token** and calls `/v1`. The research worker holds the **service token** and calls `/internal/v1`. They are not interchangeable: a session token on `/internal/v1` is `401`, and the service token on `/v1` is `401` (there is no service lookup in the `Principal` extractor). The code is in `services/desk-api/src/extract.rs`.
+
+```text
+ person / deskctl / browser                  research-worker (Python)
+          |                                            |
+   session token (cookie or Bearer)             service token (Bearer)
+          |                                       + X-Desk-Tenant
+          v                                            v
+     /v1/...   Principal { tenant, user, scopes }   /internal/v1/...   ServicePrincipal { tenant }
+          \_______________________  ___________________/
+                                  \/
+                  desk-api: RLS-scoped transactions per tenant
+```
+
+## Session tokens
+
+A session is a row resolved by `desk.resolve_session($1)`, which takes the SHA-256 hex digest of the token. Only the digest is stored. The lookup returns `tenant_id`, `user_id` and `scopes`; nothing about tenant or scope is ever read from the request body or headers.
+
+The token is read from, in this order:
+
+1. `Authorization: Bearer <token>` (scheme is matched case-insensitively), then
+2. the `desk_session` cookie.
+
+A missing, unknown, expired or revoked token is `401 UNAUTHENTICATED` ("Authentication required."). Session lifetime is `SESSION_TTL_HOURS = 12` (`crates/storage/src/identity.rs`).
+
+### How a session is obtained
+
+<Steps>
+<Step>
+
+**`deskctl init` prints a one-use setup URL.** It writes the local secrets (including `secrets/setup_token`) and prints `http://127.0.0.1:8080/setup?token=<setup token>`. See [deskctl](/docs/operations/deskctl).
+
+</Step>
+<Step>
+
+**Browser: open the URL.** `GET /setup?token=...` (an HTML route, not in OpenAPI) exchanges the token and answers `303` with `Set-Cookie: desk_session=...; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and `Location: /#desk`. With `DESK_COOKIE_SECURE=1` (or `true`) the cookie also carries `Secure`. An invalid or already used token is a plain `401` page: "Setup link is invalid or already used. Run deskctl init again on a fresh install."
+
+</Step>
+<Step>
+
+**Script: exchange the token yourself.** `POST /v1/auth/setup` with `{"token": "<setup token>"}`. The default (or `?mode=cookie`) sets the cookie; `?mode=bearer` returns `{"ok": true, "bearer_token": "<session token>"}` instead. Any other `mode` is `422 VALIDATION`. A bad, expired or used setup token is `401 UNAUTHENTICATED`.
+
+</Step>
+</Steps>
+
+```bash
+# exchange the one-use setup token for a bearer session token
+curl -s -X POST 'http://127.0.0.1:8080/v1/auth/setup?mode=bearer' \
+  -H 'Content-Type: application/json' \
+  -d '{"token": "'"$DESK_SETUP_TOKEN"'"}'
+# {"ok": true, "bearer_token": "..."}
+
+export DESK_SESSION_TOKEN='<bearer_token from the response>'
+```
+
+The setup token is single use, so a second exchange fails. After that, sign in again by running `deskctl init` on a fresh install, or mint a one-hour token as below.
+
+### `deskctl` and the one-hour owner token
+
+`deskctl` host commands that call the API (`doctor`, `replay`, `receipt`, `reconcile`, see `apps/deskctl/src/api.rs`) authenticate as follows:
+
+- If `DESK_API_TOKEN` is set, it is used as the bearer token.
+- Otherwise it runs the hidden subcommand `deskctl session-token` inside the running API container (`docker compose exec -T api deskctl session-token`). That prints a one-hour owner bearer token (`seed::issue_session(..., &seed::OWNER_SCOPES, 1)`) for the seeded workspace, and `deskctl` revokes it with `POST /v1/auth/logout` when it finishes.
+- The base URL is `DESK_API_URL`, default `http://127.0.0.1:8080`.
+
+Whoever can exec into the API container already controls the installation, which is why this path needs no further proof. Never paste a real token into docs, tickets or chat; use a placeholder such as `$DESK_SESSION_TOKEN`.
+
+### Sign out and identity
+
+| Route | Behaviour |
+|---|---|
+| `POST /v1/auth/logout` | Revokes the presented token (`identity::revoke_session`) and answers `204` with an expired `desk_session` cookie. |
+| `GET /v1/me` | Returns the user, `tenant_id`, `workspace_name`, `scopes` and `accounts` for the session. Use it to check which scopes a token holds. |
+
+## Scopes
+
+A route that needs a scope calls `Principal::require(scope)`. A missing scope is `403 FORBIDDEN` with the message `Missing scope <scope>.` The contract enumerates these scopes in `Me.scopes`:
+
+| Scope | Gates |
+|---|---|
+| `mandate:write` | Create and patch mandates |
+| `mandate:activate` | Activate a mandate, reset loss-limit latches |
+| `research:run` | Start a run, control a run's clock, requote a Market run |
+| `research:read` | Read runs, snapshots, decisions, orders, strategy versions, evaluations, guards, breaks |
+| `trace:read` | Run event stream, run evidence |
+| `trade:approve` | Approve, decline and requote a decision, plan options, activate a connection |
+| `risk:pause` | Pause or resume an account, pause a mandate, edit guards |
+| `risk:cancel` | Cancel an order, cancel all working orders |
+| `risk:flatten` | Flatten preview and execution |
+| `performance:read` | Account summary, equity history, receipts, performance, attention |
+| `models:write` / `models:test` | Providers, profile drafts, publish, routing; probes and profile tests |
+| `strategy:evaluate` | Start a strategy evaluation |
+| `connection:read` / `connection:write` | Broker connections, market universe and feed, `GET /v1/live-access` |
+| `workspace:write` | Update workspace preferences |
+| `admin:operate` | Health report, reconcile, break disposition, egress |
+| `dev:clock` | Developer-only `advance` on a run clock. Not part of the owner scope set. |
+| `live:unlock` | Every live-access step, strategy-version approval for live |
+
+The owner session created by seeding holds the 18 `seed::OWNER_SCOPES` (everything above except `dev:clock`). The per-route scopes are listed in [Public API (v1)](/docs/api/public-v1).
+
+### Routes that are user-session only
+
+These never accept the service token and are never exposed on `/internal/v1`: everything under `/v1/live-access`, `POST /v1/strategy-versions/{strategyVersionId}/approve` and `/withdraw`, `GET /v1/strategy-approvals`, and `GET /v1/decisions/{decisionId}/plan-options`. The service token is `401` there, and a research principal cannot reach them. `POST /v1/live-access/unlock` additionally needs the operator flag `DESK_LIVE_TRADING=enabled` and the exact confirmation text `GO LIVE`; see [Live access steps](/docs/live-trading/live-access-steps).
+
+## The service token
+
+`/internal/v1` is for `services/research-worker` and is reachable only on the Compose `book` network. Every request carries:
+
+| Header | Meaning |
+|---|---|
+| `Authorization: Bearer <service token>` | The secret in the file named by `DESK_SERVICE_TOKEN_FILE`, read once at API start (`ApiConfig::from_env`). The comparison hashes both sides with SHA-256 and compares in constant time (`token_matches`), so length does not leak either. |
+| `X-Desk-Tenant: <tenant uuid>` | The tenant the call acts for. Required on every route except `POST /internal/v1/heartbeat`. A missing or malformed value is `422 VALIDATION` ("X-Desk-Tenant must be a tenant UUID."). |
+
+If `DESK_SERVICE_TOKEN_FILE` is unset the configured token is empty and **every** service call is rejected (`!expected.is_empty()` is part of the match). A wrong or missing token is `401 UNAUTHENTICATED`.
+
+After authentication the handler verifies that the run (or snapshot, attempt, check) belongs to the tenant in `X-Desk-Tenant`, then opens an RLS-scoped transaction for that tenant. A run of another tenant is `404`, the same as in the public API. See [Tenancy](/docs/concepts/tenancy).
+
+```http
+POST /internal/v1/runs/0b6c.../score HTTP/1.1
+Host: api:8080
+Authorization: Bearer <service token>
+X-Desk-Tenant: 00000000-0000-4000-8000-000000000001
+```
+
+<Callout type="info" title="What the service identity cannot do">
+
+By construction of the route set it cannot dispatch intents, touch cash, approve or decline a decision, read broker credentials, or unlock, limit or widen live access. It can read the model provider credential it needs for model egress (`GET /internal/v1/providers/{providerId}/credential`, `Cache-Control: no-store`; vault credentials return the method without a key). A model's text never advances a trade: the worker submits a typed proposal and the Rust side recomputes sizing and gates.
+
+</Callout>
+
+## Rate limiting is keyed by session
+
+The limiter in `services/desk-api/src/ratelimit.rs` resolves the tenant of the presented session token (cached for 60 seconds) and keeps one bucket per tenant. Requests without a session token, and everything outside `/v1/`, are not counted. See [Errors](/docs/api/errors#rate-limits) for the numbers and the exempt routes.
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

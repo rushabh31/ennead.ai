@@ -1,0 +1,103 @@
+---
+title: "Two expiries"
+description: "The decision expiry (run clock, checked only in T1) and the intent expiry (wall clock, checked in the database and at dispatch), and why they must never be mixed."
+---
+
+Every entry carries two different deadlines. They look similar, are stored in similar columns, and are measured against different clocks. Mixing them rejects every fixture approval or lets a stale order reach a venue, so the code keeps them strictly apart.
+
+| | Decision expiry | Intent expiry |
+|---|---|---|
+| Column | `desk.decision.expires_at` | `desk.order_intent.expires_at` |
+| Meaning | How long the approval offer is valid | How long the order may still be sent |
+| Clock | **Run clock**: sim time for a fixture run, wall time for a Market run | **Always wall clock** |
+| Checked in | T1 only (`storage::admission`) | `desk.reserve_entry` (at insert) and T2 recheck (`storage::dispatch::recheck`) |
+| Failure | `410 EXPIRED`, decision status `expired` | `invalid or expired terms` at reserve; `expired_before_dispatch` at dispatch |
+
+## Decision expiry
+
+A proposal's `expires_at` is set from the decision. For the fixture session it is `decided_at + expires_after_seconds` (`SessionFixture::expires_at` in `crates/domain/src/fixture.rs`), which is 60 seconds after the decision, so `2026-11-20T15:11:00Z` for the earnings fixture. That is a **sim-time** instant: in wall-clock terms it is in the past.
+
+The only place it is compared is T1:
+
+```rust
+// crates/storage/src/admission.rs (accept_in_tx)
+// The decision expiry is checked against the run clock: session time for a fixture run, the
+// (injected) wall clock for a Market run (plan §0.3).
+if run.now_at(Some(gate.now)) >= d.expires_at {
+    sqlx::query(
+        "UPDATE desk.decision SET status = 'expired', decided_at = now()
+          WHERE tenant_id = desk.current_tenant() AND decision_id = $1",
+    )
+    ...
+    trace::append(tx, p.tenant, ev).await?;   // approval.expired
+    return Ok(Committed::Expired);
+}
+```
+
+`RunRow::now_at` (`crates/storage/src/decisions.rs`) returns `bar_time(session_start, bar)` (never earlier than the decision's own `decided` time) for a simulated run, and the injected `gate.now` for a Market run. The expiry is committed (status `expired`, trace event `approval.expired`) and only then reported to the caller as `ErrorCode::Expired` with retry class `after_requote`. The caller must ask for a requote.
+
+Proposal validation also checks the window: `expires_at > decided_at` and `expires_at <= terms.latest_expiry` (`crates/storage/src/decisions.rs`).
+
+## Intent expiry
+
+When T1 passes, it calls `desk.reserve_entry` with `p_expiry`, the **intent** expiry. That function compares it with the database's wall clock:
+
+```sql
+-- db/migrations/0004_decisions_commands.sql
+IF ... OR p_expiry IS NULL
+   OR p_expiry <= clock_timestamp() THEN
+    RAISE EXCEPTION 'invalid or expired terms';
+END IF;
+```
+
+T1 therefore must hand it a wall-clock instant, and computes one:
+
+```rust
+// crates/storage/src/admission.rs
+// Intent expiry is wall clock (glossary 0.3); the decision expiry above is run-clock time.
+let wall = Utc::now();
+let intent_expiry = if run.simulated {
+    wall + Duration::hours(24)          // session-day time-in-force
+} else {
+    // only what is left of the decision's lifetime at this approval (run clock), never negative
+    wall + (d.expires_at - gate.now).max(Duration::zero())
+};
+```
+
+| Run kind | Intent expiry |
+|---|---|
+| Simulated (fixture) | `wall_now + 24 h` |
+| Wall clock (Market) | `wall_now + max(decision.expires_at - gate.now, 0)`: only the remaining decision lifetime, not a fresh full lifetime |
+
+<Callout type="error" title="Never pass the decision expiry to reserve_entry">
+
+For a fixture run `decision.expires_at` is `2026-11-20 15:11:00Z`. Passing it as `p_expiry` makes `p_expiry <= clock_timestamp()` true, so `reserve_entry` raises `invalid or expired terms` and every fixture approval fails. Conversely, never compare `order_intent.expires_at` to the run clock.
+
+</Callout>
+
+### The recheck in T2
+
+Between T1 and the venue call, time passes and state changes. `storage::dispatch::recheck` runs in its own transaction immediately before the send and re-evaluates the intent against the wall clock and the mandate:
+
+```rust
+// crates/storage/src/dispatch.rs (recheck_tx, abridged)
+"SELECT i.expires_at <= clock_timestamp(),
+        COALESCE(m.active_revision IS DISTINCT FROM
+                 COALESCE(d.mandate_revision, r.mandate_revision), false)
+   FROM desk.order_intent i ..."
+```
+
+If the intent is expired the result is `Recheck::Expired` with reason `expired_before_dispatch`; if the mandate's active revision moved, `Recheck::Revoked` with reason `mandate_revoked`. Either way the entry is not sent, the attempt is finished as `rejected`, the order becomes `rejected` (trace `order.rejected`, "The entry was not sent; its reservation was released.") and the reservation goes back to available cash. `claim_next` deliberately claims an already-expired entry so the recheck can dispose of it instead of leaving it stuck.
+
+## Related deadlines that are not these two
+
+- **Live authority expiry.** A live account's authority has its own expiry. When it lapses, `storage::live_access::withdraw_expired_entries` withdraws unsent live entries; the supervisor calls it (`withdraw_if_expired` in `services/account-worker/src/supervisor.rs`) and it only acts on live accounts. See [Revocation and expiry](/docs/live-trading/revocation-and-expiry).
+- **Decision deadline.** A fixture run held at the decision barrier for longer than `DESK_DECISION_DEADLINE_SECS` (default 345, measured on the wall clock from the `run.created` event) abstains with `DEADLINE`. It is a liveness guard for lost jobs, not an approval expiry.
+
+## Why two
+
+The design separates what a person is being asked to approve (an offer valid on the run's own timeline) from what the system may still do after approving (a wall-clock lifetime for a real order). For deterministic fixture replays the first must follow sim time, otherwise approvals would depend on how fast the machine runs; the second must follow the real clock, otherwise a delayed worker could send an old order. See [Determinism](/docs/concepts/determinism) and [Trade lifecycle](/docs/concepts/trade-lifecycle).
+
+## Testing
+
+When you change either path, cover both a sim-time case (fixture, 2026-11-20) and a wall-clock case (Market) in the test: a bug that shows on only one clock is the whole risk here. Storage tests use `#[sqlx::test(migrator = "storage::MIGRATOR")]` and run as the `desk_api` / `desk_worker` roles (see [Tenancy](/docs/concepts/tenancy)).

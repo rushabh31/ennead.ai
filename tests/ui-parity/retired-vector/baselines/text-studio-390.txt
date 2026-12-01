@@ -1,0 +1,55 @@
+Agent Studio
+
+Configure each role independently, test on fixture evidence, then publish.
+
+Provider connections
+Harness role
+Coordinator
+News analyst
+Technical analyst
+Quant researcher
+Strategy selector
+Challenger
+Portfolio planner
+Position monitor
+Outcome reviewer
+News analyst
+Published
+
+Validates release timing and novelty
+
+Provider connection
+OpenAI fixture
+Anthropic fixture
+Google fixture
+OpenRouter fixture
+Ollama fixture
+Groq fixture
+Model
+claude-adaptive-demo
+Adaptive thinking effort
+default
+low
+medium
+high
+Maximum output tokens
+Maximum cost / call · USD
+Daily spend ceiling · USD
+Timeout · seconds
+Fallback connection
+No fallback
+OpenAI fixture
+Google fixture
+OpenRouter fixture
+Ollama fixture
+Groq fixture
+Advanced harness controls
+Role instructions
+Permitted tools
+news.read
+source.resolve
+Save draft
+Test fixture
+Publish profile
+
+Published revision 1.

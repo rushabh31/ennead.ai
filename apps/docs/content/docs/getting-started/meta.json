@@ -1,0 +1,12 @@
+{
+  "title": "Getting started",
+  "icon": "Rocket",
+  "pages": [
+    "index",
+    "quickstart",
+    "installation",
+    "configuration",
+    "project-layout",
+    "glossary"
+  ]
+}

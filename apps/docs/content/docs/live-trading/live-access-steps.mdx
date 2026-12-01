@@ -1,0 +1,133 @@
+---
+title: "The five live-access steps and GO LIVE"
+description: "Each live-access step as implemented in the API, storage layer and Go live screen, ending with the typed GO LIVE unlock."
+---
+
+<Callout type="error" title="Gated, and never exercised live">
+
+Completing these steps does nothing unless `DESK_LIVE_TRADING=enabled` is set on the API and the worker. Alpaca live and live Target 2 have never been exercised against the real service. Only a signed-in human can do any of this: agents, service tokens and the research worker cannot.
+
+</Callout>
+
+State lives in one row per live account, `desk.live_access` (migration `0009_live_access.sql`), with an append-only audit table `desk.live_access_event` (steps `broker`, `limits`, `authority`, `unlock`, `revoke`, `relock`, `expire`). Only the API role writes them; the worker role has `SELECT` only and the research role has nothing.
+
+The routes are in `services/desk-api/src/routes/live_access.rs`. All of them are human sessions only, and every change needs scope `live:unlock` (revoke also accepts `risk:pause`).
+
+| Step | Key | Route | Scope |
+|---|---|---|---|
+| (read) | | `GET /v1/live-access` | `connection:read` |
+| 1 | `broker` | `PUT /v1/live-access/broker` | `live:unlock` |
+| 2 | `paper_proof` | derived, no route | |
+| 3 | `limits` | `PUT /v1/live-access/limits` | `live:unlock` |
+| 4 | `authority` | `PUT /v1/live-access/authority` | `live:unlock` |
+| 5 | `unlock` | `POST /v1/live-access/unlock` | `live:unlock` |
+| (undo) | | `POST /v1/live-access/revoke` | `live:unlock` or `risk:pause` |
+
+The response of every route is the `LiveAccess` object: `account_id`, `operator_enabled`, a five-element `steps` array, `unlocked`, `live_ready`, `blocked_reason`, `authority_expires_at`, `revoked_at`, `revocable` and `revision`.
+
+## Step 1: broker
+
+`PUT /v1/live-access/broker` with `{broker, alias, ref}`.
+
+```json
+{ "broker": "Alpaca", "alias": "Main live account", "ref": "vault:broker/alpaca-live" }
+```
+
+- `broker` is `Alpaca` or `Robinhood MCP`.
+- `alias` is required (the storage layer refuses an empty or over-72-character alias).
+- `ref` must start with `vault:` and be at most 200 characters. It is a reference only: the key itself never enters the browser or reaches a model. A live credential reference may not be one a paper connection uses.
+- It creates or updates the live account's connection and chooses it. `Robinhood MCP` is saved, but the account is never ready: `blocked_reason` reads `Robinhood live is not supported.`
+- 409 `CONFLICT` if the broker or credential reference would change while the live account holds positions, working orders or reservations (`Close the live positions and working orders before changing the live broker connection.`).
+
+A database trigger (migration `0022_live_connection_exposure_guard.sql`) backs this up: a live account's connection cannot be withdrawn or rebound (`external_account_ref`, broker, environment, account) while the account holds exposure, even after a revoke or expiry.
+
+## Step 2: paper proof
+
+There is no route. The server derives it: at least one **closed** paper run in the tenant whose latest receipt is `final`, reconciled (`reconciled_at` set) and flat (`open_quantity` zero). A Market run counts only when it executed on Alpaca paper (`execution_source = alpaca_paper`, receipt kind `trade`), never a simulator fill or an abstention. See [receipts](/docs/economics/receipts).
+
+The step reports `closed_trades` and `net` (a 2 dp decimal string). In the UI, the step text says to switch to Paper, approve a proposal in the Agent Room and let it close.
+
+## Step 3: limits
+
+`PUT /v1/live-access/limits` with four decimal **strings**:
+
+```json
+{ "capital": "5000.00", "planned_loss": "50.00", "stress_limit": "150.00", "daily_loss": "200.00" }
+```
+
+Validation (`LiveLimits::validate` in `crates/domain/src/live.rs`, mirrored by CHECKs on the table):
+
+- all four are greater than zero, below 1,000,000,000,000.00 USD, with at most two decimal places;
+- `planned_loss <= stress_limit <= capital`;
+- `planned_loss <= daily_loss`.
+
+A violation is 422 `VALIDATION`. It is 409 until step 1 is done. These limits bind the live mandate. Money is `Decimal` end to end; never send a JSON number.
+
+## Step 4: authority
+
+`PUT /v1/live-access/authority` with `{authority, expiry}`.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `authority` | `review` | "Review every proposal": a human approves each entry |
+| | `auto` | "Automatic execution": the mandate may authorise entries itself |
+| `expiry` | `session` | 16:00 America/New_York of the current trading day, or of the next weekday once today's close has passed; honours the venue calendar's next close (half days) when known, never later than the weekday rule |
+| | `7d` | now plus 7 days |
+| | `30d` | now plus 30 days |
+
+The server computes the absolute `authority_expires_at` from the **wall clock**. This is the third expiry in the system and is never compared with a run's simulated clock. See [two expiries](/docs/concepts/two-expiries). It is 409 until steps 1 to 3 are done.
+
+## Step 5: unlock and GO LIVE
+
+`POST /v1/live-access/unlock` with `{confirm: "GO LIVE"}` and a **required** `Idempotency-Key` header.
+
+```http
+POST /v1/live-access/unlock
+Idempotency-Key: <8-200 chars>
+Content-Type: application/json
+
+{ "confirm": "GO LIVE" }
+```
+
+The order of checks matches `contracts/test-vectors/live-access.json#unlock`:
+
+| Case | Status | Code |
+|---|---|---|
+| Service token | 401 | `UNAUTHENTICATED` |
+| User without `live:unlock` | 403 | `FORBIDDEN` |
+| `confirm` is not exactly `GO LIVE` (`go live` fails) | 422 | `VALIDATION` |
+| Operator flag off | 403 | `LIVE_DISABLED` |
+| Connection is Robinhood | 403 | `LIVE_DISABLED` |
+| A step is missing, authority already expired, no connection, or not Alpaca live | 409 | `CONFLICT` |
+| Success | 200 | |
+
+After the phrase and the flag pass, the API reads the live Alpaca account using the live key files: `GET /v2/account` (read only) and `GET /v2/account/configurations`, each with a 10 second timeout. The unlock is refused with 409 unless:
+
+- the key files are installed and the account is readable;
+- the account currency is USD and its status is `ACTIVE`;
+- the account configuration reports `no_shorting=true` (`Turn off shorting on the Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens a short.`). An unreadable configuration also refuses.
+
+Then, inside one transaction, steps 1 to 4 are re-derived (including a fresh paper proof), the connection read is rechecked, and on success the unlock sets `entry_enabled = true`, clears `live_disabled_reason` and stamps `live_unlocked_at` on the live account. This is the only writer of those columns. Unlocking an already unlocked account changes nothing.
+
+**Opening cash** comes only from that broker read, and only for an account that never held anything. It is never taken from the request. While the account holds positions or orders, the reading must name the venue account already bound.
+
+Any live entry left over from an earlier authority is withdrawn first.
+
+## Edits after unlock re-lock
+
+A PUT to broker, limits or authority after unlock **re-locks** the account: `unlocked_at` is cleared, `entry_enabled` becomes false with reason `Live trading is locked.`, working entries are withdrawn, and a `relock` event is logged. A new GO LIVE is needed.
+
+## The UI
+
+`apps/desk-web/src/screens/golive.tsx` renders `Stepper` (`screens/admin/Stepper.tsx`), five sections: **Connect a broker**, **Prove it on paper**, **Set live limits**, **Choose authority**, **Unlock**.
+
+- Steps 1, 3 and 4 get an **Edit** button once done.
+- The unlock input is labelled "Type GO LIVE to unlock the live book". The **Unlock live trading** button stays disabled until the trimmed, upper-cased text equals `GO LIVE`, so the client is lenient about case; the server is not (`go live` is a 422 on the wire).
+- A server refusal (for example the shorting message) is shown under the button, not only as a toast.
+- When the server says something concrete holds the book shut (flag off, a revoke, or an unlock that no longer carries), a warning notice shows `blocked_reason`.
+- After unlock, a **Switch to Live** button appears. The live book gets `body.is-live`, which turns the accent amber.
+- The store re-reads live access on every `LIVE_DISABLED` answer and at the authority's expiry (`apps/desk-web/src/state/liveWatch.ts`).
+
+A human approval of a live entry also needs `live_acknowledged: true` in the approve body (the review dialog's "this order uses real money" checkbox); without it the API answers 422 `Confirm that this order uses real money before approving a live entry.` Paper ignores it.
+
+Next: [revocation and expiry](/docs/live-trading/revocation-and-expiry), [failure modes](/docs/live-trading/failure-modes).

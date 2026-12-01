@@ -1,0 +1,92 @@
+{
+ "desk/light": [
+  "b. \"Challenger\"",
+  "b. \"Portfolio planner\"",
+  "b. \"Technical analyst\"",
+  "button. \"Paper\""
+ ],
+ "desk/dark": [],
+ "opportunities/light": [
+  "button. \"Paper\""
+ ],
+ "opportunities/dark": [],
+ "room/light": [
+  "b. \"Enter\"",
+  "b. \"Exit\"",
+  "b. \"Manage\"",
+  "b. \"Portfolio planner\"",
+  "button. \"Paper\"",
+  "span.who \"Challenger\"",
+  "span.who \"Portfolio planner\"",
+  "span.who \"Technical analyst\""
+ ],
+ "room/dark": [],
+ "orders/light": [
+  "button. \"Paper\""
+ ],
+ "orders/dark": [],
+ "receipts/light": [
+  "button. \"Paper\""
+ ],
+ "receipts/dark": [],
+ "mandates/light": [
+  "button. \"Paper\"",
+  "span.pill.teal \"Paper\""
+ ],
+ "mandates/dark": [],
+ "guard/light": [
+  "button. \"Paper\"",
+  "span.pill.teal \"Paper book\""
+ ],
+ "guard/dark": [],
+ "models/light": [
+  "button. \"Paper\""
+ ],
+ "models/dark": [],
+ "studio/light": [
+  "button. \"Paper\"",
+  "small. \"Anthropic · v1\""
+ ],
+ "studio/dark": [],
+ "strategies/light": [
+  "button. \"Paper\""
+ ],
+ "strategies/dark": [],
+ "lab/light": [
+  "button. \"Paper\""
+ ],
+ "lab/dark": [],
+ "performance/light": [
+  "button. \"Paper\""
+ ],
+ "performance/dark": [],
+ "providers/light": [
+  "button. \"Paper\""
+ ],
+ "providers/dark": [],
+ "brokers/light": [
+  "button. \"Paper\""
+ ],
+ "brokers/dark": [],
+ "golive/light": [
+  "button. \"Paper\"",
+  "h3. \"Choose authority\"",
+  "h3. \"Prove it on paper\"",
+  "h3. \"Set live limits\"",
+  "h3. \"Unlock\"",
+  "p. \"Close at least one paper trade\"",
+  "p. \"Decide what the crew may do wi\"",
+  "p. \"The last step is yours alone. \"",
+  "p. \"These become the limits of you\"",
+  "span.pill \"Locked\""
+ ],
+ "golive/dark": [],
+ "settings/light": [
+  "button. \"Paper\""
+ ],
+ "settings/dark": [],
+ "audit/light": [
+  "button. \"Paper\""
+ ],
+ "audit/dark": []
+}

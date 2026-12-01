@@ -1,0 +1,90 @@
+---
+title: "Installation"
+description: "Prerequisites and the toolchain versions pinned in the repository."
+---
+
+The desk is a Rust workspace, a Python service, a React app and a PostgreSQL database. This page lists what to install and where each version is pinned. The reference environment is macOS arm64; the containers build for linux/amd64 and linux/arm64.
+
+## Prerequisites
+
+| Tool | Version | Where it is pinned | Needed for |
+|---|---|---|---|
+| Rust | `stable` channel, with `rustfmt` and `clippy` | `rust-toolchain.toml`; `Dockerfile.desk` builds on `rust:1-bookworm` | `crates/*`, `services/desk-api`, `services/account-worker`, `apps/deskctl` |
+| PostgreSQL | 16 | `scripts/dev-db.sh` (`brew services start postgresql@16`); `PG_IMAGE` in `deploy/release.lock` for Compose | The database, row-level security, migrations |
+| `sqlx-cli` | `^0.8`, postgres feature only | `scripts/dev-db.sh` installs it if missing | Applying migrations in `scripts/dev-db.sh` |
+| Python | 3.13 | `services/research-worker/.python-version`, `requires-python = ">=3.13"` | Research worker |
+| uv | any recent; the image uses 0.10.8 | `Dockerfile.research` | Python environments (`uv run --frozen`) |
+| Node | 25 | `Dockerfile.desk` (`node:25-slim`) | `apps/desk-web` |
+| pnpm | 11 (image installs 11.5.2) | `Dockerfile.desk` | `apps/desk-web`, `apps/docs` |
+| Docker | 29 (reference) | Plan section 0.1 | Compose stack and image builds only |
+
+You also need `psql`, `createdb`, `dropdb` and `pg_isready` on `PATH` (they ship with the Homebrew `postgresql@16` formula), and `openssl` for the token in the quickstart.
+
+## Rust
+
+Install rustup, then let the pinned file select the toolchain:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo --version
+```
+
+`rust-toolchain.toml` requests `stable` plus `rustfmt` and `clippy`, so the first `cargo` invocation in the repository downloads them. Always pass `--locked`: `Cargo.lock` is committed and must not change.
+
+<Callout type="warn" title="Shared machines">
+
+The repository's working rules assume a shared machine. Export `CARGO_BUILD_JOBS=2`, and when you work as a parallel task also export `CARGO_TARGET_DIR="$PWD/target/<task-id>"`. Prefer `cargo check -p <crate> --locked` over workspace-wide commands, and do not start a second build while one is running.
+
+</Callout>
+
+## PostgreSQL 16
+
+```bash
+brew install postgresql@16
+brew services start postgresql@16
+pg_isready
+```
+
+The migrations create the schema, RLS policies and grants. The three application roles `desk_api`, `desk_worker` and `desk_research` are non-superuser and cannot bypass RLS. `scripts/dev-db.sh` creates them with password `dev` for local development only; the Compose path creates them from secret files with `deskctl migrate --bootstrap-roles`.
+
+## Python and the research worker
+
+```bash
+cd services/research-worker
+uv sync --frozen
+uv run --frozen pytest
+```
+
+Dependencies are pinned in `pyproject.toml` and `uv.lock`: `langgraph>=1.2,<1.3`, `langgraph-checkpoint-postgres>=3.2,<3.3`, `psycopg[binary]>=3.3,<3.4`, `psycopg-pool`, `pydantic>=2.14,<3`, `httpx>=0.28,<0.29`, `jsonschema`, `referencing`. The dev group adds `pytest`, `pytest-asyncio`, `respx`, `mypy` and `ruff`. Lint with `uv run --frozen ruff check .` and type-check with `uv run --frozen mypy src`.
+
+## Node and the web app
+
+```bash
+cd apps/desk-web
+pnpm install --frozen-lockfile
+```
+
+`package.json` pins React `^19.3.1` and, in dev dependencies, `typescript ~5.9.3`, `vite ^8.4.0`, `vitest ^5.1.2`, `@playwright/test`, and `openapi-typescript` for generating API types. Scripts:
+
+| Script | Command |
+|---|---|
+| `pnpm dev` | `vite`, serving on `127.0.0.1:5173` and proxying `/v1` and `/setup` to `127.0.0.1:8080` |
+| `pnpm build` | `tsc -b && vite build` |
+| `pnpm test` | `vitest run` |
+| `pnpm typecheck` | `tsc -b --noEmit` |
+| `pnpm gen:api` | Regenerates `src/api/schema.d.ts` from `contracts/openapi/desk-api.v1.yaml` |
+| `pnpm e2e` | Playwright |
+
+## Lockfile rule
+
+Do not edit `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `package.json` or `pnpm-lock.yaml` unless that is the task. Use `--locked`, `--frozen` and `--frozen-lockfile` so a stray resolve fails loudly instead of changing the lock.
+
+## Verify the toolchain
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo check -p domain --locked
+make contracts
+```
+
+`make contracts` runs `python3 tests/contract/validate_contracts.py`. Then continue with the [Quickstart](/docs/getting-started/quickstart).

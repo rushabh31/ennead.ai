@@ -1,0 +1,162 @@
+//! Owner: BE-MARKET. Alpaca news (REST, polled): `GET /v1beta1/news` on the market-data host.
+//!
+//! Shapes are from Alpaca's public OpenAPI (`alpacahq/alpaca-docs` `oas/data/openapi.yaml`, read
+//! through context7): `news[]` with `id` (int64), `headline`, `author`, `created_at`,
+//! `updated_at`, `summary`, `content`, `url`, `images`, `symbols`, `source`, plus
+//! `next_page_token`. That document contradicts itself on the default `limit` (10 vs 1000), so an
+//! explicit limit is always sent. Tested against local mocks only: **never verified against the
+//! real Alpaca news API.**
+//!
+//! **A vendor headline is not an issuer release.** Every item from here is
+//! `Verification::VendorReported`, without exception. Article bodies are not requested
+//! (`include_content=false`) and summaries are not kept; headline, source and url are
+//! length-bounded. All of it is untrusted text.
+use crate::alpaca_data::{
+    request_symbols, rfc3339_seconds, to_source_error, AlpacaDataConfig, DataHttp,
+};
+use crate::BrokerError;
+use chrono::{DateTime, Utc};
+use domain::time::Clock;
+use market::news::{
+    bound_text, NewsItem, Verification, MAX_HEADLINE_CHARS, MAX_SOURCE_CHARS, MAX_URL_CHARS,
+};
+use market::source::{NewsSource, RunSource, SourceFuture};
+use market::universe::is_venue_symbol;
+use serde::Deserialize;
+use std::sync::Arc;
+
+const MAX_PAGES: usize = 100;
+
+#[derive(Deserialize)]
+struct RawNews {
+    /// An int64 on the wire; read from its text (see `alpaca_data::quote_numbers`).
+    id: String,
+    headline: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    symbols: Vec<String>,
+    #[serde(default)]
+    source: String,
+}
+
+#[derive(Deserialize)]
+struct NewsPage {
+    #[serde(default)]
+    news: Vec<RawNews>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+pub struct AlpacaNewsClient {
+    http: DataHttp,
+}
+
+impl std::fmt::Debug for AlpacaNewsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlpacaNewsClient")
+            .field("cfg", &self.http.cfg)
+            .finish_non_exhaustive()
+    }
+}
+
+fn web_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?.trim().to_string();
+    let ok = raw.len() <= MAX_URL_CHARS
+        && url::Url::parse(&raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    ok.then_some(raw)
+}
+
+impl AlpacaNewsClient {
+    /// Same host and credential rules as `AlpacaDataClient`.
+    pub fn new(cfg: AlpacaDataConfig, clock: Arc<dyn Clock>) -> Result<Self, BrokerError> {
+        Ok(Self {
+            http: DataHttp::new(cfg, clock)?,
+        })
+    }
+
+    /// Items published in `[start, end]` about any of `symbols`, oldest first, all pages.
+    pub async fn news(
+        &self,
+        symbols: &[String],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<NewsItem>, BrokerError> {
+        let wanted = request_symbols(symbols)?;
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut query = vec![
+                ("symbols", wanted.join(",")),
+                ("start", rfc3339_seconds(start)),
+                ("end", rfc3339_seconds(end)),
+                ("limit", self.http.cfg.page_limit.to_string()),
+                ("sort", "asc".to_string()),
+                ("include_content", "false".to_string()),
+            ];
+            if let Some(t) = &token {
+                query.push(("page_token", t.clone()));
+            }
+            let page: NewsPage = self
+                .http
+                .get(&self.http.data, "/v1beta1/news", &query)
+                .await?;
+            let received_at = self.http.clock.now();
+            for raw in page.news {
+                let headline = bound_text(&raw.headline, MAX_HEADLINE_CHARS);
+                if headline.is_empty() || raw.id.trim().is_empty() {
+                    continue;
+                }
+                let mut symbols: Vec<String> = raw
+                    .symbols
+                    .into_iter()
+                    .filter(|s| is_venue_symbol(s))
+                    .collect();
+                symbols.sort();
+                symbols.dedup();
+                out.push(NewsItem {
+                    venue_id: raw.id.trim().to_string(),
+                    published_at: raw.created_at,
+                    updated_at: raw.updated_at,
+                    received_at,
+                    headline,
+                    source: bound_text(&raw.source, MAX_SOURCE_CHARS),
+                    url: web_url(raw.url),
+                    symbols,
+                    verification: Verification::VendorReported,
+                });
+            }
+            match page.next_page_token.filter(|t| !t.is_empty()) {
+                Some(t) => token = Some(t),
+                None => return Ok(out),
+            }
+        }
+        Err(BrokerError::SchemaDrift(format!(
+            "news did not end within {MAX_PAGES} pages"
+        )))
+    }
+}
+
+impl NewsSource for AlpacaNewsClient {
+    fn run_source(&self) -> RunSource {
+        RunSource::Market
+    }
+
+    fn news<'a>(
+        &'a self,
+        symbols: &'a [String],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> SourceFuture<'a, Vec<NewsItem>> {
+        Box::pin(async move {
+            AlpacaNewsClient::news(self, symbols, start, end)
+                .await
+                .map_err(to_source_error)
+        })
+    }
+}

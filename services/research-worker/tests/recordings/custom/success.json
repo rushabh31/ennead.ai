@@ -1,0 +1,31 @@
+{
+ "_label": "Hand-authored from public API documentation; not a captured live response.",
+ "response": {
+  "id": "chatcmpl-rec-1",
+  "object": "chat.completion",
+  "model": "rec-custom-model",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "{\"ok\": true}"
+    },
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 400,
+   "completion_tokens": 80,
+   "total_tokens": 480
+  }
+ },
+ "expected_normalized": {
+  "uncached_input": 400,
+  "cached_input": 0,
+  "cache_write": 0,
+  "output": 80,
+  "reasoning": 0,
+  "reasoning_billing": "none"
+ }
+}

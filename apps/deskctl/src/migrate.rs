@@ -1,0 +1,287 @@
+//! The in-container database commands: `migrate`, `register-setup-token` and `session-token`.
+use anyhow::{bail, Context};
+use desk_api::config::database_url_from_env;
+use domain::digest::canonical_digest;
+use domain::enums::{FixtureId, PaceMode, RunVariant};
+use domain::fixture::SessionFixture;
+use domain::time::SystemClock;
+use sqlx::{Connection, PgConnection, PgPool};
+use std::path::{Path, PathBuf};
+use storage::research::{start_run, StartRunInput};
+use storage::seed;
+
+/// Serialises concurrent migrators.
+const MIGRATOR_LOCK: i64 = 727_274;
+const SEED_RUN_KEY: &str = "seed-R-1042";
+const APP_ROLES: [(&str, &str); 3] = [
+    ("desk_api", "db_api"),
+    ("desk_worker", "db_worker"),
+    ("desk_research", "db_research"),
+];
+
+#[derive(Default)]
+pub struct MigrateOptions {
+    pub bootstrap_roles: bool,
+    /// Stop after the roles: a restore loads the schema from the dump.
+    pub roles_only: bool,
+    pub load_reference: bool,
+    pub seed: bool,
+    pub setup_token_file: Option<PathBuf>,
+    pub database_url: Option<String>,
+}
+
+fn dir_from_env(name: &str, default: &str) -> PathBuf {
+    std::env::var_os(name).map_or_else(|| default.into(), PathBuf::from)
+}
+
+fn owner_url(database_url: Option<String>) -> anyhow::Result<String> {
+    match database_url {
+        Some(url) => Ok(url),
+        None => database_url_from_env("postgres", "/run/secrets/db_admin"),
+    }
+}
+
+pub fn read_token(path: &Path) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    Ok(raw.to_owned())
+}
+
+/// Creates the application roles and sets their passwords from the secret files.
+async fn bootstrap_roles(conn: &mut PgConnection, secrets_dir: &Path) -> anyhow::Result<()> {
+    for (role, secret) in APP_ROLES {
+        let password = read_token(&secrets_dir.join(secret))?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+                .bind(role)
+                .fetch_one(&mut *conn)
+                .await?;
+        let verb = if exists { "ALTER" } else { "CREATE" };
+        // Role DDL takes no bind parameters: the server quotes the literal.
+        let ddl: String = sqlx::query_scalar(
+            "SELECT format('%s ROLE %I WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB \
+             NOCREATEROLE PASSWORD %L', $1::text, $2::text, $3::text)",
+        )
+        .bind(verb)
+        .bind(role)
+        .bind(&password)
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::raw_sql(&ddl)
+            .execute(&mut *conn)
+            .await
+            // The statement carries the password: never put it in the error chain.
+            .map_err(|_| anyhow::anyhow!("could not {} role {role}", verb.to_lowercase()))?;
+    }
+    sqlx::raw_sql("ALTER ROLE desk_research SET search_path = research")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Seeds the workspace, the one-use setup token and run R-1042. Does nothing once the seed run
+/// exists, so a second `compose up` changes nothing.
+pub async fn seed_demo(
+    pool: &PgPool,
+    fixtures_dir: &Path,
+    strategies_dir: &Path,
+    setup_token: Option<&str>,
+) -> anyhow::Result<bool> {
+    let fixture = load_session(fixtures_dir)?;
+    let seeded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.workflow_run
+          WHERE tenant_id = $1 AND idempotency_key = $2)",
+    )
+    .bind(fixture.seed_workspace.tenant_id)
+    .bind(SEED_RUN_KEY)
+    .fetch_one(pool)
+    .await?;
+    if seeded {
+        return Ok(false);
+    }
+    // Each step is idempotent, so an interrupted first run completes on the next one.
+    let ids = seed::seed_workspace(pool, fixtures_dir).await?;
+    if let Some(token) = setup_token {
+        seed::store_setup_token(pool, ids.tenant, ids.user, token).await?;
+    }
+    let request = serde_json::json!({
+        "fixture": FixtureId::EarningsSession,
+        "variant": RunVariant::FullTeam,
+        "pace_mode": PaceMode::Seed,
+        "trigger": "manual",
+        "seed": 42,
+    });
+    start_run(
+        pool,
+        ids.tenant,
+        fixtures_dir,
+        strategies_dir,
+        StartRunInput {
+            mandate_id: ids.mandate,
+            fixture: FixtureId::EarningsSession,
+            variant: RunVariant::FullTeam,
+            pace_mode: PaceMode::Seed,
+            trigger: "manual".into(),
+            seed: 42,
+            idempotency_key: SEED_RUN_KEY.into(),
+            request_hash: canonical_digest(&request),
+            evaluation: None,
+        },
+        &SystemClock,
+    )
+    .await
+    .context("start the seeded run")?;
+    Ok(true)
+}
+
+pub fn load_session(fixtures_dir: &Path) -> anyhow::Result<SessionFixture> {
+    let path = fixtures_dir.join("earnings-session/session.json");
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    Ok(SessionFixture::from_json_str(&text)?)
+}
+
+pub async fn migrate(options: MigrateOptions) -> anyhow::Result<()> {
+    if options.roles_only && !options.bootstrap_roles {
+        bail!("--roles-only needs --bootstrap-roles");
+    }
+    let url = owner_url(options.database_url.clone())?;
+    // Session-level lock on its own connection, released when it closes.
+    let pool = storage::connect(&url, 3).await?;
+    let mut lock = PgConnection::connect(&url).await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(MIGRATOR_LOCK)
+        .execute(&mut lock)
+        .await?;
+    let result = migrate_locked(&pool, &mut lock, options).await;
+    lock.close().await?;
+    result
+}
+
+async fn migrate_locked(
+    pool: &PgPool,
+    lock: &mut PgConnection,
+    options: MigrateOptions,
+) -> anyhow::Result<()> {
+    if options.bootstrap_roles {
+        bootstrap_roles(lock, &dir_from_env("DESK_SECRETS_DIR", "/run/secrets")).await?;
+        println!("database roles ready");
+        if options.roles_only {
+            return Ok(());
+        }
+    }
+    // Refuses a database that has migrations this binary does not know.
+    storage::MIGRATOR
+        .run(pool)
+        .await
+        .context("apply migrations")?;
+    println!("migrations applied");
+    let fixtures = dir_from_env("DESK_FIXTURES_DIR", "fixtures");
+    let strategies = dir_from_env("DESK_STRATEGIES_DIR", "strategies");
+    if options.load_reference {
+        let r = storage::reference::load(pool, &fixtures, &strategies).await?;
+        println!(
+            "reference data: {} strategies, {} evidence items, {} marks added",
+            r.strategies, r.evidence, r.marks
+        );
+    }
+    if options.seed {
+        let token = options
+            .setup_token_file
+            .as_deref()
+            .map(read_token)
+            .transpose()?;
+        if seed_demo(pool, &fixtures, &strategies, token.as_deref()).await? {
+            println!("workspace seeded, run R-1042 started");
+        } else {
+            println!("workspace already seeded");
+        }
+    }
+    Ok(())
+}
+
+/// Stores the setup token of this installation for the seeded owner (used after a restore).
+pub async fn register_setup_token(file: &Path, database_url: Option<String>) -> anyhow::Result<()> {
+    let pool = storage::connect(&owner_url(database_url)?, 1).await?;
+    let w = load_session(&dir_from_env("DESK_FIXTURES_DIR", "fixtures"))?.seed_workspace;
+    seed::store_setup_token(
+        &pool,
+        domain::ids::TenantId::from_uuid(w.tenant_id),
+        domain::ids::UserId::from_uuid(w.user_id),
+        &read_token(file)?,
+    )
+    .await?;
+    println!("setup token registered");
+    Ok(())
+}
+
+/// Prints a one-hour owner bearer token. Runs inside the API container (role `desk_api`); the
+/// host commands call it through `docker compose exec`, so whoever can run it already controls
+/// the installation.
+pub async fn session_token() -> anyhow::Result<()> {
+    let url = database_url_from_env("desk_api", "/run/secrets/db_api")?;
+    let pool = storage::connect(&url, 1).await?;
+    let w = load_session(&dir_from_env("DESK_FIXTURES_DIR", "fixtures"))?.seed_workspace;
+    let token = seed::issue_session(
+        &pool,
+        domain::ids::TenantId::from_uuid(w.tenant_id),
+        domain::ids::UserId::from_uuid(w.user_id),
+        &seed::OWNER_SCOPES,
+        1,
+    )
+    .await?;
+    println!("{token}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn repo() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    async fn counts(pool: &PgPool) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM desk.tenant), (SELECT count(*) FROM desk.workflow_run),
+                    (SELECT count(*) FROM desk.setup_token), (SELECT count(*) FROM desk.research_job)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn seeding_twice_changes_nothing(pool: PgPool) {
+        let (fixtures, strategies) = (repo().join("fixtures"), repo().join("strategies"));
+        storage::reference::load(&pool, &fixtures, &strategies)
+            .await
+            .unwrap();
+        let token = "a".repeat(64);
+        assert!(seed_demo(&pool, &fixtures, &strategies, Some(&token))
+            .await
+            .unwrap());
+        assert_eq!(counts(&pool).await, (1, 1, 1, 1));
+        assert!(
+            !seed_demo(&pool, &fixtures, &strategies, Some(&"b".repeat(64)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(counts(&pool).await, (1, 1, 1, 1));
+        let (id, display): (uuid::Uuid, String) =
+            sqlx::query_as("SELECT run_id, display_id FROM desk.workflow_run")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(display, "R-1042");
+        assert_eq!(
+            id,
+            uuid::Uuid::from_str("00000000-0000-4000-8000-000000001042").unwrap()
+        );
+    }
+}

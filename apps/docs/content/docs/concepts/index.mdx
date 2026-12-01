@@ -1,0 +1,63 @@
+---
+title: "Core concepts"
+description: "The handful of ideas that explain how the desk turns a research proposal into a booked, receipted trade without ever letting a model move money."
+---
+
+The desk is a split system. Python research roles (LangGraph, `services/research-worker`) read evidence and **propose**. Deterministic Rust code scores, sizes, gates, reserves cash, sends the order, supervises the position and books it into a balanced ledger. A model's text never advances a trade; only the Rust transactions below do.
+
+Six ideas keep that split honest. Each has its own page.
+
+<Cards>
+  <Card title="Trade lifecycle" href="/docs/concepts/trade-lifecycle">
+    One trade from proposal to receipt, with the real function and transaction at each step and a sequence diagram.
+  </Card>
+  <Card title="Invariants" href="/docs/concepts/invariants">
+    The non-negotiable rules, why each exists, and the exact file where it is enforced.
+  </Card>
+  <Card title="Money and decimals" href="/docs/concepts/money-and-decimals">
+    `rust_decimal`, Python `Decimal`, TypeScript strings, and the 2 dp half-even rules.
+  </Card>
+  <Card title="Determinism" href="/docs/concepts/determinism">
+    Sim time, the `Clock` trait, seed-42 replays and canonical digests.
+  </Card>
+  <Card title="Two expiries" href="/docs/concepts/two-expiries">
+    The decision expiry (run clock, checked in T1) versus the intent expiry (wall clock).
+  </Card>
+  <Card title="Tenancy" href="/docs/concepts/tenancy">
+    Row-level security, `storage::tx::scoped`, the three database roles and the test rules.
+  </Card>
+</Cards>
+
+## The shape of the system
+
+```text
+research roles (Python)          deterministic core (Rust)                 venue
+-----------------------          -------------------------                 -----
+propose  ------------------->    score -> size -> gates -> T1 reserve
+ (/internal/v1, no cash,                 |
+  no broker token)                       v
+                                 outbox -> T2 dispatch ----------------->  Simulator
+                                                                           Alpaca paper
+                                 T3 book execution  <-------------------   Alpaca live (gated)
+                                 supervisor exits
+                                 T4 settle receipt
+```
+
+The research worker has no broker token and no cash access; every effect it has goes through `/internal/v1` with a service token. Everything that touches a venue lives in `crates/brokers`, and everything that touches SQL lives in `crates/storage`.
+
+## Four transactions
+
+Money moves only in four named transactions, all `SERIALIZABLE` inside `storage::tx::scoped` and retried up to 5 times on serialization failure or deadlock:
+
+| Tx | Function | What it does |
+|---|---|---|
+| T1 | `storage::admission::accept` | Verify terms, run gates, reserve cash, record approval |
+| T2 | `storage::dispatch` (driven by `services/account-worker/src/dispatch.rs`) | Claim an outbox row, recheck, send to the venue, record the outcome |
+| T3 | `storage::booking::book_execution` | Book one fill into the ledger exactly once |
+| T4 | `storage::settlement::settle_receipt` | Project and publish a receipt revision |
+
+<Callout type="warn" title="Live trading is off by default and gated">
+
+Live routing to Alpaca exists but is gated. It needs the operator flag `DESK_LIVE_TRADING=enabled` on both the API and the worker, all five live-access steps plus typing GO LIVE, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. Alpaca live, including live Target 2, has never been exercised against the real service. See [Live trading](/docs/live-trading).
+
+</Callout>

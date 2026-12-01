@@ -1,0 +1,12 @@
+Evaluation lab
+
+Compare a deterministic baseline, one analyst and the full team.
+
+Run a controlled comparison
+Dataset
+Earnings session
+Wide-spread session
+Starting capital · USD
+Run fixture comparison
+Experiments
+Run a comparison to see illustrative cost differences on identical triggers.

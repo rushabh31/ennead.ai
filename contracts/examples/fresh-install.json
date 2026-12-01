@@ -1,0 +1,149 @@
+{
+  "$comment": "Exact API responses on a fresh install after `deskctl init` (or scripts/dev-seed.sh) and after the seeded run R-1042 reached 'Review ready'. Keyed by operationId. Placeholders: '<uuid>' any UUID, '<timestamp>' any RFC3339 time, '<digest>' any sha256 digest, '<int>' any integer. Wave 2 acceptance compares live responses to this file ignoring placeholder fields; the web app's mock layer (apps/desk-web/src/mocks) serves these bodies. Values are the prototype initial() state verbatim.",
+
+  "getMe": {
+    "user": { "user_id": "00000000-0000-4000-8000-000000000003", "display_name": "Personal workspace", "initials": "RP", "role": "owner" },
+    "tenant_id": "00000000-0000-4000-8000-000000000001",
+    "workspace_name": "Vector workspace",
+    "scopes": ["mandate:write", "mandate:activate", "research:run", "research:read", "trace:read", "trade:approve", "risk:pause", "risk:cancel", "risk:flatten", "performance:read", "models:write", "models:test", "strategy:evaluate", "connection:read", "connection:write", "workspace:write", "admin:operate", "live:unlock"],
+    "accounts": [
+      { "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper", "display_name": "Paper account", "enabled": true, "disabled_reason": null, "readable": true },
+      { "account_id": "00000000-0000-4000-8000-000000000004", "environment": "live", "display_name": "Live preview", "enabled": false, "disabled_reason": "Live trading is turned off by the operator. Nothing can be sent to a live broker.", "readable": true }
+    ]
+  },
+
+  "getPreferences": { "workspace_name": "Vector workspace", "timezone": "UTC", "density": "Comfortable", "show_exposure_alerts": true, "watchlist": [] },
+
+  "listActivity": { "items": [ { "time": "2026-11-20T15:10:00Z", "kind": "Research", "message": "KITE proposal ready for review" } ], "next_cursor": null },
+
+  "getAccountSummary": {
+    "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper", "currency": "USD",
+    "equity": "25884.60", "cash": "25884.60", "reserved": "0.00", "available": "25884.60",
+    "net_trade_contribution": "0.00", "closed_trades": 0, "open_shares": 0,
+    "active_mandates": 1, "configured_mandates": 1,
+    "session_label": "Friday, November 20, 2026 · Synthetic market session",
+    "market_session": "synthetic", "data_age_ms": "<int>", "pending_approvals": 1, "connection_health": "ok",
+    "partial_fill_unprotected": false, "watermark": "<int>",
+    "daily_loss": { "used": "0.00", "limit": "100.00", "headroom": "100.00", "latched": false, "reset_label": "00:00 ET" }
+  },
+
+  "listMandates": {
+    "items": [
+      {
+        "mandate_id": "00000000-0000-4000-8000-000000000010", "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper",
+        "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00", "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
+        "strategy": "Event continuation", "authority": "review", "revision": 1, "active_revision": 1, "status": "active", "paused": false,
+        "strategy_version_ids": ["event-continuation@3"], "runnable_fixtures": ["earnings-session", "wide-spread-session"], "policy_digest": "<digest>", "policy": { "max_spread_bp": "15", "fee_buffer": "1.00", "per_run_model_cap": "1.00", "per_call_model_cap": "0.40" },
+        "allocation": { "available": "2050.00", "reserved": "0.00" },
+        "preview": { "freeze_event": "New entries freeze when realized plus marked loss for the session reaches $100.00 or the account is paused.", "reset": "Loss limits reset at the next regular session open (09:30 ET).", "can_exceed_planned_loss": "A gap through the $49.50 stop can fill below it; the modeled gap scenario loses $46.60." }
+      }
+    ]
+  },
+
+  "listRuns": {
+    "items": [
+      { "run_id": "00000000-0000-4000-8000-000000001042", "display_id": "R-1042", "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper", "mandate_id": "00000000-0000-4000-8000-000000000010", "mandate_revision": 1, "mandate_name": "Event-driven equities", "mandate_authority": "review", "status": "Review ready", "variant": "full_team", "fixture": "earnings-session", "created_at": "2026-11-20T15:10:00Z", "decision_id": "<uuid>", "reason": null, "shares_held": 0, "profile_pins": "<9 pins, see listModelProfiles published revs>" }
+    ],
+    "next_cursor": null
+  },
+
+  "getRunSnapshot": {
+    "run": { "$ref": "listRuns.items[0]" },
+    "clock": { "clock_kind": "simulated", "bar": 10, "last_bar": 23, "session_start": "2026-11-20T15:00:00Z", "now": "2026-11-20T15:10:00Z", "pace_mode": "seed", "pace_ms": 1800, "speed": 1, "paused": false, "awaiting": "approval", "terminal": false },
+    "session_label": "Friday, November 20, 2026 · Synthetic market session",
+    "instrument": { "instrument_id": "SYN:KITE", "symbol": "KITE", "name": "Kite Systems", "horizon": "Intraday" },
+    "bars": "<24 bars = contracts/test-vectors/earnings-session.json bars.rows as {bar,open,high,low,close}>",
+    "events_tape": [
+      { "type": "snapshot.pinned", "producer": "research.coordinator", "tape": true, "display": { "bar": 2, "role": 0, "kind": "Observe", "title": "Snapshot pinned", "detail": "Coordinator pinned the one-minute KITE tape and the run’s agent profile revisions.", "qty": 0, "price": "0" } },
+      { "type": "evidence.verified", "producer": "research.news_analyst", "tape": true, "display": { "bar": 4, "role": 1, "kind": "Observe", "title": "Release verified", "detail": "The two news headlines point to the same issuer release. Counted once.", "qty": 0, "price": "0" } },
+      { "type": "features.checked", "producer": "research.technical_analyst", "tape": true, "display": { "bar": 6, "role": 2, "kind": "Observe", "title": "Spread checked", "detail": "The fixture spread is 8 bp, inside the 15 bp entry ceiling.", "qty": 0, "price": "0" } },
+      { "type": "payoff.estimated", "producer": "research.quant_researcher", "tape": true, "display": { "bar": 7, "role": 3, "kind": "Observe", "title": "Downside estimated", "detail": "Fixture research estimates a $36 tail loss and a $7.20 lower bound on mean payoff.", "qty": 0, "price": "0" } },
+      { "type": "strategy.selected", "producer": "research.strategy_selector", "tape": true, "display": { "bar": 8, "role": 4, "kind": "Decision", "title": "Strategy selected", "detail": "Event continuation v3 scored 18 bp. The next eligible strategy scored 6 bp.", "qty": 0, "price": "0" } },
+      { "type": "stress.tested", "producer": "research.challenger", "tape": true, "display": { "bar": 9, "role": 5, "kind": "Observe", "title": "Gap risk challenged", "detail": "A $48.90 exit would lose an estimated $46.60. The mandate’s gap limit is checked before submission.", "qty": 0, "price": "0" } },
+      { "type": "proposal.created", "producer": "research.portfolio_planner", "tape": true, "display": { "bar": 10, "role": 6, "kind": "Decision", "title": "Plan v1 proposed", "detail": "Buy up to 40 shares at a $50.05 limit. The simulator checks the mandate and reserves buying power.", "qty": 0, "price": "0" } }
+    ],
+    "$events_rule": "`events` = full envelopes; the tape subset (tape=true) in seq order must equal events_tape (type/producer/display). Non-tape events (run.created, usage.recorded, approval.requested, ...) may also be present; on a Market run usage.recorded is also a tape event: each role's 'No model call: <reason>' line (FIX3-NEWS).",
+    "role_states": [
+      { "index": 0, "role": "coordinator", "name": "Coordinator", "duty": "Schedules bounded evidence collection", "phase": "Complete", "swimlane_state": "complete", "one_line": "Pinned the market snapshot, mandate and strategy revisions.", "source": "Fixture E-14", "profile_revision": 1, "model": "openai-reasoning-demo", "tool_count": 2, "tools": ["snapshot.read", "run.plan"], "input_tokens": 420, "output_tokens": 95, "cost": "0.04", "usage_source": "Illustrative fixture" },
+      { "index": 1, "role": "news_analyst", "name": "News analyst", "duty": "Validates release timing and novelty", "phase": "Complete", "swimlane_state": "complete", "one_line": "Two syndicated headlines resolve to one original issuer release.", "source": "Fixture E-15", "profile_revision": 1, "model": "claude-adaptive-demo", "tool_count": 2, "tools": ["news.read", "source.resolve"], "input_tokens": 1360, "output_tokens": 210, "cost": "0.12", "usage_source": "Illustrative fixture" },
+      { "index": 2, "role": "technical_analyst", "name": "Technical analyst", "duty": "Measures price trend and liquidity", "phase": "Complete", "swimlane_state": "complete", "one_line": "Market spread and trailing volume meet the registered thresholds.", "source": "Fixture E-16", "profile_revision": 1, "model": "local-research-demo", "tool_count": 2, "tools": ["features.read", "quotes.read"], "input_tokens": 680, "output_tokens": 80, "cost": "0.06", "usage_source": "Illustrative fixture" },
+      { "index": 3, "role": "quant_researcher", "name": "Quant researcher", "duty": "Estimates payoff and downside", "phase": "Complete", "swimlane_state": "complete", "one_line": "Lower bound on mean payoff is $7.20. Tail-loss estimate is $36.00.", "source": "Fixture E-17", "profile_revision": 1, "model": "gemini-thinking-demo", "tool_count": 2, "tools": ["scenario.evaluate", "model.read"], "input_tokens": 1120, "output_tokens": 230, "cost": "0.13", "usage_source": "Illustrative fixture" },
+      { "index": 4, "role": "strategy_selector", "name": "Strategy selector", "duty": "Ranks eligible strategy versions", "phase": "Complete", "swimlane_state": "complete", "one_line": "Selected event continuation v3 at 18 bp. Runner-up scored 6 bp.", "source": "Fixture E-18", "profile_revision": 1, "model": "openai-reasoning-demo", "tool_count": 2, "tools": ["strategy.read", "scores.read"], "input_tokens": 750, "output_tokens": 120, "cost": "0.05", "usage_source": "Illustrative fixture" },
+      { "index": 5, "role": "challenger", "name": "Challenger", "duty": "Challenges assumptions and stale evidence", "phase": "Complete", "swimlane_state": "complete", "one_line": "A stressed exit at $48.90 yields a modeled $46.60 loss within the $55 stress ceiling.", "source": "Fixture E-19", "profile_revision": 1, "model": "router-model-demo", "tool_count": 2, "tools": ["evidence.read", "scenario.evaluate"], "input_tokens": 1480, "output_tokens": 305, "cost": "0.14", "usage_source": "Illustrative fixture" },
+      { "index": 6, "role": "portfolio_planner", "name": "Portfolio planner", "duty": "Builds a sized proposal", "phase": "Complete", "swimlane_state": "complete", "one_line": "Sized 40 whole shares at a $50.05 entry limit and $2,003 reservation.", "source": "Fixture E-20", "profile_revision": 1, "model": "openai-reasoning-demo", "tool_count": 2, "tools": ["risk.preview", "account.read"], "input_tokens": 720, "output_tokens": 190, "cost": "0.06", "usage_source": "Illustrative fixture" },
+      { "index": 7, "role": "position_monitor", "name": "Position monitor", "duty": "Tracks fills and exit conditions", "phase": "Waiting", "swimlane_state": "waiting", "one_line": "Waiting for execution events.", "source": "Fixture E-21", "profile_revision": 1, "model": "local-research-demo", "tool_count": 2, "tools": ["position.read", "exits.read"], "input_tokens": null, "output_tokens": null, "cost": null, "usage_source": "Illustrative fixture" },
+      { "index": 8, "role": "outcome_reviewer", "name": "Outcome reviewer", "duty": "Reconciles outcomes and costs", "phase": "Waiting", "swimlane_state": "waiting", "one_line": "Waiting for execution events.", "source": "Fixture E-22", "profile_revision": 1, "model": "groq-reasoning-demo", "tool_count": 2, "tools": ["ledger.read", "usage.read"], "input_tokens": null, "output_tokens": null, "cost": null, "usage_source": "Illustrative fixture" }
+    ],
+    "last_seq": "<int>",
+    "decision": { "$ref": "getDecision" },
+    "spend": { "settled": "0.60", "pending_attempts": 0, "currency": "USD" },
+    "waiting_for": "Your approval",
+    "live_authority": false,
+    "position": null
+  },
+
+  "getDecision": {
+    "decision_id": "<uuid>", "run_id": "00000000-0000-4000-8000-000000001042", "status": "pending_approval", "authority": "approval_required",
+    "proposal": "<proposal.v1 equal to contracts/test-vectors/numeric.json canonical_digest.proposal_case.input except real policy/strategy/snapshot digests>",
+    "proposal_digest": "<digest>", "expires_at": "2026-11-20T15:11:00Z", "gate_message": null,
+    "review": { "headline": "Buy 40 KITE · Limit $50.05", "mandate_name": "Event-driven equities", "cash_reservation": "2003.00", "planned_loss_allowance": "25.00", "stop_trigger": "49.50", "modeled_gap_loss": "46.60", "expected_model_cost": "0.84" }
+  },
+
+  "getLatestOpportunities": {
+    "run_id": "00000000-0000-4000-8000-000000001042", "display_id": "R-1042", "as_of": "2026-11-20T15:10:00Z", "last_evaluation_at": "2026-11-20T15:10:00Z", "next_trigger": "Next scheduled bar close or a new issuer release",
+    "items": [
+      { "instrument_id": "SYN:KITE", "sym": "KITE", "name": "Kite Systems", "strategy": "Event continuation", "strategy_version": "event-continuation@3", "v": 3, "score": "18.00", "edge": "7.20", "tail": "36.00", "ev_net": "12.80", "state": "Eligible", "why": "A confirmed issuer release and executable spread cleared the strategy gates.", "rejection_code": null, "candidate_rank": 1, "horizon": "Intraday fixture", "pairs": [ { "strategy_version": "event-continuation@3", "strategy": "Event continuation", "score": "18.00", "state": "Eligible", "rejection_code": null, "edge": "7.20", "tail": "36.00" } ] },
+      { "instrument_id": "SYN:ORLN", "sym": "ORLN", "name": "Orlin Networks", "strategy": "Range breakout", "strategy_version": "range-breakout@2", "v": 2, "score": "6.00", "edge": "4.20", "tail": "30.00", "ev_net": "9.10", "state": "Eligible", "why": "Volume confirmed the breakout. A smaller conservative payoff places it second.", "rejection_code": null, "candidate_rank": 2, "horizon": "Intraday fixture", "pairs": [ { "strategy_version": "range-breakout@2", "strategy": "Range breakout", "score": "6.00", "state": "Eligible", "rejection_code": null, "edge": "4.20", "tail": "30.00" } ] },
+      { "instrument_id": "SYN:VLTA", "sym": "VLTA", "name": "Volta Instruments", "strategy": "Trend following", "strategy_version": "trend-following@4", "v": 4, "score": "-2.00", "edge": "2.80", "tail": "32.00", "ev_net": "8.60", "state": "Skipped", "why": "Tail-loss penalty exceeds the lower bound on mean payoff.", "rejection_code": "SCORE_NOT_POSITIVE", "candidate_rank": 3, "horizon": "Intraday fixture", "pairs": [ { "strategy_version": "trend-following@4", "strategy": "Trend following", "score": "-2.00", "state": "Skipped", "rejection_code": "SCORE_NOT_POSITIVE", "edge": "2.80", "tail": "32.00" } ] },
+      { "instrument_id": "SYN:MRDN", "sym": "MRDN", "name": "Meridian Labs", "strategy": "Event continuation", "strategy_version": "event-continuation@3", "v": 3, "score": null, "edge": null, "tail": null, "ev_net": null, "state": "Skipped", "why": "Observed spread of 24 bp exceeds the 15 bp mandate limit.", "rejection_code": "SPREAD_LIMIT", "candidate_rank": 4, "horizon": "Intraday fixture", "pairs": [ { "strategy_version": "event-continuation@3", "strategy": "Event continuation", "score": null, "state": "Skipped", "rejection_code": "SPREAD_LIMIT", "edge": null, "tail": null } ] }
+    ],
+    "$ui_note": "The prototype renders score as `c.score+' bp'` with integer bp (18 bp, 6 bp, -2 bp). The UI renders Number(score) so '18.00' -> '18 bp', '-2.00' -> '-2 bp'."
+  },
+
+  "listReceipts": { "items": [] },
+  "listOrders": { "items": [], "account": { "paused": false, "pause_epoch": 0, "egress_enabled": true }, "broker_read_at": "<timestamp>", "open_breaks": 0 },
+  "getPerformance": { "currency": "USD", "closed_trades": 0, "gross_realized": "0.00", "broker_fees": "0.00", "model_charges": "0.00", "other_costs": "0.00", "net_contribution": "0.00", "unallocated_research": "0.00", "pending_cost_attempts": 0, "by_strategy": [ { "strategy_label": "Event continuation v3", "closed_trades": 0, "gross": "0.00", "broker_fees": "0.00", "model_and_other": "0.00", "other_costs": "0.00", "net": "0.00" } ] },
+  "listEvaluations": { "items": [] },
+
+  "listStrategyVersions": {
+    "items": [
+      { "strategy_version_id": "event-continuation@5", "name": "Event continuation", "version": 5, "status": "forward_paper", "horizon": "Intraday", "content_digest": "sha256:89866b5b417d70df0042a57ab9ce08dfd0aaa926b417190633dee28ccedeb44e", "observed_score_bp": null, "instrument": null, "description": "", "inputs": "Point-in-time quotes and issuer events", "invalidation": "Stale evidence or failed stress test", "validation": "Illustrative fixed scenario", "approved_brokers": ["simulator", "alpaca"], "requires_native_protection": true, "capacity": { "max_participation_pct": "5", "max_qty": 500 }, "lineage": ["event-continuation@1", "event-continuation@2", "event-continuation@3", "event-continuation@4", "event-continuation@5"] },
+      { "strategy_version_id": "range-breakout@2", "name": "Range breakout", "version": 2, "status": "shadow", "horizon": "Intraday", "content_digest": "<digest>", "observed_score_bp": "6.00", "instrument": "ORLN", "description": "Volume confirmed the breakout. A smaller conservative payoff places it second.", "inputs": "Point-in-time quotes and issuer events", "invalidation": "Stale evidence or failed stress test", "validation": "Illustrative fixed scenario", "approved_brokers": ["simulator"], "requires_native_protection": true, "capacity": { "max_participation_pct": "5", "max_qty": 500 }, "lineage": ["range-breakout@1", "range-breakout@2"] },
+      { "strategy_version_id": "trend-following@4", "name": "Trend following", "version": 4, "status": "backtest", "horizon": "Intraday", "content_digest": "<digest>", "observed_score_bp": "-2.00", "instrument": "VLTA", "description": "Tail-loss penalty exceeds the lower bound on mean payoff.", "inputs": "Point-in-time quotes and issuer events", "invalidation": "Stale evidence or failed stress test", "validation": "Illustrative fixed scenario", "approved_brokers": ["simulator"], "requires_native_protection": false, "capacity": { "max_participation_pct": "5", "max_qty": 500 }, "lineage": ["trend-following@3", "trend-following@4"] }
+    ]
+  },
+
+  "listProviders": {
+    "items": [
+      { "id": "<uuid>", "name": "OpenAI fixture", "type": "OpenAI", "endpoint": "https://api.openai.com/v1", "models": ["openai-reasoning-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 3 },
+      { "id": "<uuid>", "name": "Anthropic fixture", "type": "Anthropic", "endpoint": "https://api.anthropic.com", "models": ["claude-adaptive-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 1 },
+      { "id": "<uuid>", "name": "Google fixture", "type": "Google", "endpoint": "https://generativelanguage.googleapis.com", "models": ["gemini-thinking-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 1 },
+      { "id": "<uuid>", "name": "OpenRouter fixture", "type": "OpenRouter", "endpoint": "https://openrouter.ai/api/v1", "models": ["router-model-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 1 },
+      { "id": "<uuid>", "name": "Ollama fixture", "type": "Ollama", "endpoint": "http://localhost:11434", "models": ["local-research-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 2 },
+      { "id": "<uuid>", "name": "Groq fixture", "type": "Groq", "endpoint": "https://api.groq.com/openai/v1", "models": ["groq-reasoning-demo"], "credential": "fixture", "credential_label": "Built-in fixture", "verified": true, "assigned_roles": 1 }
+    ],
+    "$note": "Prototype endpoints are rendered by URL(...).href in the prototype only when edited; seeded values are stored exactly as listed. Custom preset (not seeded): model 'custom-model-demo', endpoint 'https://example.invalid/v1', reasoning control 'none'."
+  },
+
+  "listModelProfiles": {
+    "$rule": "Nine items in role order. Role i is assigned provider index [0,1,4,2,0,3,0,4,5][i] of listProviders (OpenAI, Anthropic, Ollama, Google, OpenAI, OpenRouter, OpenAI, Ollama, Groq) with that provider's single model. published = { provider: <that provider id>, model, reason: 'default', output: 1800, cap: '0.08', day: '3.00', timeout: 15, prompt: duty + '. Return a cited structured result.', fallback: '', tools: allowed_tools (both checked), rounds: 2, retries: 1, context: 8192, memory: 'Run and mandate', rev: 1 }; draft null; draft_tested false. profile_id 'paper.<role>'.",
+    "items_first": {
+      "profile_id": "paper.coordinator", "role": "coordinator", "index": 0, "name": "Coordinator", "duty": "Schedules bounded evidence collection", "allowed_tools": ["snapshot.read", "run.plan"],
+      "published": { "provider": "<OpenAI fixture id>", "model": "openai-reasoning-demo", "reason": "default", "output": 1800, "cap": "0.08", "day": "3.00", "timeout": 15, "prompt": "Schedules bounded evidence collection. Return a cited structured result.", "fallback": "", "tools": ["snapshot.read", "run.plan"], "rounds": 2, "retries": 1, "context": 8192, "memory": "Run and mandate", "rev": 1, "digest": "<digest>" },
+      "draft": null, "draft_tested": false
+    }
+  },
+
+  "getModelCapabilities": {
+    "$rule": "reasoning by provider type (prototype presets[type][2]): OpenAI/OpenRouter/Groq effort ['default','low','medium','high'] label 'Reasoning effort'; Anthropic adaptive same values label 'Adaptive thinking effort'; Google tokens label 'Thinking budget · tokens' range 0..32768 (default value 512 when 'default'); Ollama toggle ['default','enabled','disabled'] label 'Thinking mode'; Custom none ['default'] label 'Reasoning control' help 'No additional control in this fixture.'",
+    "example_openai": { "provider_type": "openai", "model": "openai-reasoning-demo", "reasoning": { "kind": "effort", "label": "Reasoning effort", "allowed_values": ["default", "low", "medium", "high"], "range": null, "help": null }, "max_output_tokens": { "min": 64, "max": 65536 }, "supports_temperature": false, "supports_structured_output": true, "disabled_controls": [ { "control": "temperature", "reason": "Not supported with reasoning effort on this model." } ], "refreshed_at": "<timestamp>", "source_revision": "fixture-catalog@1" }
+  },
+
+  "listConnections": {
+    "items": [
+      { "connection_id": "<uuid>", "name": "Local simulator", "broker": "simulator", "subtitle": "Seeded offline execution", "status_label": "Paper engine", "execution_label": "Simulated", "environment": "paper", "support_status": "paper_tested", "draft": null },
+      { "connection_id": "<uuid>", "name": "Alpaca", "broker": "alpaca", "subtitle": "Paper and live API setup", "status_label": "Setup available", "execution_label": "Design preview", "environment": "paper", "support_status": "proposed", "draft": null },
+      { "connection_id": "<uuid>", "name": "Robinhood MCP", "broker": "robinhood_mcp", "subtitle": "Dedicated external-agent account", "status_label": "Setup available", "execution_label": "Design preview", "environment": "live", "support_status": "proposed", "draft": null }
+    ]
+  }
+}

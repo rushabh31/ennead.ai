@@ -1,0 +1,34 @@
+Broker connections
+
+Select the execution source for paper trading or review a live integration.
+
+LS
+Local simulator
+
+Seeded offline execution
+
+Status
+Paper engine
+Execution
+Simulated
+Inspect simulator
+AL
+Alpaca
+
+Paper and live API setup
+
+Status
+Setup available
+Execution
+Design preview
+Configure integration
+RH
+Robinhood MCP
+
+Dedicated external-agent account
+
+Status
+Setup available
+Execution
+Design preview
+Configure integration

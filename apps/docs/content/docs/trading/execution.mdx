@@ -1,0 +1,123 @@
+---
+title: "Execution"
+description: "Position sizing, the pure order-state reducer, protective-stop planning, relative-exit resolution and the worker's dispatch loop."
+---
+
+Execution is split the same way as everything else: pure logic in `crates/risk` and `crates/execution`, durable effects in `crates/storage`, and the loop that talks to a venue in `services/account-worker/src/dispatch.rs`.
+
+## Sizing
+
+`risk::size_long` (`crates/risk/src/sizing.rs`, vector `numeric.json#sizing`) returns the whole-share quantity and its cost figures, all Decimal.
+
+```text
+loss_per_share = entry_limit - stop_trigger + adverse_execution_per_share
+loss_max       = floor(planned_loss / loss_per_share)
+cash_max       = floor((allocation_available - fee_reserve) / entry_limit)
+quantity       = min(cash_max, loss_max, liquidity_cap_qty, exposure_cap_qty, sizing_ceiling_qty)
+                 rounded down to a multiple of lot_size
+
+cash_reservation    = quantity * entry_limit + fee_reserve
+planned_loss_at_stop = quantity * loss_per_share
+stress_loss = quantity * (expected_entry_price - stress_exit_price)
+              + fee_per_execution * expected_executions
+              + expected_model_cost + other_allocated_cost
+```
+
+`binding` names the first cap, in the order cash, planned loss, liquidity, exposure, ceiling, that equals the quantity. Errors: `INVALID_STOP` (stop at or above the entry limit, or a non-positive loss per share) and `ZERO_SIZE` (no whole lot fits, or non-positive limit or lot, or overflow).
+
+Worked example from the spec vector: allocation 2050.00, fee reserve 1.00, limit 50.05, stop 49.50, adverse 0.07, planned loss 25.00 gives `loss_per_share` 0.62, `cash_max` 40, `loss_max` 40, quantity 40, binding `cash`, reservation 2003.00, planned loss 24.80 and stress loss 46.60.
+
+## Order state machine
+
+`crates/execution/src/order.rs` is a pure reducer: `apply(view, event) -> Applied { view, effects } | Duplicate | Conflict { kind }`. Vectors are in `contracts/test-vectors/accounting.json#reducer_sequences`.
+
+States (`OrderState`): `risk_accepted`, `ready`, `submitting`, `acknowledged`, `partially_filled`, `filled`, `rejected`, `expired`, `canceled`, `cancel_pending`, `replace_pending`, `submission_unknown`.
+
+```text
+ready --Submitted--> submitting --Acknowledged--> acknowledged --Fill--> partially_filled --Fill--> filled
+
+submitting ------SendTimedOut / LookupNotFound------> submission_unknown
+submission_unknown --Acknowledged / LookupFound--> acknowledged (or partially_filled)
+
+acknowledged | partially_filled --CancelRequested--> cancel_pending --Canceled--> canceled
+cancel_pending --CancelRejected--> back to the working state
+any non-final state --Rejected--> rejected (canceled if part filled)
+any non-final state --Expired--> expired
+```
+
+Events: `Submitted`, `SendTimedOut`, `Acknowledged`, `Rejected`, `Fill`, `CancelRequested`, `Canceled`, `CancelRejected`, `Expired`, `LookupFound`, `LookupNotFound`.
+
+Rules worth knowing:
+
+- Facts only move an order forward. A late acknowledgement or a cancel of a finished order applies without changing state.
+- A `Fill` is keyed by `execution_id`. A repeat with identical `(qty, price, fee)` is `Duplicate`; the same id with different values is `Conflict(ConflictingExecution)`; a fill larger than the leaves, or non-positive, is `Conflict(PositionMismatch)`. Conflicts open reconciliation breaks.
+- A venue cannot reject shares it already filled: `Rejected` after a partial fill ends as `canceled`.
+- `SendTimedOut` or `LookupNotFound` moves a submission to `submission_unknown`, with effects `HoldReservation`, `FreezeOverlapping` and `EscalateReconciliation`.
+- A cancel on `submission_unknown` stays unresolved until a lookup answers.
+- `LookupFound` moves the view to the venue's current order id: after a replace the venue works the order under a new id, and later commands must go there.
+- `resend_allowed` is true only when the venue deduplicates the client order id, the state is `submission_unknown`, no broker order id was seen and nothing filled.
+- Effects: `HoldReservation`, `ReleaseReservation`, `BookFill`, `UpdateProtection`, `FreezeOverlapping`, `EscalateReconciliation`. A fill emits `BookFill` plus `UpdateProtection`; every ending emits `ReleaseReservation`.
+
+Intent kind and side agree at the database level (migration `0020`): `(kind = 'entry') = (side = 'buy')`. Entries buy; protective stops, exits and flattens sell. The desk is long-only cash equities with whole shares.
+
+## Protective stops
+
+`execution::protective_stop(policy, venue, trigger)` turns the mandate's stop policy into an order, or says why it cannot. It needs a native stop on the venue, `stop_type` `native_stop`, `trigger_reference` `last_trade`, and no trailing distance. With `protective_limit_offset` of zero the order is a stop-market; with a positive offset (and a venue that supports stop-limit) it is a stop-limit at `trigger - offset`. Brackets, bid triggers and trailing stops have no order form on any venue.
+
+`plan_protection(held, confirmed, pending_exit)` returns the command that makes the venue-confirmed stop size equal `held - pending_exit`: `Place`, `Replace` or `Cancel`, or nothing. Shares an open exit already sells need no stop, so a stop and an exit can never sell the same shares. A stop's time in force is `gtc` for a Market position on a venue that offers it, so a missed flatten still leaves the position protected overnight; everything else is `day`.
+
+## Relative exits
+
+A Market version stores `relative_exit` (basis points from the average entry). `execution::resolve_exit_policy` (`crates/execution/src/exit_resolve.rs`) turns it into the absolute `ExitPolicy` the supervisor runs:
+
+- Anchor: the volume-weighted average of the entry fills so far, exact (not rounded).
+- Price: `anchor * (10000 + offset_bp) / 10000`, rounded half-even to the instrument tick; a result with more than 2 dp is refused, never re-rounded.
+- Scale-out quantity: `floor(filled * fraction_of_filled)`, floored to whole lots and capped at the filled quantity; zero is refused.
+- Time stop: entry bar plus `time_stop_after_entry_minutes`, clamped to the session close so an intraday policy never holds overnight.
+- Coherence: `0 < stop < anchor`, stop below trailing and scale-out, and the final target (if any) above the scale-out trigger.
+
+The position is resolved again at every entry fill, inside the booking transaction, and the stop is only ever raised. `resolve_exit_policy_for_fills` falls back to `approved_qty` for a one-share first partial fill so booking a real fill never fails on its exit policy.
+
+## The T2 dispatch loop
+
+`dispatch::drain` (`services/account-worker/src/dispatch.rs`) claims up to 32 queued commands per drain for one account and runs each through `execute`:
+
+1. **Claim** with the writer epoch (`storage::dispatch::claim_next_skipping`). A fenced writer stops.
+2. **Preflight** (`preflight`), before anything can reach a venue. A refusal stores a `local:*` status and leaves the command queued (a command refused here is left alone for 5 seconds so it is not claimed in a tight loop).
+3. **Send** with a 10 second deadline (`DEADLINE`). A timeout becomes `CommandOutcome::Unknown`.
+4. **Record** the outcome (`record_outcome`), and for a pending cancel or a refused replace do one `settle_now` lookup.
+
+Preflight refusal statuses:
+
+| Status | Meaning |
+|---|---|
+| `local:gateway_unavailable` | The claimed intent's gateway is not this worker's gateway; never switch venues silently |
+| `local:no_session` | The intent has no run |
+| `local:live_disabled` | The live gate refused this command, or the binding no longer names the verified venue account |
+| `local:stale_market_data` | Market entry with no fresh executable quote |
+| `local:bid_at_or_below_stop` | Market entry whose bid is at or below the stop trigger |
+| `local:slippage_exceeded` | Market entry whose ask is more than `max_slippage_bp` above the snapshot's |
+| `local:no_decision` | Entry without a usable decision |
+| `local:preflight` | Any other read error; nothing is sent |
+
+New risk is any command that is not a cancel and not a sell of a non-entry kind (`is_new_risk`): entries are new risk, protective stops, exits, cancels and flattens are not. Only new risk is held back by stale data or the quote check; exits are never delayed by data problems.
+
+For Alpaca live, the live gate is read fresh for every command and never cached (`storage::live_access::check_send_intent`), including whether a human approved the entry. Exits and protective orders are always allowed to go (`LiveAction::Exit`).
+
+Outcome handling (`storage::dispatch::record_tx`):
+
+- `Accepted`: stores the broker order id and native status. A cancel or replace the venue merely took (Alpaca 204) keeps the reservation and the stop's coverage until the venue confirms.
+- `Rejected`: a transient error (`Throttled`, `AuthExpired`, `RetryableRead`) gives the command back for retry, recorded as `transient:throttled`, `transient:auth_expired` or `transient:retryable`. An entry gets 5 transient attempts (`ENTRY_TRANSIENT_CAP`); cancels, protective and exit commands retry without limit.
+- `Unknown`: the order becomes `submission_unknown` and the reconciler owns it ([reconciliation](/docs/trading/reconciliation)).
+
+Each intent has a client order id (supervisor orders use `desk-` plus the intent uuid), and whether the venue deduplicates it is recorded in the adapter's capabilities (`idempotent_client_order_id`), which gates `resend_allowed`. Fills are booked exactly once (`journal_transaction.source_key UNIQUE`); see [booking](/docs/economics/booking).
+
+## Flatten
+
+`plan_flatten` (`crates/execution/src/flatten.rs`) builds an operator flatten: sell everything held and cancel every working order. Orders of unknown fate block the plan (`An order submission is unresolved; reconcile before flattening.`), as does a closed market (`Market is closed.`). The plan carries a digest over lines, cancels and blockers so the operator confirms exactly what will run.
+
+<Callout type="warn" title="Live trading is gated and untested against the real venue">
+
+Live trading is off by default and gated (see [Live trading](/docs/live-trading)). Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Robinhood live is refused.
+
+</Callout>

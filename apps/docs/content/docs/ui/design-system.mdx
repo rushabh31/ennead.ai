@@ -1,0 +1,148 @@
+---
+title: "Design system"
+description: "The tokens and component classes of Ennead (colour, agent hues, typography, radii, layout) as shipped in ennead8.css, and the rules for extending them."
+---
+
+Ennead's design system is not authored in the app. It is the stylesheet of the v8 reference mock, copied verbatim into `apps/desk-web/src/styles/ennead8.css` and imported exactly once from `apps/desk-web/src/main.tsx`. `DESIGN.md` at the repo root documents the system for designers; this page records what the shipped CSS and components contain.
+
+<Callout type="error" title="ennead8.css is never edited">
+
+`ennead8.css` is a byte-for-byte copy of the `<style>` block of `docs/design/ennead-v8-reference.html`. `apps/desk-web/src/__tests__/ennead8-css.test.ts` computes the sha256 of both and fails on any difference. It also pins the sha256 of the reference HTML itself, and fails if any source file imports the retired `ennead.css`, `ennead7.css` or `vector.css`. Anything the stylesheet cannot express is a change to the reference first, never an override in the app. New states reuse existing classes and never change existing elements.
+
+</Callout>
+
+## Two ideas every surface preserves
+
+- **Colour says who is acting; fill style says what they are doing.** A hue always identifies an actor (one of nine agents, the gateway, or You). A solid fill, tint, hatch or hairline says whether the actor is using a tool, thinking, waiting, idle or done. Agent hues are never reused for status.
+- **The accent says which book you are in.** Violet is the paper book. Amber replaces it everywhere when `body.is-live` is set, with no markup change. See [Live mode](/docs/ui/live-mode).
+
+Semantic colours (green, red, amber, blue, teal, violet) carry status and never decorate. Text on a tint uses the `-t` tone of that colour; the base colour is for lines, dots and fills.
+
+## Colour tokens
+
+Two themes share one set of variable names. `:root` declares dark; `html[data-theme=light]` overrides. All hairlines and washes derive from `--ink` as `rgba(var(--ink), alpha)`, so both themes use the same rules.
+
+### Surfaces and text
+
+| Variable | Dark | Light |
+|---|---|---|
+| `--bg` | `#090B10` | `#F5F6F8` |
+| `--panel` / `--surface` | `#12161D` | `#FFFFFF` |
+| `--panel2` | `#181D26` | `#F9FAFB` |
+| `--panel3` | `#1F2531` | `#F2F4F7` |
+| `--pop` (dialogs, tooltips, toasts) | `#1B212B` | `#FFFFFF` |
+| `--card` | gradient `#171C25` to `#12161D` | `#FFFFFF` |
+| `--well` (inset fields, code, seg track) | `rgba(0,0,0,.3)` | `#F3F4F7` |
+| `--chrome` (rail, top bar, bottom nav; 14px blur) | `rgba(9,11,16,.8)` | `rgba(255,255,255,.9)` |
+| `--ink` | `255,255,255` | `16,24,40` |
+| `--text` | `#ECEFF4` | `#101828` |
+| `--text2` | `#D5DBE3` | `#344054` |
+| `--sub` | `#A7B0BD` | `#475467` |
+| `--dim` | `#7F8998` | `#667085` |
+| `--line` / `--line2` | ink at 7.5% / 13% | ink at 9% / 17% |
+
+### Accent and semantic colours
+
+| Variable | Dark | Light |
+|---|---|---|
+| `--accent` (paper) | `#9B87F5` | `#5B45E0` |
+| `--accent-h` | `#B5A6FA` | `#6A55EA` |
+| `--accent-ink` | `#120D22` | `#FFFFFF` |
+| `--accent` with `body.is-live` | `#F5B544` | `#B25E09` |
+| `--accent-h` with `body.is-live` | `#F9CB78` | `#C26A0F` |
+| `--accent-ink` with `body.is-live` | `#1F1400` | `#FFFFFF` |
+| `--green` / `--green-t` | `#3FB68B` / `#62D2A4` | `#17A672` / `#0B7A53` |
+| `--red` / `--red-t` | `#F06B6B` / `#F79A9A` | `#E5484D` / `#C62A2F` |
+| `--amber` / `--amber-t` | `#F5B544` / `#F7CB7A` | `#DB8E00` / `#8F5D06` |
+| `--blue` / `--blue-t` | `#6EA8FE` / `#9CC3FF` | `#2F6FED` / `#1D5BD8` |
+| `--violet-t` | `#C9B8FF` | `#5B45E0` |
+| `--teal-t` | `#6FD6C4` | `#0B7D74` |
+
+Meanings: green is positive, filled or target; red is negative, stop or danger; amber is caution, live or pending; blue is information and entry; teal is the paper environment; violet is the crew's own state. Each semantic colour also has a `-bg` variable (an 11 to 13 percent wash) used by pills and notices.
+
+## Agent colours
+
+Nine agents plus two non-agent actors, each with a dark and a light hue. The values live in `AG`, `AG_GATE` and `AG_YOU` in `apps/desk-web/src/ui/primitives.tsx` (not in the CSS). A component sets the hue through a single `--c` variable on the element, and glyph, feed rule, lane bars and model-card wash derive from it with `color-mix`. `agentColor(role, theme)` picks the right hue for the current theme.
+
+| Role | Chip | Dark | Light |
+|---|---|---|---|
+| Coordinator | <Agent name="coordinator">Coordinator</Agent> | `#D7DCE5` | `#475467` |
+| News analyst | <Agent name="news">News</Agent> | `#7CC4FF` | `#1570C9` |
+| Technical analyst | <Agent name="technical">Technical</Agent> | `#5FD4D6` | `#0E8A8C` |
+| Quant researcher | <Agent name="quant">Quant</Agent> | `#8E9BFF` | `#4F5BD5` |
+| Strategy selector | <Agent name="selector">Selector</Agent> | `#F28DC8` | `#C2318A` |
+| Challenger | <Agent name="challenger">Challenger</Agent> | `#F5B544` | `#B26A00` |
+| Portfolio planner | <Agent name="planner">Planner</Agent> | `#FF9C7A` | `#D4532A` |
+| Position monitor | <Agent name="monitor">Monitor</Agent> | `#5FD6A5` | `#0F8A5F` |
+| Outcome reviewer | <Agent name="reviewer">Reviewer</Agent> | `#B8D96A` | `#5E7F12` |
+| Gateway (role `-1`) | | `#8FA3B8` | `#5B6B7F` |
+| You (role `-2`) | | `#B5A6FA` | `#5B45E0` |
+
+The order is fixed. It drives the crew mark's dot order and the model-card wash. Roles are indexed 0 to 8 in the table's order; the gateway and the user use `-1` and `-2`. The crew itself is described in [Agent crew](/docs/research/agent-crew).
+
+Related components in `primitives.tsx`:
+
+| Component | Purpose |
+|---|---|
+| `AGlyph` | The round glyph chip for a role; `cls` accepts `xs`, `lg`, `act` |
+| `Mark` | The 3x3 crew mark; with a `states` array each dot reflects a `CrewState` (`queued`, `done`, `idle`, `think`, `tool`, `wait`, `answer`); without it every dot is lit (the brand mark) |
+| `Tag` | An event-kind tag (Observe, Decision, Plan, Dissent, Order, Buy, Sell, Asked, Answered, Review, Gate) |
+| `Spark` | A sparkline; values only set path geometry and are never summed |
+
+## Typography
+
+One family. `--font` is Inter with a system fallback stack; `--mono` is deliberately an alias of `--font`, so money, prices, times and counts stay in Inter with tabular figures. `--code` (JetBrains Mono, then `ui-monospace`) is for `pre` blocks and model ids only.
+
+| Role | Weight / size | Where |
+|---|---|---|
+| Page title | 600, `clamp(24px, 2.1vw, 30px)`, -0.022em | The `h1` of each screen's head (`Head` primitive) |
+| Call terms | 600, 22px | The proposed trade inside the call card |
+| Card title | 600, 14.5px | `.cardhead h2` |
+| Body | 400, 15px, line height 1.5 | Page default |
+| KPI value | 500, `clamp(20px, 1.8vw, 26px)` | `.kpi .v` |
+| Control | 600, 13px (12px small, 14.5px large) | Buttons, tabs, `.seg` |
+| Micro label | 600, 10.5px, +0.1em, uppercase | Table heads, nav group headings, legends |
+| Code | 400, 12px, 1.55 | `pre` in a `--well` box |
+
+Hierarchy comes from weight and size, with tight negative tracking only on large text. Do not introduce a monospace face for data.
+
+## Radii, layout and motion
+
+| Token | Value | Used for |
+|---|---|---|
+| Control | 10px | `.btn`, fields, `.chip` |
+| Small / large control | 8px / 12px | `.btn.sm`, `.btn.lg` |
+| Card | 16px | `.card`, `.kpi` |
+| Pill | 999px | `.pill`, tabs, `.chipbtn` |
+| Attention item | 14px | `.attn-item` |
+
+Layout: a 244px rail and a fluid work area; a sticky top bar; `main` centred at a maximum of 1680px. `.tiles` auto-fills at 290px, `.kpis` is four columns (one column at 420px and below), `.roomgrid` is fluid plus a 372px side column (one column at 1320px and below). Charts reserve a 108px right gutter (`--gut`). Breakpoints in the stylesheet include 1320, 1180, 1100, 760 and 420 px. `body.compact` (workspace density "Compact") tightens table cells.
+
+Motion is limited to the `pulse`, `ring` and `rise` keyframes, all disabled by a `prefers-reduced-motion: reduce` rule that removes transitions and animations.
+
+## Component classes
+
+The app composes screens from these shared classes and the React primitives that emit them (`apps/desk-web/src/ui/primitives.tsx`).
+
+| Primitive | Emits | Notes |
+|---|---|---|
+| `Head` | page head with title (`<em>` is styled), subtitle, actions | Every screen starts with one |
+| `Card` | `.card` with `.cardhead` | Optional action and sub |
+| `Kpi` | `.kpi` with `.k`, `.v`, `.f` | Value and footnote are strings from the server |
+| `Pill` / `EnvPill` | `.pill` with `.mint`, `.warn`, `.bad`, `.info`, `.vio`, `.teal` | Status, never hue-only |
+| `Btn`, `LinkTo` | `.btn` with `.primary`, `.danger`, `.ghost`, `.sm`, `.lg` | `action` becomes `data-do` |
+| `Field`, `Input`, `Select` | `.field` | Label, help text, 40px control |
+| `Notice` | `.notice` with `.warn`, `.bad` | Info by default |
+| `Table`, `Row`, `Pair`, `Badge`, `Empty` | tables, key-value rows | `td.num` for numerals |
+
+Other recurring structures: `.seg` (segmented control with `aria-pressed`), `.tiles` and tile cards, `.slab` (Safety controls), `.opp` rows (Opportunities, a nine-track grid), `.attn-item` (the locked banner and the needs-you queue), `.livestrip` and `.roomgrid`.
+
+## Accessibility rules the system carries
+
+WCAG AA contrast, full keyboard access (a skip link focuses `#main`), a polite live region (`#announce`) and a `role="status"` toast, and gain or loss never signalled by colour alone (signed money carries a `+` or minus sign). Known contrast exceptions are tracked in `tests/ui-parity/a11y-known-contrast.json`.
+
+## Extending the system
+
+1. Check whether an existing class already expresses the state. Almost always one does.
+2. If the v8 reference needs a new visual, change the reference first (a user decision), then refresh `ennead8.css` and the pinned sha256 in `__tests__/ennead8-css.test.ts`.
+3. If the real product legitimately differs from the mock in copy or structure, add a row to `apps/desk-web/e2e/deviations.ts`, run `node tests/ui-parity/gen-deviations.mjs`, and let the parity run assert it. See [Architecture](/docs/ui/architecture).

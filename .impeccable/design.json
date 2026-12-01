@@ -1,0 +1,745 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-30T00:00:00Z",
+  "title": "Design System: Ennead",
+  "extensions": {
+    "colorMeta": {
+      "bg": {
+        "role": "neutral",
+        "displayName": "Night Ink",
+        "canonical": "#090B10",
+        "tonalRamp": [
+          "#020304",
+          "#040507",
+          "#06070A",
+          "#08090E",
+          "#090B10",
+          "#46484C",
+          "#848588",
+          "#CECECF"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Ink Panel",
+        "canonical": "#12161D",
+        "tonalRamp": [
+          "#040607",
+          "#080A0D",
+          "#0C0E13",
+          "#0F1319",
+          "#12161D",
+          "#4D5056",
+          "#888A8E",
+          "#D0D0D2"
+        ]
+      },
+      "panel-2": {
+        "role": "neutral",
+        "displayName": "Raised Panel",
+        "canonical": "#181D26",
+        "tonalRamp": [
+          "#06070A",
+          "#0B0D11",
+          "#101319",
+          "#141920",
+          "#181D26",
+          "#52565C",
+          "#8C8E92",
+          "#D1D2D4"
+        ]
+      },
+      "panel-3": {
+        "role": "neutral",
+        "displayName": "Top Panel",
+        "canonical": "#1F2531",
+        "tonalRamp": [
+          "#08090C",
+          "#0E1116",
+          "#141820",
+          "#1A1F2A",
+          "#1F2531",
+          "#575C64",
+          "#8F9298",
+          "#D2D3D6"
+        ]
+      },
+      "pop": {
+        "role": "neutral",
+        "displayName": "Popover Ink",
+        "canonical": "#1B212B",
+        "tonalRamp": [
+          "#07080B",
+          "#0C0F13",
+          "#12151C",
+          "#171C25",
+          "#1B212B",
+          "#545860",
+          "#8D9095",
+          "#D1D3D5"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Bright Ink",
+        "canonical": "#ECEFF4",
+        "tonalRamp": [
+          "#3B3C3D",
+          "#6A6C6E",
+          "#999B9F",
+          "#C9CBCF",
+          "#ECEFF4",
+          "#F1F3F7",
+          "#F6F7FA",
+          "#FBFCFD"
+        ]
+      },
+      "sub": {
+        "role": "neutral",
+        "displayName": "Quiet Ink",
+        "canonical": "#A7B0BD",
+        "tonalRamp": [
+          "#2A2C2F",
+          "#4B4F55",
+          "#6D727B",
+          "#8E96A1",
+          "#A7B0BD",
+          "#BDC4CE",
+          "#D3D8DE",
+          "#EDEFF2"
+        ]
+      },
+      "dim": {
+        "role": "neutral",
+        "displayName": "Faint Ink",
+        "canonical": "#7F8998",
+        "tonalRamp": [
+          "#202226",
+          "#393E44",
+          "#535963",
+          "#6C7481",
+          "#7F8998",
+          "#9FA6B2",
+          "#BFC4CC",
+          "#E5E7EA"
+        ]
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "Paper Violet",
+        "canonical": "#9B87F5",
+        "tonalRamp": [
+          "#27223D",
+          "#463D6E",
+          "#65589F",
+          "#8473D0",
+          "#9B87F5",
+          "#B4A5F8",
+          "#CDC3FA",
+          "#EBE7FD"
+        ]
+      },
+      "accent-live": {
+        "role": "primary",
+        "displayName": "Live Amber",
+        "canonical": "#F5B544",
+        "tonalRamp": [
+          "#3D2D11",
+          "#6E511F",
+          "#9F762C",
+          "#D09A3A",
+          "#F5B544",
+          "#F8C873",
+          "#FADAA2",
+          "#FDF0DA"
+        ]
+      },
+      "blue": {
+        "role": "secondary",
+        "displayName": "Entry Blue",
+        "canonical": "#6EA8FE",
+        "tonalRamp": [
+          "#1C2A40",
+          "#314C72",
+          "#486DA5",
+          "#5E8FD8",
+          "#6EA8FE",
+          "#92BEFE",
+          "#B6D4FE",
+          "#E2EEFF"
+        ]
+      },
+      "green": {
+        "role": "secondary",
+        "displayName": "Gain Green",
+        "canonical": "#3FB68B",
+        "tonalRamp": [
+          "#102E23",
+          "#1C523F",
+          "#29765A",
+          "#369B76",
+          "#3FB68B",
+          "#6FC8A8",
+          "#9FDAC5",
+          "#D9F0E8"
+        ]
+      },
+      "red": {
+        "role": "secondary",
+        "displayName": "Stop Red",
+        "canonical": "#F06B6B",
+        "tonalRamp": [
+          "#3C1B1B",
+          "#6C3030",
+          "#9C4646",
+          "#CC5B5B",
+          "#F06B6B",
+          "#F49090",
+          "#F8B5B5",
+          "#FCE1E1"
+        ]
+      },
+      "amber": {
+        "role": "secondary",
+        "displayName": "Caution Amber",
+        "canonical": "#F5B544",
+        "tonalRamp": [
+          "#3D2D11",
+          "#6E511F",
+          "#9F762C",
+          "#D09A3A",
+          "#F5B544",
+          "#F8C873",
+          "#FADAA2",
+          "#FDF0DA"
+        ]
+      },
+      "teal-text": {
+        "role": "secondary",
+        "displayName": "Paper Teal",
+        "canonical": "#6FD6C4",
+        "tonalRamp": [
+          "#1C3631",
+          "#326058",
+          "#488B7F",
+          "#5EB6A7",
+          "#6FD6C4",
+          "#93E0D3",
+          "#B7EAE2",
+          "#E2F7F3"
+        ]
+      },
+      "bg-light": {
+        "role": "neutral",
+        "displayName": "Paper Mist",
+        "canonical": "#F5F6F8",
+        "tonalRamp": [
+          "#3D3E3E",
+          "#6E6F70",
+          "#9FA0A1",
+          "#D0D1D3",
+          "#F5F6F8",
+          "#F8F8FA",
+          "#FAFAFC",
+          "#FDFDFE"
+        ]
+      },
+      "text-light": {
+        "role": "neutral",
+        "displayName": "Ledger Ink",
+        "canonical": "#101828",
+        "tonalRamp": [
+          "#04060A",
+          "#070B12",
+          "#0A101A",
+          "#0E1422",
+          "#101828",
+          "#4C525E",
+          "#888C94",
+          "#CFD1D4"
+        ]
+      },
+      "accent-light": {
+        "role": "primary",
+        "displayName": "Paper Violet (light)",
+        "canonical": "#5B45E0",
+        "tonalRamp": [
+          "#171138",
+          "#291F65",
+          "#3B2D92",
+          "#4D3BBE",
+          "#5B45E0",
+          "#8474E8",
+          "#ADA2F0",
+          "#DEDAF9"
+        ]
+      },
+      "accent-live-light": {
+        "role": "primary",
+        "displayName": "Live Amber (light)",
+        "canonical": "#B25E09",
+        "tonalRamp": [
+          "#2C1802",
+          "#502A04",
+          "#743D06",
+          "#975008",
+          "#B25E09",
+          "#C58646",
+          "#D8AE84",
+          "#F0DFCE"
+        ]
+      },
+      "agent-coordinator": {
+        "role": "tertiary",
+        "displayName": "Coordinator",
+        "canonical": "#D7DCE5",
+        "tonalRamp": [
+          "#363739",
+          "#616367",
+          "#8C8F95",
+          "#B7BBC3",
+          "#D7DCE5",
+          "#E1E5EC",
+          "#EBEEF2",
+          "#F7F8FA"
+        ]
+      },
+      "agent-news": {
+        "role": "tertiary",
+        "displayName": "News analyst",
+        "canonical": "#7CC4FF",
+        "tonalRamp": [
+          "#1F3140",
+          "#385873",
+          "#517FA6",
+          "#69A7D9",
+          "#7CC4FF",
+          "#9DD3FF",
+          "#BEE2FF",
+          "#E5F3FF"
+        ]
+      },
+      "agent-technical": {
+        "role": "tertiary",
+        "displayName": "Technical analyst",
+        "canonical": "#5FD4D6",
+        "tonalRamp": [
+          "#183536",
+          "#2B5F60",
+          "#3E8A8B",
+          "#51B4B6",
+          "#5FD4D6",
+          "#87DFE0",
+          "#AFEAEA",
+          "#DFF6F7"
+        ]
+      },
+      "agent-quant": {
+        "role": "tertiary",
+        "displayName": "Quant researcher",
+        "canonical": "#8E9BFF",
+        "tonalRamp": [
+          "#242740",
+          "#404673",
+          "#5C65A6",
+          "#7984D9",
+          "#8E9BFF",
+          "#AAB4FF",
+          "#C6CDFF",
+          "#E8EBFF"
+        ]
+      },
+      "agent-selector": {
+        "role": "tertiary",
+        "displayName": "Strategy selector",
+        "canonical": "#F28DC8",
+        "tonalRamp": [
+          "#3C2332",
+          "#6D3F5A",
+          "#9D5C82",
+          "#CE78AA",
+          "#F28DC8",
+          "#F5AAD6",
+          "#F8C6E4",
+          "#FCE8F4"
+        ]
+      },
+      "agent-challenger": {
+        "role": "tertiary",
+        "displayName": "Challenger",
+        "canonical": "#F5B544",
+        "tonalRamp": [
+          "#3D2D11",
+          "#6E511F",
+          "#9F762C",
+          "#D09A3A",
+          "#F5B544",
+          "#F8C873",
+          "#FADAA2",
+          "#FDF0DA"
+        ]
+      },
+      "agent-planner": {
+        "role": "tertiary",
+        "displayName": "Portfolio planner",
+        "canonical": "#FF9C7A",
+        "tonalRamp": [
+          "#40271E",
+          "#734637",
+          "#A6654F",
+          "#D98568",
+          "#FF9C7A",
+          "#FFB59B",
+          "#FFCEBC",
+          "#FFEBE4"
+        ]
+      },
+      "agent-monitor": {
+        "role": "tertiary",
+        "displayName": "Position monitor",
+        "canonical": "#5FD6A5",
+        "tonalRamp": [
+          "#183629",
+          "#2B604A",
+          "#3E8B6B",
+          "#51B68C",
+          "#5FD6A5",
+          "#87E0BC",
+          "#AFEAD2",
+          "#DFF7ED"
+        ]
+      },
+      "agent-reviewer": {
+        "role": "tertiary",
+        "displayName": "Outcome reviewer",
+        "canonical": "#B8D96A",
+        "tonalRamp": [
+          "#2E361A",
+          "#536230",
+          "#788D45",
+          "#9CB85A",
+          "#B8D96A",
+          "#CAE28F",
+          "#DCECB4",
+          "#F1F7E1"
+        ]
+      },
+      "agent-gateway": {
+        "role": "tertiary",
+        "displayName": "Gateway",
+        "canonical": "#8FA3B8",
+        "tonalRamp": [
+          "#24292E",
+          "#404953",
+          "#5D6A78",
+          "#7A8B9C",
+          "#8FA3B8",
+          "#ABBACA",
+          "#C7D1DC",
+          "#E9EDF1"
+        ]
+      },
+      "agent-you": {
+        "role": "tertiary",
+        "displayName": "You",
+        "canonical": "#B5A6FA",
+        "tonalRamp": [
+          "#2D2A3E",
+          "#514B70",
+          "#766CA2",
+          "#9A8DD4",
+          "#B5A6FA",
+          "#C8BCFB",
+          "#DAD2FC",
+          "#F0EDFE"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "page-title": {
+        "displayName": "Page Title",
+        "purpose": "Screen h1 in the page head; the Desk brief is slightly larger."
+      },
+      "call-terms": {
+        "displayName": "Call Terms",
+        "purpose": "The plain-language trade statement in the call card."
+      },
+      "card-title": {
+        "displayName": "Card Title",
+        "purpose": "Card and slab headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Default 15px Inter with tabular figures; all numerals use it."
+      },
+      "kpi-value": {
+        "displayName": "KPI Value",
+        "purpose": "Large figures in KPI cards, run header and receipt totals."
+      },
+      "control": {
+        "displayName": "Control",
+        "purpose": "Buttons, tabs, seg buttons."
+      },
+      "micro-label": {
+        "displayName": "Micro Label",
+        "purpose": "Uppercase tracked table heads, legends, nav group headings, chart zone names."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "JetBrains Mono for pre blocks and model ids only, never for numbers."
+      }
+    },
+    "shadows": [
+      {
+        "name": "card",
+        "value": "inset 0 1px 0 rgba(255,255,255,.045), 0 18px 40px -28px rgba(0,0,0,.8)",
+        "purpose": "Ambient card and KPI lift in dark; light uses 0 1px 2px / 0 1px 3px rgba(16,24,40,.05)."
+      },
+      {
+        "name": "primary-lift",
+        "value": "0 8px 24px -10px var(--accent), inset 0 1px 0 rgba(255,255,255,.35)",
+        "purpose": "Primary button; light theme drops to 0 1px 2px rgba(16,24,40,.18)."
+      },
+      {
+        "name": "call-card",
+        "value": "0 0 0 1px var(--accent-soft), 0 24px 60px -30px var(--accent)",
+        "purpose": "The decision surface; light uses a 3px soft ring plus the card shadow."
+      },
+      {
+        "name": "call-yes",
+        "value": "0 10px 30px -12px var(--accent), inset 0 1px 0 rgba(255,255,255,.4)",
+        "purpose": "Approve button."
+      },
+      {
+        "name": "tooltip",
+        "value": "0 12px 30px rgba(0,0,0,.5)",
+        "purpose": "Chart tooltip on the popover surface."
+      },
+      {
+        "name": "toast",
+        "value": "0 12px 40px rgba(0,0,0,.5)",
+        "purpose": "Toast; light 0 8px 28px rgba(16,24,40,.18)."
+      },
+      {
+        "name": "bottom-nav",
+        "value": "0 20px 50px rgba(0,0,0,.6)",
+        "purpose": "Floating mobile nav."
+      },
+      {
+        "name": "dialog",
+        "value": "0 40px 120px var(--well)",
+        "purpose": "Native dialog."
+      },
+      {
+        "name": "active-glow",
+        "value": "0 0 14px -2px var(--c)",
+        "purpose": "A working agent glyph; mark dots use 0 0 8-10px. Removed in light."
+      }
+    ],
+    "motion": [
+      {
+        "name": "pulse",
+        "value": "1.2s-1.6s ease-in-out infinite; opacity 1 to .45, scale 1 to .8",
+        "purpose": "Live dot, working agent dots and glyphs, active lane name."
+      },
+      {
+        "name": "ring",
+        "value": "1.6s ease-out infinite; box-shadow 0 0 0 0 to 0 0 0 10px transparent in accent-line",
+        "purpose": "Pending-decision count badge."
+      },
+      {
+        "name": "rise",
+        "value": ".25s ease-out (main), .3s ease-out (booking events); opacity 0 and translateY(6px) to rest",
+        "purpose": "Content entrance."
+      },
+      {
+        "name": "micro",
+        "value": ".15s background/color; .1s transform on press; .2s opacity on chart overlays",
+        "purpose": "Hover, press and overlay-highlight transitions."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "@media (prefers-reduced-motion: reduce) { * { transition: none; animation: none; scroll-behavior: auto } }",
+        "purpose": "Global switch-off; nothing may depend on motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "room-single",
+        "value": "1320px",
+        "purpose": "max-width: Agent Room goes one column; side stack becomes a 320px auto-fit row."
+      },
+      {
+        "name": "rail-compact",
+        "value": "1180px",
+        "purpose": "max-width (min 761px): rail shrinks to 72px icon-only."
+      },
+      {
+        "name": "grid-single",
+        "value": "1100px",
+        "purpose": "max-width: grid2 and brief single column, KPIs two columns, opportunity rows reflow."
+      },
+      {
+        "name": "mobile",
+        "value": "760px",
+        "purpose": "max-width: rail hidden, bottom nav, stacked tables via data-label, 44px targets, 16px form text, chart 330px, gutter 78px."
+      },
+      {
+        "name": "narrow",
+        "value": "420px",
+        "purpose": "max-width: KPIs single column."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "btn-primary",
+      "description": "The one accent action on a screen; amber under body.is-live.",
+      "html": "<button class=\"ds-btn ds-primary\">Review the proposal</button>",
+      "css": ".ds-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:38px;padding:0 14px;border-radius:10px;font:600 13px Inter,system-ui,sans-serif;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.05);color:#ECEFF4;cursor:pointer;transition:background .15s,transform .1s}.ds-btn:hover{background:rgba(255,255,255,.09)}.ds-btn:active{transform:translateY(1px)}.ds-btn:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px;border-radius:6px}.ds-primary{background:linear-gradient(180deg,#B5A6FA,#9B87F5);border-color:transparent;color:#120D22;box-shadow:0 8px 24px -10px #9B87F5,inset 0 1px 0 rgba(255,255,255,.35)}.ds-primary:hover{filter:brightness(1.07);background:linear-gradient(180deg,#B5A6FA,#9B87F5)}"
+    },
+    {
+      "name": "Default and Danger Buttons",
+      "kind": "button",
+      "refersTo": "btn",
+      "description": "Neutral ink-wash button and its outlined danger variant.",
+      "html": "<button class=\"ds-btn\">Cancel</button> <button class=\"ds-btn ds-danger\">Pause new entries</button>",
+      "css": ".ds-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:38px;padding:0 14px;border-radius:10px;font:600 13px Inter,system-ui,sans-serif;border:1px solid rgba(255,255,255,.13);background:rgba(255,255,255,.05);color:#ECEFF4;cursor:pointer;transition:background .15s,transform .1s}.ds-btn:hover{background:rgba(255,255,255,.09)}.ds-btn:active{transform:translateY(1px)}.ds-btn:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px;border-radius:6px}.ds-danger{background:transparent;border-color:rgba(240,107,107,.45);color:#F79A9A}.ds-danger:hover{background:rgba(240,107,107,.12)}"
+    },
+    {
+      "name": "Status Pills",
+      "kind": "chip",
+      "refersTo": "pill",
+      "description": "Rounded status labels in the semantic tints.",
+      "html": "<span class=\"ds-pill\">Draft</span> <span class=\"ds-pill ds-mint\">Filled</span> <span class=\"ds-pill ds-warn\">Pending</span> <span class=\"ds-pill ds-bad\">Rejected</span> <span class=\"ds-pill ds-teal\">Paper</span>",
+      "css": ".ds-pill{display:inline-flex;align-items:center;gap:6px;font:600 11.5px/1.4 Inter,system-ui,sans-serif;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.07);color:#D5DBE3;white-space:nowrap}.ds-mint{background:rgba(63,182,139,.13);color:#62D2A4}.ds-warn{background:rgba(245,181,68,.12);color:#F7CB7A}.ds-bad{background:rgba(240,107,107,.12);color:#F79A9A}.ds-teal{background:rgba(111,214,196,.11);color:#6FD6C4}"
+    },
+    {
+      "name": "KPI Card",
+      "kind": "card",
+      "refersTo": "kpi",
+      "description": "Label, tabular value and foot on the card gradient.",
+      "html": "<div class=\"ds-kpi\"><div class=\"ds-k\">Equity</div><div class=\"ds-v\">$102,480.12</div><div class=\"ds-f\">+0.42% today</div></div>",
+      "css": ".ds-kpi{font-family:Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;background:linear-gradient(180deg,#171C25,#12161D);border:1px solid rgba(255,255,255,.075);border-radius:16px;padding:15px 16px 14px;color:#ECEFF4;box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 18px 40px -28px rgba(0,0,0,.8);min-width:200px}.ds-k{font-size:12px;color:#A7B0BD}.ds-v{font-size:26px;font-weight:500;letter-spacing:-.02em;line-height:1.4;margin:2px 0}.ds-f{font-size:12px;color:#7F8998}"
+    },
+    {
+      "name": "Seg and Tabs",
+      "kind": "custom",
+      "refersTo": "seg",
+      "description": "Pressed-state toggles: inset seg for views, pill tabs for sections.",
+      "html": "<div class=\"ds-seg\"><button aria-pressed=\"false\">1D</button><button aria-pressed=\"true\">1W</button><button aria-pressed=\"false\">1M</button></div> <button class=\"ds-tab\" aria-pressed=\"true\">Overview</button> <button class=\"ds-tab\" aria-pressed=\"false\">Fills</button>",
+      "css": ".ds-seg{display:inline-flex;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.075);padding:3px;border-radius:10px;gap:2px}.ds-seg button{min-height:28px;min-width:40px;padding:0 10px;border-radius:7px;border:0;background:none;font:600 12px Inter,system-ui,sans-serif;color:#A7B0BD;cursor:pointer}.ds-seg button[aria-pressed=true]{background:rgba(255,255,255,.1);color:#ECEFF4}.ds-tab{min-height:36px;padding:0 14px;border-radius:999px;border:1px solid rgba(255,255,255,.13);background:transparent;font:600 13px Inter,system-ui,sans-serif;color:#A7B0BD;cursor:pointer}.ds-tab[aria-pressed=true]{background:rgba(155,135,245,.14);border-color:rgba(155,135,245,.4);color:#C9B8FF}.ds-seg button:focus-visible,.ds-tab:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px;border-radius:6px}"
+    },
+    {
+      "name": "Field",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "Label over a 40px well-filled control; accent border on focus.",
+      "html": "<label class=\"ds-field\">Limit price<input value=\"148.20\"><small>Server validates tick size.</small></label>",
+      "css": ".ds-field{display:grid;gap:6px;font:600 13px Inter,system-ui,sans-serif;color:#D5DBE3;width:260px}.ds-field input{min-height:40px;width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.13);border-radius:10px;background:rgba(0,0,0,.3);padding:8px 11px;color:#ECEFF4;font:400 15px Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}.ds-field input:focus{border-color:#9B87F5;outline:none}.ds-field input:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px}.ds-field small{font-weight:400;color:#7F8998}"
+    },
+    {
+      "name": "Rail Navigation",
+      "kind": "nav",
+      "refersTo": "nav",
+      "description": "Rail links; current page gets an accent-soft gradient and inset accent line.",
+      "html": "<nav class=\"ds-rail\"><div class=\"ds-grp\">Trading</div><a class=\"ds-link\" aria-current=\"page\" href=\"#\">Desk<span class=\"ds-count\">2</span></a><a class=\"ds-link\" href=\"#\">Opportunities</a><a class=\"ds-link\" href=\"#\">Agent Room</a></nav>",
+      "css": ".ds-rail{width:216px;font-family:Inter,system-ui,sans-serif;background:rgba(9,11,16,.8);padding:8px;border-radius:14px}.ds-grp{font-size:10.5px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:#7F8998;padding:12px 10px 6px}.ds-link{display:flex;align-items:center;min-height:38px;padding:6px 10px;border-radius:10px;color:#D5DBE3;text-decoration:none;font-size:14px;font-weight:500}.ds-link:hover{background:rgba(255,255,255,.05);color:#fff}.ds-link:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px}.ds-link[aria-current]{color:#fff;background:linear-gradient(90deg,rgba(155,135,245,.14),rgba(255,255,255,.02));box-shadow:inset 0 0 0 1px rgba(155,135,245,.4)}.ds-count{margin-left:auto;background:#9B87F5;color:#120D22;font-size:11px;font-weight:700;border-radius:999px;padding:1px 7px}"
+    },
+    {
+      "name": "Agent Glyph and Crew Mark",
+      "kind": "custom",
+      "refersTo": "agent-glyph",
+      "description": "Actor identity: a tinted squircle chip in the agent hue, and the 3x3 crew mark whose dots pulse when thinking or using a tool.",
+      "html": "<span class=\"ds-ag\" style=\"--c:#7CC4FF\"><svg viewBox=\"0 0 24 24\"><path d=\"M4 5h13v14H6a2 2 0 0 1-2-2z M17 9h3v8a2 2 0 0 1-2 2 M8 9h5 M8 13h5\"/></svg></span> <span class=\"ds-mark\"><i class=\"on\" style=\"--c:#D7DCE5\"></i><i class=\"act\" style=\"--c:#7CC4FF\"></i><i style=\"--c:#5FD4D6\"></i><i class=\"idle\" style=\"--c:#8E9BFF\"></i><i style=\"--c:#F28DC8\"></i><i style=\"--c:#F5B544\"></i><i style=\"--c:#FF9C7A\"></i><i style=\"--c:#5FD6A5\"></i><i style=\"--c:#B8D96A\"></i></span>",
+      "css": ".ds-ag{--c:#ECEFF4;width:28px;height:28px;border-radius:9px;display:inline-grid;place-items:center;vertical-align:middle;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 32%,transparent)}.ds-ag svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.ds-mark{display:inline-grid;grid-template-columns:repeat(3,6px);gap:4px;vertical-align:middle;margin-left:16px}.ds-mark i{width:6px;height:6px;border-radius:50%;background:rgba(255,255,255,.22)}.ds-mark i.on{background:var(--c);box-shadow:0 0 8px var(--c)}.ds-mark i.act{background:var(--c);box-shadow:0 0 10px var(--c);animation:ds-pulse 1.2s ease-in-out infinite}.ds-mark i.idle{background:color-mix(in srgb,var(--c) 55%,#090B10)}@keyframes ds-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}@media (prefers-reduced-motion:reduce){.ds-mark i{animation:none!important}}"
+    },
+    {
+      "name": "Lane Bars",
+      "kind": "custom",
+      "refersTo": "agent-glyph",
+      "description": "Fill style says what the actor is doing: tint plus outline thinking, solid tool, hatch wait, hairline idle.",
+      "html": "<div class=\"ds-lanes\" style=\"--c:#8E9BFF\"><i class=\"think\"></i><i class=\"tool\"></i><i class=\"wait\"></i><i class=\"idle\"></i></div>",
+      "css": ".ds-lanes{display:flex;align-items:center;gap:10px;height:22px}.ds-lanes i{display:block;width:56px;border-radius:4px}.think{height:10px;background:color-mix(in srgb,var(--c) 30%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 70%,transparent)}.tool{height:10px;background:var(--c)}.wait{height:12px;background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--c) 55%,transparent) 0 4px,transparent 4px 8px);box-shadow:inset 0 0 0 1px var(--c)}.idle{height:1px;background:color-mix(in srgb,var(--c) 30%,transparent);border-radius:0}"
+    },
+    {
+      "name": "Call Card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "The single decision surface: accent border and glow, plain-language terms, key numbers, yes/no.",
+      "html": "<div class=\"ds-call\"><div class=\"ds-terms\">Buy 40 KITE at 148.20, stop 144.90</div><div class=\"ds-quad\"><div><small>Risk</small><b>$132.00</b></div><div><small>Reward</small><b>$264.00</b></div></div><button class=\"ds-yes\"><b>Approve</b></button></div>",
+      "css": ".ds-call{font-family:Inter,system-ui,sans-serif;width:320px;padding:18px;border-radius:16px;color:#ECEFF4;border:1px solid rgba(155,135,245,.4);background:radial-gradient(420px 200px at 100% 0%,rgba(155,135,245,.14),transparent 70%),linear-gradient(180deg,#171C25,#12161D);box-shadow:0 0 0 1px rgba(155,135,245,.14),0 24px 60px -30px #9B87F5}.ds-terms{font:600 22px/1.25 Inter,system-ui,sans-serif;letter-spacing:-.02em;margin:0 0 4px}.ds-quad{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0;font-variant-numeric:tabular-nums}.ds-quad div{padding:10px 12px;border-radius:12px;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.075)}.ds-quad small{display:block;font-size:11px;color:#7F8998}.ds-quad b{font-weight:500;font-size:15px}.ds-yes{width:100%;min-height:54px;text-align:left;padding:10px 14px;border-radius:13px;border:0;cursor:pointer;color:#120D22;background:linear-gradient(180deg,#B5A6FA,#9B87F5);box-shadow:0 10px 30px -12px #9B87F5,inset 0 1px 0 rgba(255,255,255,.4);font:600 14.5px Inter,system-ui,sans-serif}.ds-yes:hover{filter:brightness(1.07)}.ds-yes:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px}"
+    },
+    {
+      "name": "Switch",
+      "kind": "custom",
+      "refersTo": "switch",
+      "description": "role=switch toggle; green when on.",
+      "html": "<button class=\"ds-switch\" role=\"switch\" aria-checked=\"true\" aria-label=\"Allow new entries\"></button>",
+      "css": ".ds-switch{position:relative;width:44px;height:26px;border:0;border-radius:999px;background:rgba(255,255,255,.12);cursor:pointer;transition:background .15s}.ds-switch::after{content:\"\";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .15s}.ds-switch[aria-checked=true]{background:#3FB68B}.ds-switch[aria-checked=true]::after{transform:translateX(18px)}.ds-switch:focus-visible{outline:2px solid #B5A6FA;outline-offset:2px}@media (prefers-reduced-motion:reduce){.ds-switch,.ds-switch::after{transition:none}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Crew Console",
+    "overview": "**Creative North Star: \"The Crew Console\"**\n\nEnnead is the interface for a research desk of nine named agents that propose a trade while one human decides. It reads as a quiet, dense instrument rather than a dashboard of decorations: near-black ink panels (or white paper in the light theme), hairline borders, one accent, and nine agent hues that appear only where an agent is the subject. Numbers are the content. They set in Inter with tabular figures, so columns and tickers never jitter.\n\nThe system carries two ideas that every new surface must preserve. First, **colour says who is acting; fill style says what they are doing.** A hue always identifies an actor (one of nine agents, the gateway, or You); a solid fill, tinted fill, hatch or hairline says whether that actor is using a tool, thinking, waiting, idle or done. Second, the **accent says which book you are in.** Violet is the paper book; amber replaces it everywhere when `body.is-live` is set, together with a hazard-striped strip under the top bar. Semantic colours (green, red, amber, blue, teal, violet) carry status and never decorate.",
+    "keyCharacteristics": [
+      "Tonal ink on ink: surface layers are separated by 7.5% and 13% white (dark) or navy (light) hairlines, not by heavy shadow.",
+      "One accent at a time (violet paper, amber live), plus a fixed set of semantic tints.",
+      "Inter for everything including numerals; JetBrains Mono only for code blocks and model ids.",
+      "Pill-and-round geometry: 10px controls, 16px cards, 999px pills and tabs, circular glyphs and status dots.",
+      "Pulse, ring and rise are the only animations, all gated by reduced-motion."
+    ],
+    "rules": [
+      {
+        "name": "The Actor-Fill Rule",
+        "body": "Colour says who is acting; fill style says what they are doing. Never encode an action with a hue, and never reuse an agent hue for status.",
+        "section": "colors"
+      },
+      {
+        "name": "The One Accent Rule",
+        "body": "There is exactly one accent in view: violet in paper, amber in live. Anything else coloured is a semantic tint or an agent hue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Paired Tone Rule",
+        "body": "Text on a tint uses the `-t` tone of that colour, never the base. The base colour is for lines, dots and fills.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Rule",
+        "body": "All numerals are Inter with tabular figures. Do not introduce a monospace face for data; `--code` is for code only.",
+        "section": "typography"
+      },
+      {
+        "name": "The Weight Ladder Rule",
+        "body": "Hierarchy comes from weight (400, 500, 600, 700) and size, with tight negative tracking only on large text. Uppercase tracking is reserved for the micro-label role.",
+        "section": "typography"
+      },
+      {
+        "name": "The Glow-Means-Live Rule",
+        "body": "A coloured glow means something is happening now (an agent working, the latest candle, the live strip). Never use glow as decoration on idle surfaces.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** reuse existing classes and variables; compose new states from `--c`, `--accent-soft`, `--well`, `--line`, `--line2`.",
+      "**Do** set the actor hue through `--c` and the action through fill style (tint plus outline thinking, solid tool or answer, hatch wait, hairline idle).",
+      "**Do** let `body.is-live` re-point the accent; write markup that uses `var(--accent)` and `--accent-*` so live works for free.",
+      "**Do** use `-t` text tones for text on tints, and verify in light theme.",
+      "**Do** give every `.tbl` cell a `data-label` and every icon-only control an `aria-label`.",
+      "**Do** keep money, prices and quantities as server-provided strings rendered in tabular Inter.",
+      "**Do** honour reduced motion by relying on the stylesheet's global rule."
+    ],
+    "donts": [
+      "**Don't** edit `ennead.css` (sha256-guarded), or the reference at `docs/design/ennead-reference.html`.",
+      "**Don't** import from or imitate `apps/desk-web/v2` or `vector.css` (retired).",
+      "**Don't** use an agent hue for status, or a status hue for an agent.",
+      "**Don't** add a second accent, a gradient border, or a new shadow style; use the vocabulary above.",
+      "**Don't** use JetBrains Mono for numbers or data; it is for code only.",
+      "**Don't** put raw hex colours in components; read variables. The only literal hexes in markup are the agent colour table, applied through `--c`.",
+      "**Don't** hide the live strip, the amber accent or the \"Live\" label to make a live screen look calmer; the environment must always be legible."
+    ]
+  }
+}

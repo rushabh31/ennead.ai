@@ -1,0 +1,144 @@
+---
+title: "Costs"
+description: "Broker fees, model usage reservations and attempts, budgets, billing finality and cost allocation as implemented."
+---
+
+Two kinds of cost reduce a trade's net contribution: broker fees, which come from the venue, and research costs, which come from model calls and allocated compute. Both end up as journal entries and as fields on the receipt.
+
+## Broker fees
+
+Fees arrive on the execution itself (`BrokerFill.fee`, stored in `desk.execution.fee_usd`, `CHECK (fee_usd >= 0)`). `post_execution` posts a `fee` journal next to each fill whose fee is non-zero:
+
+```text
+fee:<execution_id>       expense:broker_fees  +fee
+                         cash:broker:trade_date  -fee     (mandate tagged)
+```
+
+The earnings-session fixture charges `0.10` per execution and reserves a `1.00` fee buffer at entry (`fee_reserve` in `contracts/test-vectors/numeric.json`).
+
+Fees can change after the fact:
+
+| Case | Journal | Key |
+|---|---|---|
+| Venue correction to a booked execution | `adjustment` | `fee:<execution_id>:<correction_id>@<account>`; the amount is added on top, negative for a rebate |
+| Canceled fee | `reversal` of the booked one | keyed by the venue activity, idempotent |
+| Fee tied to no run, after the account's opening day | `fee` at account level | `venue_fee:<account>:<activity_id>` |
+| Fee dated before the account opened | nothing booked: part of opening cash | |
+| Fee on the opening day, or undated | one warning break for an operator | |
+
+The simulator can charge a late fee after the position closes (`late_fee_after_close` in `crates/sim/src/exchange.rs`). That exercises the receipt's late-correction path: a new revision with an `adjustments` entry. See [booking](/docs/economics/booking) and [receipts](/docs/economics/receipts).
+
+On the receipt, `broker_fees` is the execution fees plus `fee_adjustment`, where `fee_adjustment` is the total of `expense:broker_fees` postings for the run minus the execution fees. It is zero unless a correction was journaled.
+
+## Model usage
+
+Model spend has its own ledger of reservations and attempts, enforced by the API. The research worker never touches cash: it calls `/internal/v1` and the account side journals the result.
+
+| Route | Purpose |
+|---|---|
+| `POST /internal/v1/usage/reservations` | Reserve a maximum cost for one logical invocation |
+| `POST /internal/v1/usage/attempts` | Start an attempt under a reservation |
+| `POST /internal/v1/usage/attempts/{attemptId}/settle` | Record usage and settle |
+| `GET /internal/v1/usage/attempts?finality=pending` | List attempts whose billing is still unknown |
+| `POST /internal/v1/usage/attempts/{attemptId}/reconcile` | Settle a pending attempt from the provider's later usage record |
+
+All of these use the service token. See [internal v1](/docs/api/internal-v1).
+
+### Reserve, attempt, settle
+
+<Steps>
+<Step>
+
+### Reserve
+
+`storage::usage::reserve` takes `run_id`, `role`, `logical_invocation` and `max_cost` (a decimal string). It locks the run budget, then the day budget, and admits the reservation only if `settled + reserved + max_cost` fits both limits. Otherwise the error is `BUDGET_EXHAUSTED` ("The run model budget is exhausted." or "The day ..."). A second reservation for the same `(run, logical_invocation)` returns the existing one. A role's pinned profile may also impose a per-role cap.
+
+</Step>
+<Step>
+
+### Start an attempt
+
+`start_attempt` records the call: provider type, route, requested model, profile id and revision, prompt and context digests, included and excluded source ids, `is_fixture`. Retries are numbered with `attempt_no`; `(run, logical_invocation, attempt_no)` is unique.
+
+</Step>
+<Step>
+
+### Settle
+
+`settle_attempt` stores raw usage and the normalized buckets, then decides cost by `charge(reported, estimated, tools)`: a provider-reported cost wins, otherwise `estimated + tool_charges`. Negative costs or token counts are rejected as validation errors. Settling the same attempt twice with the same result is idempotent; a different result is a conflict ("usage attempt is already settled differently").
+
+</Step>
+</Steps>
+
+### Finality
+
+| `finality` | Meaning | Cost on the receipt |
+|---|---|---|
+| `in_flight` | Call started, not settled | the reservation estimate, shown as not final |
+| `pending` | Billing unknown (no usage returned, or a final result with no cost) | the estimate, never zero |
+| `final` | Cost known | the cost |
+| `failed_unbilled` | The provider did not bill the call | `0.00` |
+
+A result marked final but carrying no cost stays `pending`, because unknown billing is never rendered as zero. The research worker's metering wrapper (`services/research-worker/src/research_worker/autonomy/metered.py`) settles a fixture-provider call as final with a `reported_cost`, a live-provider call with usage as final with an `estimated_cost` and the tariff's `price_table_version`, a call with no usage as `pending`, a provider error as `failed_unbilled`, and an unknown failure as `pending` (reservation kept).
+
+`reconcile_attempt` later settles a pending attempt: a failed one must have zero cost; negative costs are refused.
+
+Each settlement calls `close_out`, which releases the reserved amount for attempts that stopped being outstanding, books the cost into `desk.usage_budget.settled_usd`, moves the reservation state (`held`, `pending_reconciliation`, `settled`, `released`) and, for a finished run, calls `settle_receipt`, so a late charge produces a new receipt revision.
+
+## Budgets
+
+`desk.usage_budget` has one row per scope: `run` (keyed by run id, limit `per_run_model_cap` from the mandate policy, default `1.00`) and `day` (keyed `YYYY-MM-DD|<mandate_id>`, limit the mandate version's `daily_model_budget_usd`). A `CHECK` keeps `settled_usd + reserved_usd <= limit_usd`. A tightened limit never drops below what is already committed (`GREATEST(limit, settled + reserved)`).
+
+## Posting model charges
+
+`settle_receipt` posts one `model_charge` journal per attempt with a non-zero cost:
+
+```text
+usage:<attempt_id>   expense:research:llm +cost
+                     payable:model_provider -cost
+```
+
+This is idempotent by source key, so repeated settlement runs do not double-charge. `llm_direct` on the receipt is the sum of attempt costs.
+
+## Allocations
+
+Fixture sessions define cost pools that are charged to an approved trade (`post_allocations`, policy `allocation-policy@1`). Each allocation is a row in `desk.charge_allocation` (unique per `(pool_id, beneficiary_decision_id)`) and, if the amount is non-zero, an `allocation` journal:
+
+| Kind | Journal | Receipt field |
+|---|---|---|
+| `shared_research` (full-team runs only) | `expense:research:llm` / `payable:platform_allocation`, key `alloc:<pool_id>:<decision_id>` | `llm_allocated` |
+| `other_compute` | `expense:allocated:other` / `payable:platform_allocation` | `other_allocated` |
+
+`ledger::allocate` splits a pool across weighted beneficiaries with half-even cents and the remainder on the largest weight. The earnings-session fixture has one beneficiary, so the shared research pool of `0.12` goes whole to the decision. Variant costs from the vectors: a baseline run has no model roles and `0.16` other compute; a news-analyst run has `0.04 + 0.12` direct and no shared allocation; a full-team run has `0.72` direct plus `0.12` shared plus `0.16` other, so `llm_total` is `0.84`.
+
+<Callout type="info" title="Market runs">
+
+Allocation pool amounts exist only in fixture sessions, so a Market run (no fixture) is charged nothing for them. Its receipt drops `llm_allocated` and `other_allocated` and carries `allocation_note` instead. Its model charges are real, settled attempts.
+
+</Callout>
+
+## Token cost arithmetic
+
+`ledger::usage_cost` (`crates/ledger/src/usage.rs`) prices normalized token buckets against a `Tariff`:
+
+```text
+cost = uncached_input   * uncached_input_per_million   / 1,000,000
+     + cached_input     * cached_input_per_million     / 1,000,000
+     + cache_write      * cache_write_per_million      / 1,000,000
+     + output           * output_per_million           / 1,000,000
+     + reasoning (only when billed separately; at the output rate unless the tariff prices it)
+```
+
+Buckets are mutually exclusive. When reasoning is a subset of output, it is not billed again. The vector in `contracts/test-vectors/numeric.json` (`usage_cost`) prices 4000 uncached, 1000 cached and 900 output tokens at `2`, `0.50` and `8` per million to `0.0157`. Costs are Decimal and keep sub-cent precision internally; the API returns costs with at least two decimals, and the receipt rounds them to two.
+
+<Callout type="warn" title="Not wired into the settle path">
+
+In this repository `ledger::usage_cost` is exercised by the contract vectors (`crates/ledger/tests/vectors.rs`) and is not called by the server's settle path. The server stores the `estimated_cost` or `reported_cost` the caller supplies. Only the research worker's metering wrapper and gateway decide those numbers.
+
+</Callout>
+
+## Where costs show up
+
+- Receipt: `llm_direct`, `llm_allocated`, `llm_total`, `other_allocated`, `usage[]`, `broker_fees` ([receipts](/docs/economics/receipts)).
+- Proposal sizing: the stress loss includes `expected_model_cost` and `other_allocated_cost` plus `fee_per_execution * expected_executions` (formula in `contracts/test-vectors/numeric.json`; see [risk and mandates](/docs/trading/risk-and-mandates)).
+- Model routing and per-role limits: [model gateway](/docs/research/model-gateway).

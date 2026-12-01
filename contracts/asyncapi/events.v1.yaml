@@ -1,0 +1,55 @@
+asyncapi: 3.0.0
+info:
+  title: Agent Trading Desk run event stream
+  version: 1.0.0
+  description: |
+    Server-sent events for GET /v1/runs/{runId}/events (spec ch. 13 requires an AsyncAPI description).
+    Transport: text/event-stream over HTTP/1.1. Each SSE message has `id` = run sequence (trace events only),
+    `event` = trace | clock | run, and JSON `data`. Clients apply only strictly increasing seq, detect gaps
+    (seq > last_seq + 1) and fill them with GET /v1/runs/{runId}/events?format=json&after=<last_seq>, or reload
+    /snapshot. On disconnect show the prototype-styled notice 'Reconnecting to the event stream · last updated <time>'.
+    Clients switching account/mode close the stream before opening another; streams are tenant+account scoped and a
+    stale stream for another environment is rejected 404 (no cross-mode leakage).
+    No cross-mode rule, per request: one API process serves both books (paper and live). The environment is a
+    property of the request, not of the process: every run read (GET /v1/runs/{runId}, /snapshot, /events,
+    /opportunities, /receipt) takes `environment=paper|live` (default: the process DESK_MODE) and answers 404 NOT_FOUND when the run's
+    own account environment differs from it, even when the tenant can see the run. A stream opened with one
+    environment never delivers events of a run in the other. The live book is readable while live access is locked;
+    readability never implies that live entries are allowed (see GET /v1/live-access).
+servers:
+  local:
+    host: 127.0.0.1:8080
+    protocol: http
+channels:
+  runEvents:
+    address: /v1/runs/{runId}/events
+    parameters:
+      runId: { description: 'Run UUID. Query `environment=paper|live` (default: the process DESK_MODE) names the book of the request; 404 when the run belongs to the other book.' }
+    messages:
+      trace:
+        name: trace
+        contentType: application/json
+        description: |
+          Includes break.dispositioned (an operator resolved a reconciliation break). Research role events may carry
+          payload.tool_calls [{tool, result_id?, latency_ms?}], payload.reasoning_tokens (integer or null) and
+          payload.evidence [{ref, publisher?, observed_at?}], with parent_event_ids and causation_id on the envelope.
+          Ennead_8 (additive, no new channel or envelope type): approval.granted may carry payload.amendment
+          {crew_stop, stop_trigger, crew_target2, target2, planned_loss, stress_exit_price, stress_loss, terms_digest}
+          (Decimal strings; crew_target2/target2 null without a final target) when the user changed the plan on
+          approval; exit.triggered carries payload.rule "final_target" (besides scale_out, trailing, time_stop, session_close and
+          stop_breached) when the supervisor sells the remainder at Target 2, with the gateway tape template
+          exit.final_target.
+        payload: { $ref: '../schemas/event-envelope.v1.json' }
+      clock:
+        name: clock
+        contentType: application/json
+        description: Sent on every bar change of a simulated clock, and once per wall minute (since the session start) while a wall-clock Market run is not terminal, so clients re-read the snapshot each new minute.
+        payload: { $ref: '../openapi/desk-api.v1.yaml#/components/schemas/RunClock' }
+      run:
+        name: run
+        contentType: application/json
+        payload: { $ref: '../openapi/desk-api.v1.yaml#/components/schemas/Run' }
+operations:
+  receiveRunEvents:
+    action: receive
+    channel: { $ref: '#/channels/runEvents' }

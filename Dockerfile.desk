@@ -1,0 +1,82 @@
+# syntax=docker/dockerfile:1
+# deskctl (API with the embedded UI, account worker, migrator) for linux/amd64 and linux/arm64.
+# Base images are pinned by scripts/release-lock.sh (see deploy/release.lock).
+ARG NODE_IMAGE=node:25-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
+ARG RUST_IMAGE=rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+# The UI is static files: built once, on the build machine's own architecture.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
+RUN npm install -g pnpm@11.5.2
+WORKDIR /src/apps/desk-web
+COPY apps/desk-web/package.json apps/desk-web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY contracts /src/contracts
+COPY fixtures /src/fixtures
+COPY apps/desk-web ./
+RUN pnpm exec vite build
+
+# Rust cross-compiles on the build machine, so no emulated compiler is needed.
+FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS build
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS=3
+ENV SQLX_OFFLINE=true CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-gnu; gnu=x86-64-linux-gnu ;; \
+      arm64) triple=aarch64-unknown-linux-gnu; gnu=aarch64-linux-gnu ;; \
+      *) echo "unsupported architecture $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    echo "$triple" > /triple; \
+    if [ "$(dpkg --print-architecture)" != "$TARGETARCH" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends "gcc-$gnu" "libc6-dev-$TARGETARCH-cross"; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "$triple"; \
+    fi
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY services/desk-api services/desk-api
+COPY services/account-worker services/account-worker
+COPY apps/deskctl apps/deskctl
+COPY tests/acceptance tests/acceptance
+# Migrations and the receipt's session facts are compiled into the binary.
+COPY db db
+COPY fixtures fixtures
+COPY strategies strategies
+COPY contracts contracts
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=desk-target-${TARGETARCH},sharing=locked \
+    set -eu; triple="$(cat /triple)"; \
+    cargo build --release --locked -p deskctl --target "$triple"; \
+    cp "target/$triple/release/deskctl" /usr/local/bin/deskctl
+
+FROM ${DEBIAN_IMAGE} AS runtime
+ADD --chmod=644 https://www.postgresql.org/media/keys/ACCC4CF8.asc /usr/share/keyrings/pgdg.asc
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-client-16; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --system --gid 10001 desk; \
+    useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin desk; \
+    install -d -o 10001 -g 10001 /var/lib/desk/evidence /var/lib/desk/simstate
+COPY --from=build /usr/local/bin/deskctl /usr/local/bin/deskctl
+COPY --from=web /src/apps/desk-web/dist /usr/share/desk/web
+COPY fixtures /usr/share/desk/fixtures
+COPY strategies /usr/share/desk/strategies
+ENV DESK_WEB_DIR=/usr/share/desk/web \
+    DESK_FIXTURES_DIR=/usr/share/desk/fixtures \
+    DESK_STRATEGIES_DIR=/usr/share/desk/strategies \
+    DESK_SIM_STATE_DIR=/var/lib/desk/simstate
+USER 10001:10001
+ENTRYPOINT ["deskctl"]
+CMD ["--help"]

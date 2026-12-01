@@ -1,0 +1,140 @@
+---
+title: "Booking"
+description: "How a broker execution reaches the journal exactly once, including duplicates, conflicts, external activity and fee corrections."
+---
+
+Booking is transaction T3. `storage::booking::book_execution` takes one `BrokerFill`, and in a single database transaction writes the execution, its journal and lot, the cash movement and the position update, or writes nothing. The account worker calls it through `book_execution_fenced`, which only books if the caller still holds the account's writer epoch (a fenced writer books nothing).
+
+## The flow from fill to journal
+
+<Steps>
+<Step>
+
+### The worker receives a report
+
+`services/account-worker/src/booking.rs` has two entry points. `apply_events` books the reports of a venue event stream in order (fills and fee corrections; order status reports are not applied here, command responses and lookups are authoritative for order state). `sync_shared` lists fills from the venue's cursor onward for a shared broker account (Alpaca) and books each one it has not seen. A `Reconnected` event triggers a sync because reports may have been lost while disconnected.
+
+</Step>
+<Step>
+
+### The transaction locks the account and finds the order
+
+`book_tx` takes `SELECT ... FOR UPDATE` on the `desk.account` row, so bookings for one account serialize. It resolves the order intent from `fill.client_order_id`; no match means the order was not sent by the desk.
+
+</Step>
+<Step>
+
+### The inbox decides: new, duplicate or conflict
+
+The inbox key is `<account>:<execution_id>`. For simulated venues the key is `<intent_id>:<execution_id>` because simulator execution ids repeat per session. The payload digest is a canonical digest of the economic terms only:
+
+```rust
+canonical_digest(&json!({
+    "client_order_id": fill.client_order_id,
+    "side": fill.side,
+    "qty": fill.qty,
+    "price": fill.price.normalize().to_string(),
+    "fee": fill.fee.normalize().to_string(),
+}))
+```
+
+| Inbox state | Result | Effect |
+|---|---|---|
+| Key unseen | `BookOutcome::Booked` | proceed |
+| Key seen, same digest | `BookOutcome::Duplicate` | emit `fill.duplicate`, write nothing else |
+| Key seen, different digest | `BookOutcome::Conflict` | critical `conflicting_execution` break, emit `fill.conflict`, new exposure is blocked |
+| No local intent | `BookOutcome::External` | see below |
+
+The inbox row is `desk.inbox (tenant_id, consumer, message_key) PRIMARY KEY`, consumer `broker.executions`, with the digest and a JSON disposition.
+
+</Step>
+<Step>
+
+### The reducer checks the fill fits the order
+
+`execution::apply(&intent.view, &OrderEvent::Fill(...))` is the pure order reducer. If the side differs from the intent's side, the reducer rejects it, or a sell is larger than the held position, the fill is quarantined: inbox disposition `conflict`, a critical `position_mismatch` break, and a `fill.conflict` event. Nothing is journaled.
+
+</Step>
+<Step>
+
+### The execution and its journal are written
+
+`desk.execution` gets the row (`status` defaults to `active`). Then `storage::ledger::post_execution` is "the only ledger entry point of T3". It builds `entry_fill` or `exit_fill`, plus a `fee` journal when the fee is non-zero, and inserts them. If the execution id is already used in the account, the stored id becomes `<id>@<intent_id>`; if a journal key is owned by another account, the key gets an `@<account>` suffix so a second account reusing an execution id is not dropped as a duplicate.
+
+</Step>
+<Step>
+
+### Cash, reservation and position move
+
+A buy consumes the entry reservation first (`consume_reservation`: spend `qty * price + fee` from the reservation, anything beyond from available cash). A sell adds `gross - fee` to available cash. When an entry order has no leaves quantity, the remaining reservation is released. Cash columns clamp at zero with `GREATEST(0, ...)`: a shortfall surfaces as a cash break instead of losing the booking.
+
+</Step>
+<Step>
+
+### Invariants and trace
+
+`check_cash` compares `available + reserved` with ledger cash and opens a `cash_mismatch` break on a difference. `positions::on_fill` updates the position episode and emits `fill.booked` and the position events. After the transaction commits, `latch_after_fill` re-evaluates the mandate's loss limits; a failure there is only logged and never undoes the booking.
+
+</Step>
+</Steps>
+
+## Exactly once, in three layers
+
+1. **Inbox**: `(tenant_id, consumer, message_key)` is the primary key, so a second delivery is detected before any write.
+2. **Journal**: `journal_transaction` has `UNIQUE (tenant_id, source_key)`. `write_journal` inserts with `ON CONFLICT (tenant_id, source_key) DO NOTHING` and returns `false` if nothing was inserted. `post_execution` then returns `PostOutcome::AlreadyPosted` without creating a lot or lot matches.
+3. **Execution row**: `desk.execution` primary key is `(tenant_id, account_id, environment, broker_execution_id)`.
+
+Idempotence also holds across process restarts: `sync_shared` keeps a per-connection fill cursor (`fill_cursor`/`save_fill_cursor`), moved only to the newest listed fill minus a 15-minute margin (`CURSOR_MARGIN`) and never past a fill that failed to book. Re-listed fills are deduplicated by the inbox. See [reconciliation](/docs/trading/reconciliation) for the break lifecycle.
+
+## External activity
+
+A fill with no local intent (a manual order or one the desk never sent) is journaled as `external_activity` (`external:<inbox key>`) against `securities:external:<symbol>`, the account cash moves, and a critical `external_activity` break opens so an operator must disposition it before new exposure. No lot, mandate or run is involved, so no realized result is claimed.
+
+## Fee corrections
+
+Venue fee changes are booked by `book_correction`, keyed by the venue's `correction_id`:
+
+- A canceled fee is never charged; one booked earlier is reversed (`reverse_venue_fee_fenced`), keyed by the activity so repeated sweeps reverse it once.
+- A correction naming an execution is booked on that execution's run (`book_fee_correction_fenced`) as an `adjustment` journal `fee:<execution>:<correction_id>@<account>`. The amount is added on top of what is booked (negative for a rebate), never a replacement. If its execution is not booked yet, the next sync lists it again.
+- An undated regulatory fee naming a symbol and day goes to the one run that sold that symbol that day; with none or several, `note_unattributed_fee_fenced` decides by the account's opening date (expense at account level once per activity id, treat as part of opening cash, or flag a warning break).
+
+## Worked example: `earnings-session`
+
+`contracts/test-vectors/accounting.json` holds the golden journals. The paper account opens with `25884.60`; the mandate allocation is `2050.00`; the strategy buys `SYN:KITE` in two fills and sells in two. All amounts are strings.
+
+| `source_key` | kind | postings |
+|---|---|---|
+| `opening:00000000-0000-4000-8000-000000000002` | `opening` | `cash:broker:trade_date` `25884.60`, `equity:opening` `-25884.60` |
+| `exec:E1` | `entry_fill` | `securities:SYN:KITE` `800.00`, cash `-800.00` (16 @ `50.00`) |
+| `fee:E1` | `fee` | `expense:broker_fees` `0.10`, cash `-0.10` |
+| `exec:E2` | `entry_fill` | `securities:SYN:KITE` `1201.20`, cash `-1201.20` (24 @ `50.05`) |
+| `fee:E2` | `fee` | `0.10` / `-0.10` |
+| `exec:X1` | `exit_fill` | cash `1270.00`, `securities:SYN:KITE` `-1250.45`, `pnl:realized` `-19.55` |
+| `fee:X1` | `fee` | `0.10` / `-0.10` |
+| `exec:X2` | `exit_fill` | cash `759.00`, `securities:SYN:KITE` `-750.75`, `pnl:realized` `-8.25` |
+| `fee:X2` | `fee` | `0.10` / `-0.10` |
+
+The first exit sells 25 shares at `50.80`. FIFO matches E1 (16 shares, basis `800.00`, proceeds `812.80`, realized `12.80`) and 9 shares of E2 (basis `450.45`, proceeds `457.20`, realized `6.75`). Basis total is `1250.45`, proceeds `1270.00`, so the `pnl:realized` line is `basis - proceeds = -19.55` (a credit, meaning a gain). The second exit closes the remaining 15 shares of E2 at `50.60` for `759.00`: realized `8.25`. Realized total: `12.80 + 6.75 + 8.25 = 27.80`.
+
+Reservation and cash follow `reservation_trace` in the same file:
+
+| After | Reservation remaining | Account reserved | Account available |
+|---|---|---|---|
+| `reserve_entry` | `2003.00` | `2003.00` | `23881.60` |
+| E1 16 @ `50.00` fee `0.10` | `1202.90` | `1202.90` | `23881.60` |
+| E2 24 @ `50.05` fee `0.10` | `1.60` | `1.60` | `23881.60` |
+| entry terminal, released | `0.00` | `0.00` | `23883.20` |
+| X1 proceeds `1270.00` fee `0.10` | | | `25153.10` |
+| X2 proceeds `759.00` fee `0.10` | | | `25912.00` |
+
+Account cash goes from `25884.60` to `25912.00`, a change of `27.40` (`27.80` realized minus `0.40` fees). Model charges and allocations are posted later at settlement; see [costs](/docs/economics/costs) and [receipts](/docs/economics/receipts) for how `26.40` net contribution comes out.
+
+## Duplicate delivery vector
+
+`accounting.json` `reducer_sequences` also pins the reducer behaviour that booking depends on: delivering `E2` twice with the same terms gives `Duplicate`; delivering it again with price `50.10` gives `Conflict` and opens a `conflicting_execution` break; a 20-share fill that would overfill a 40-share order is quarantined as `position_mismatch`.
+
+## Related
+
+- [Trade lifecycle](/docs/concepts/trade-lifecycle) for where booking sits in a run.
+- [Execution](/docs/trading/execution) and [brokers](/docs/trading/brokers) for the venue side.
+- [Storage and transactions](/docs/architecture/storage-and-transactions) for T1 to T4.

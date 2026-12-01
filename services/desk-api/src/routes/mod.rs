@@ -1,0 +1,46 @@
+//! Frozen: merges every area router.
+use crate::AppState;
+use axum::Router;
+
+pub mod admin;
+pub mod connections;
+pub mod economics;
+pub mod guards;
+pub mod identity;
+pub mod internal_research;
+pub mod internal_trading;
+pub mod internal_usage;
+pub mod live_access;
+pub mod mandates;
+pub mod market;
+pub mod model_routing;
+pub mod models;
+pub mod research;
+pub mod runs_read;
+pub mod sse;
+pub mod strategy_approval;
+pub mod trading;
+pub mod workspace;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .merge(identity::routes())
+        .merge(workspace::routes())
+        .merge(mandates::routes())
+        .merge(runs_read::routes())
+        .merge(sse::routes())
+        .merge(models::routes())
+        .merge(model_routing::routes())
+        .merge(connections::routes())
+        .merge(admin::routes())
+        .merge(research::routes())
+        .merge(internal_research::routes())
+        .merge(trading::routes())
+        .merge(guards::routes())
+        .merge(live_access::routes())
+        .merge(strategy_approval::routes())
+        .merge(market::routes())
+        .merge(internal_trading::routes())
+        .merge(economics::routes())
+        .merge(internal_usage::routes())
+}

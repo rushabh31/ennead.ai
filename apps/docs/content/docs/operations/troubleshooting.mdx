@@ -1,0 +1,126 @@
+---
+title: "Troubleshooting"
+description: "Common failures, what the code is telling you, and the deskctl commands that diagnose and fix them."
+---
+
+Start with the two diagnostics: `deskctl health --local` (is the API up and migrated) and `deskctl doctor` (is everything healthy). Then look at the logs of the failing service (`docker compose -f deploy/compose.yaml logs <service>`); all desk services log to stderr, filtered by `RUST_LOG` (default `info,sqlx=warn`).
+
+## First checks
+
+```bash
+docker compose -f deploy/compose.yaml ps
+deskctl health --local          # run inside the api container by the health check
+deskctl doctor                  # from the host; non-zero exit on any unhealthy row
+```
+
+### health
+
+`GET /v1/health` returns `{"status":"ok","ready":<bool>,"schema_version":<n>}`. `ready` is true when the recorded schema version (`max(version)` of successful rows in `public._sqlx_migrations`) is at least the newest migration embedded in the binary. `deskctl health --local` fails with `unhealthy: HTTP <status>` or `not ready: <body>`.
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| `api` stays `starting`/unhealthy | The `migrate` service has not completed or failed | `docker compose logs migrate`; fix and `docker compose up -d` |
+| `ready: false` | The database is behind this binary | Run `deskctl migrate` (the `migrate` service does this on `up`) |
+| `deskctl migrate` fails "apply migrations" | The database holds a migration this binary does not know (newer database than binary), or a frozen migration was edited | Use the matching release; never edit migrations `0001` to `0008` |
+| `error: ... is empty` for a secret file | A file in `deploy/secrets/` was truncated | Restore it from your protected copy |
+
+### doctor
+
+Each failing row names its cause. `doctor` waits up to 45 seconds for workers to report in before failing.
+
+| Row | What an unhealthy row means |
+|---|---|
+| `database schema` | `migrations_applied` is false |
+| `fixture <id>` or `fixtures` | A fixture digest does not match, or none is installed (`DESK_FIXTURES_DIR`) |
+| `mode` | The desk is not in `paper` mode (`DESK_MODE`) |
+| `gateway` | The account worker's gateway capabilities check failed; the detail shows kind and writer epoch |
+| `time skew` | Clock difference above 5000 ms between host and desk; fix NTP on the Docker host |
+| `market feed` | The feed is unhealthy (for the simulator the feed kind is a fixture) |
+| `stream lag` | No lag figure reported yet; usually the account worker has not started |
+| `model route <provider>` / `model routes` | A route is unhealthy, or none is configured. Without `compose.model-egress.yaml` only fixture and Ollama routes work |
+| `research worker`, `account worker` | No recent heartbeat; the detail shows the last one or `never`. Check that container |
+| `live egress` | `egress.live` is not `disabled`. See [Live trading](/docs/live-trading) |
+
+## Writer lease and epoch conflicts
+
+Each account has exactly one writer at a time. The account worker takes a **writer lease** per account (`crates/storage/src/lease.rs`, `LEASE_SECS = 30`) and holds an increasing **writer epoch**; every database write of the worker is fenced by that epoch, so a stale worker cannot record an outcome.
+
+| Log line or code | Meaning | What to do |
+|---|---|---|
+| `writer lease busy` (debug) | Another worker holds the lease; this one waits and retries | Normal during a switch; a worker of another venue releases within about 10 s, an expired lease lapses in 30 s |
+| `FENCED: another writer holds this account; skipping it` (error) | This worker lost the lease to a higher epoch and dropped the account. It records a `writer_conflict` break (severity `warning`) with the fenced worker id | Find the second writer (`docker compose ps`), stop one, then `deskctl breaks` and dispose the break |
+| `lease renewal failed` | Database trouble while renewing | Check PostgreSQL; the worker retries |
+| API error `FENCED` | The `FENCED` code in `crates/domain/src/error.rs`: a writer was fenced by a newer epoch | Check which writer holds the account, as above |
+| `no writer lease for this account` | Operation attempted without a held lease | Wait for the worker to acquire it |
+
+On every new lease, recovery runs before any new command: unsent in-flight dispatches of the previous epoch are abandoned and the worker reconciles with the venue. A restore deliberately bumps `writer_epoch` and expires all leases (see [Backup and restore](/docs/operations/backup-and-restore)).
+
+Common causes of two writers: two `account-worker` containers on one database, a leftover worker from another overlay, or running `deskctl worker` on the host against the same database. The Alpaca overlays document the intended hand-over: the simulator worker's lease must lapse before the Alpaca worker serves the account (up to 30 s).
+
+## Reconciliation breaks
+
+The account worker periodically reconciles the books with the venue (default every 30 s, `DESK_RECONCILE_SECS`). A difference opens a **break** with a severity; `resume` is refused while a critical break is open.
+
+```bash
+deskctl breaks                 # open breaks of every enabled paper account (JSON)
+deskctl breaks --all           # include resolved
+deskctl reconcile              # run a sweep now; exit 1 if any account is unbalanced
+deskctl breaks dispose <break-id> --disposition acknowledged --reason "Checked against the venue statement."
+```
+
+Break kinds seen in the code include `cash_mismatch`, `position_mismatch`, `submission_unknown` (an order whose outcome is unknown), `writer_conflict`, `schema_drift` and `manifest_digest_mismatch`. The four dispositions are `acknowledged`, `booked_correction`, `venue_confirmed` and `written_off`; reasons must be 10 to 500 characters. A disposition resolves the break only: it never re-enables egress and never unpauses an account. See [Reconciliation](/docs/trading/reconciliation).
+
+## A paused account and resume
+
+An account can be paused by a critical break or by an operator action. Entries stay off until you lift it:
+
+```bash
+deskctl resume --reason "Books checked and reconciled."
+```
+
+`resume` is refused by the API while:
+
+- broker egress is disabled (after a restore: run `deskctl reconcile --confirm`),
+- a critical break is open (dispose it first),
+- a written-off venue difference has not been compared again (wait for the next reconcile).
+
+With more than one enabled paper account, pass `--account <id>`; otherwise the command errors "pass --account: one of ...".
+
+## Switching the paper venue
+
+`deskctl connection switch` is refused while positions, working or unsent orders, reservations or critical breaks are open, and for Alpaca unless the worker has read the paper account within the last two minutes.
+
+| Message | Cause | Fix |
+|---|---|---|
+| `has not read the paper account` | The Alpaca worker has not yet reported a recent read | Check the worker log and re-run the command |
+| `routes to simulator` (worker exits and restarts) | Expected while the account still routes to the simulator: the Alpaca worker reads once and exits | Run the switch; the next restart serves the account |
+| Switch back refused | The account already has an Alpaca fill; the loss limits would stop seeing later simulator losses | Not possible after the first fill |
+| Alpaca worker refuses to start | Per `deploy/compose.paper-broker.yaml`, it needs exactly one paper `alpaca` connection (one desk account per key) | Keep exactly one Alpaca paper connection |
+
+## Live gate refusals
+
+Every live refusal arrives as `LIVE_DISABLED` (HTTP 403 from the API, a refused command in the worker). The cause is always one of the gate conditions, and failing closed is the rule: the operator flag `DESK_LIVE_TRADING=enabled` is missing on the API or worker, a live-access step was not completed or GO LIVE was not typed, the authority expired or was revoked, the active connection is not Alpaca live, the run is a fixture run (only Market runs may route live), the strategy version is not approved for live, or a key file is empty (an unset `ALPACA_LIVE_*_FILE` mounts `/dev/null`). The live worker also prints "the alpaca-live gateway needs DESK_LIVE_TRADING=enabled" when it starts without the flag. Alpaca live has never been exercised against the real service. See [Live trading failure modes](/docs/live-trading/failure-modes).
+
+## API errors
+
+Errors are returned as the `Error` contract with a `code`. The codes defined in `crates/domain/src/error.rs` are `VALIDATION`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `IDEMPOTENCY_CONFLICT`, `PRECONDITION_FAILED`, `REQUOTE_REQUIRED`, `EXPIRED`, `POLICY_REJECTED`, `BUDGET_EXHAUSTED`, `PAUSED`, `FENCED`, `LIVE_DISABLED`, `UNSUPPORTED_CAPABILITY`, `RATE_LIMITED`, `UNAVAILABLE`, `INTERNAL`, `PROFILE_REVOKED` and `NO_CREDENTIAL`. Details are on [Errors](/docs/api/errors). `deskctl` surfaces them as `<METHOD> <path>: HTTP <status>: <body>` and retries only HTTP 429.
+
+## Other common failures
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `get a session from the running desk (is the stack up?)` | `deskctl` could not run `docker compose exec api deskctl session-token` | Start the stack, or set `DESK_API_TOKEN` and `DESK_API_URL` |
+| `<deploy>/.env is missing: run deskctl init first` | No installation in `--deploy-dir` | `deskctl init` |
+| `... exists: refusing to overwrite an existing installation` | `init` found `.env` or `secrets/` | Remove deliberately, or keep the install |
+| `release.lock: ... is not pinned by digest` | A lock line lacks `@sha256:` | Regenerate with `scripts/release-lock.sh` |
+| `<fixture>/session.json differs from the fixture installed in the desk` | A replay's local file differs from the image's fixture | Rebuild the images or use the file in the repo the desk was built from |
+| `did not reach a final receipt` | Replay waited 180 s without a final receipt | `deskctl doctor`; check the research and account workers |
+| `no enabled paper account` | The seed did not run or the account is disabled | Check the `migrate` logs; `--seed` runs only on a fresh database |
+| `--roles-only needs --bootstrap-roles` | Flag misuse | Add `--bootstrap-roles` |
+| `unknown simulator fault` at worker start | A bad `DESK_SIM_FAULTS` value | Unset it |
+| `gateway ... is not allowed in this release` | `--gateway`/`DESK_GATEWAY` is not a supported value | Use `simulator`, `alpaca-paper` (or `alpaca-live` with the flag) |
+| Setup URL says the token is invalid | The setup token is one-use and expires after 24 h | `deskctl register-setup-token <file>` with a fresh token file, then use `/setup?token=...` |
+
+## Rebuilding a broken development database
+
+`make dev-db` is the fix for a corrupted `desk_dev`, but it is destructive and drops the database; run it only when nothing else is using it, then `scripts/dev-seed.sh`, and reconnect the read-only SQL MCP server (`/mcp`). See [Database](/docs/operations/database).

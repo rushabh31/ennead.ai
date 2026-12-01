@@ -1,0 +1,13 @@
+{
+  "title": "Research desk",
+  "icon": "Brain",
+  "pages": [
+    "index",
+    "agent-crew",
+    "graph",
+    "model-gateway",
+    "autonomy",
+    "memory-and-context",
+    "proposals"
+  ]
+}

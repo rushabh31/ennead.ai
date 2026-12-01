@@ -1,0 +1,136 @@
+---
+title: "Run event stream"
+description: "The server-sent events channel for a run, its three message types, the event envelope, and how clients resume and fill gaps."
+---
+
+Every step of a run is one canonical trace event. `GET /v1/runs/{runId}/events` streams them as server-sent events (SSE); the same route returns a plain JSON page with `?format=json`. The channel is described in `contracts/asyncapi/events.v1.yaml` (AsyncAPI 3.0, one channel `runEvents`, one operation `receiveRunEvents`); the handler is `services/desk-api/src/routes/sse.rs` and the fan-out hub is `services/desk-api/src/sse.rs`.
+
+```text
+ storage::trace::append  --NOTIFY desk_trace "tenant:run:seq"-->  SseHub (one LISTEN connection)
+                                                                      |
+                                                       broadcast::Sender<i64> per run
+                                                                      |
+ browser EventSource  <--  trace / clock / run  <--  per-stream loop: read, send, wait (notify or 1 s tick)
+```
+
+A notification only says "look again". Each stream re-reads the run under its own tenant-scoped snapshot transaction, so a notification can never leak events across tenants. If the LISTEN connection drops, the hub reconnects with a backoff from 250 ms to 10 s, and every open stream also ticks once a second, so a gap only delays delivery.
+
+## Requesting a stream
+
+| Item | Detail |
+|---|---|
+| Route | `GET /v1/runs/{runId}/events` |
+| Scope | `trace:read` |
+| Query `environment` | `paper` or `live`. Default is the process `DESK_MODE`. A run of the other book is `404 NOT_FOUND`, even when the tenant can see it, so a stale stream can never mix paper and live events. |
+| Query `after` | Last `seq` you already hold (default 0). |
+| Header `Last-Event-ID` | Takes precedence over `after`. Browsers repeat the original URL on reconnect, so the header is the authoritative cursor. |
+| Query `format` | `sse` (default) or `json`. Anything else is `422 VALIDATION` ("format must be sse or json."). |
+
+Visibility is checked before the stream opens: an unknown run, another tenant's run or the other book's run is `404` as a normal JSON error. Once the stream is open, errors can no longer change the status; the stream just ends and the client resumes.
+
+```bash
+# follow a run (SSE); -N disables curl's buffering
+curl -N "http://127.0.0.1:8080/v1/runs/$RUN_ID/events?after=0&environment=paper" \
+  -H "Authorization: Bearer $DESK_SESSION_TOKEN" \
+  -H 'Accept: text/event-stream'
+
+# the same events as one JSON page: { "items": [...], "last_seq": N }
+curl -s "http://127.0.0.1:8080/v1/runs/$RUN_ID/events?format=json&after=0" \
+  -H "Authorization: Bearer $DESK_SESSION_TOKEN"
+```
+
+## Message types
+
+Each SSE message has an `event:` name, JSON `data:` and, for `trace` only, an `id:` equal to the run sequence number.
+
+| `event` | `id` | `data` | Sent when |
+|---|---|---|---|
+| `trace` | the event's `seq` | An event envelope (below) | Each new event, in strictly increasing `seq`. Only strictly increasing ids are ever sent. |
+| `clock` | none | `RunClock` | On every bar change of a simulated clock. For a running wall-clock Market run, once per wall minute since the session start, so clients re-read the snapshot each minute. A terminal wall-clock run stops ticking. |
+| `run` | none | `Run` | The first time the stream is opened and on every run status change. |
+
+A keep-alive comment (`: ka`) is sent every 15 seconds. The stream ends on server shutdown, when the session behind the token is revoked or expires (checked every loop), or on a read error. The client then resumes with `Last-Event-ID`.
+
+`RunClock` fields: `clock_kind` (`simulated` or `wall`), `bar`, `last_bar`, `session_start`, `now`, `pace_mode` (`stream`, `instant`, `seed`), `pace_ms`, `speed` (1, 2 or 4), `paused`, `awaiting` (`decision`, `approval` or none), `terminal`.
+
+### Display gating on simulated clocks
+
+For fixture runs an event with a `display.bar` is delivered only when `display.bar <= clock.bar`, and the page stops before the first hidden event so ids are never skipped (`runs_read::deliverable`). Events without a `display` block are delivered at once. Wall-clock Market runs are not gated. This is why a replayed fixture appears to unfold bar by bar even though its events already exist; see [Fixtures and replay](/docs/operations/fixtures-and-replay).
+
+## The event envelope
+
+Each `trace` payload is `contracts/schemas/event-envelope.v1.json` (schema version 1, `additionalProperties: false`). Every run, step, tool attempt, model call, risk decision, approval, broker ack, fill, correction and allocation is one envelope.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema_version` | const `1` | Envelope version. |
+| `event_id` | uuid | Unique id. |
+| `type` | enum | See the list below. |
+| `seq` | integer >= 1 | Assigned transactionally per run by `storage::trace::append`. |
+| `tenant_id`, `account_id`, `run_id` | uuid | Scope of the event. |
+| `decision_id` | uuid or null | The decision this event belongs to, if any. |
+| `environment` | `paper` or `live` | The book. |
+| `parent_event_ids` | string array | Causal parents (for example `quant-12`, `challenge-17`). |
+| `correlation_id`, `causation_id` | uuid, uuid or null | Request correlation and the causing event. |
+| `producer` | string | Matches `research.<role>`, `account.gateway`, `account.supervisor`, `account.admission`, `account.settlement`, `api`, `market.resolve` or `strategy.baseline`. |
+| `occurred_at` | RFC 3339 | Event time. Sim time for fixture runs. |
+| `recorded_at` | RFC 3339 | Ingestion wall clock. Excluded from replay-equality comparisons. |
+| `strategy_version` | id or null | For example `event-continuation@3`. |
+| `evidence_refs` | string array | Evidence ids cited. |
+| `summary` | string, max 400 | One-sentence user-visible summary. Never raw model reasoning. |
+| `payload` | object | Typed per event type. Money is Decimal strings. May carry `tool_calls`, `reasoning_tokens`, `evidence` on research role events. |
+| `display` | object or null | Drives the Agent Room candle tape: `bar` (0 to 23 on a fixture clock, 0 to 389 on a Market run), `role`, `kind`, `title`, `detail`, `qty` (signed share delta for fills, else 0), `price`. |
+| `tape` | boolean | True for the 16-event prototype track. |
+
+Event `type` values, in the order of the schema:
+
+```text
+run.created  snapshot.pinned  evidence.verified  features.checked  payoff.estimated
+strategy.selected  stress.tested  challenge.raised  proposal.created  run.abstained
+approval.requested  approval.granted  approval.declined  approval.rejected  approval.expired
+risk.reserved  risk.rejected
+order.submitted  order.acknowledged  order.rejected  order.unknown  order.cancel_requested  order.canceled
+fill.booked  fill.duplicate  fill.conflict
+protection.updated  protection.uncovered
+position.opened  position.reviewed  exit.triggered  position.closed
+receipt.published  usage.recorded  budget.exhausted  invalidation.opened
+pause.applied  pause.released  flatten.planned
+reconciliation.break  writer.fenced  clock.changed  break.dispositioned
+```
+
+Two payload details recorded in the AsyncAPI description: `approval.granted` may carry `payload.amendment` (`crew_stop`, `stop_trigger`, `crew_target2`, `target2`, `planned_loss`, `stress_exit_price`, `stress_loss`, `terms_digest`, all Decimal strings, with `crew_target2` and `target2` null when there is no final target) when the user changed the plan on approval; and `exit.triggered` carries `payload.rule`, which is `final_target` when the supervisor sells the remainder at Target 2 (besides `scale_out`, `trailing`, `time_stop`, `session_close` and `stop_breached`). These are additive; no new channel or envelope type was added. Live Target 2 has never run against real Alpaca.
+
+A trimmed `trace` message looks like this (values from the schema's own example):
+
+```text
+id: 18
+event: trace
+data: {"schema_version":1,"event_id":"6f1e2a1c-0000-4000-8000-000000000018","type":"strategy.selected","seq":18,"environment":"paper","producer":"research.strategy_selector","occurred_at":"2026-11-20T15:10:00Z","strategy_version":"event-continuation@3","summary":"Event continuation cleared the net edge and tail-loss gates.", "...": "..."}
+```
+
+## Reconnection and gap fill
+
+The contract's client rules, which `apps/desk-web/src/api/sse.ts` (`openRunStream`) follows:
+
+1. Load `GET /v1/runs/{runId}/snapshot` first; it carries `events` and `last_seq`. Open the stream with `after=<last_seq>`.
+2. Apply only events whose `seq` is strictly greater than the last applied one.
+3. Detect gaps: if an event arrives with `seq > last_seq + 1`, hold it and fetch `GET /v1/runs/{runId}/events?format=json&after=<last_seq>` to fill the gap, then drain what you held in order.
+4. On disconnect show the prototype-styled notice `Reconnecting to the event stream · last updated <time>`. The browser's `EventSource` retries by itself and repeats `Last-Event-ID`; if it gives up (any non-200 answer, a 401 included) the client reopens after a delay of at least 3 seconds, or the server's `Retry-After` if a rate limit is active, and runs a JSON read alongside, because `EventSource` cannot see the HTTP status but the JSON read can.
+5. A `401` from the JSON read means the tab is signed out; stop for good. A `410` means the cursor is older than retained history: reload the snapshot and open a fresh stream.
+6. Clients that switch account or book close the stream before opening another and pass `environment` so the server rejects a stale stream with `404`.
+
+<Callout type="info" title="410 and snapshot_url">
+
+The contract says a cursor older than retained history returns `410` with `{snapshot_url}`, and the web client handles `410` by reloading the snapshot. At the time of writing, `routes/sse.rs` does not emit a `410` itself: the JSON page and stream simply return events after the cursor. Treat `410` as a possibility the contract allows, not a path the current handler exercises.
+
+</Callout>
+
+## Event stream and rate limiting
+
+Opening a stream is one `GET`, so it draws one token from the tenant's read budget (240 a minute). The long-lived connection itself does not consume more. Reconnect loops and JSON gap fills do, which is why the client backs off after a `429`. See [Errors](/docs/api/errors#rate-limits).
+
+## Related
+
+- The snapshot projection that seeds a stream: `GET /v1/runs/{runId}/snapshot` in [Public API (v1)](/docs/api/public-v1).
+- How events are stored and numbered: [Trace](/docs/economics/trace).
+- How the UI consumes the stream: [UI architecture](/docs/ui/architecture).

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="140" viewBox="0 0 560 140" role="img" aria-label="Ennead">
+  <title>Ennead</title>
+  <style>
+    .word { font: 700 64px Inter, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif; letter-spacing: -2.5px; fill: #101828; }
+    .tag  { font: 500 15px Inter, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif; letter-spacing: 3px; fill: #5B45E0; }
+    @media (prefers-color-scheme: dark) {
+      .word { fill: #ECEFF4; }
+      .tag  { fill: #B5A6FA; }
+    }
+    /* Each agent wakes in turn: dim, then lit with a soft glow, then back to resting. */
+    .a { opacity: .28; transform-box: fill-box; transform-origin: center; animation: wake 4.5s ease-in-out infinite; }
+    @keyframes wake {
+      0%, 100% { opacity: .28; transform: scale(1); }
+      8%       { opacity: 1;   transform: scale(1.35); }
+      22%      { opacity: 1;   transform: scale(1); }
+      40%      { opacity: .55; transform: scale(1); }
+    }
+    .a1 { animation-delay: 0s; }    .a2 { animation-delay: .5s; }  .a3 { animation-delay: 1s; }
+    .a6 { animation-delay: 1.5s; }  .a5 { animation-delay: 2s; }   .a4 { animation-delay: 2.5s; }
+    .a7 { animation-delay: 3s; }    .a8 { animation-delay: 3.5s; } .a9 { animation-delay: 4s; }
+    .ring { fill: none; stroke: #9B87F5; stroke-width: 1.5; opacity: 0; transform-box: fill-box; transform-origin: center; animation: ring 4.5s ease-out infinite; }
+    @keyframes ring { 0% { opacity: .5; transform: scale(.6); } 60%, 100% { opacity: 0; transform: scale(1.25); } }
+    @media (prefers-reduced-motion: reduce) { .a, .ring { animation: none; opacity: 1; } .ring { opacity: 0; } }
+  </style>
+  <defs>
+    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- The crew: nine agents in a 3x3 grid, in DESIGN.md's agent colours -->
+  <g transform="translate(24 22)" filter="url(#glow)">
+    <circle class="ring" cx="48" cy="48" r="52"/>
+    <circle class="a a1" cx="16" cy="16" r="10" fill="#D7DCE5"/>
+    <circle class="a a2" cx="48" cy="16" r="10" fill="#7CC4FF"/>
+    <circle class="a a3" cx="80" cy="16" r="10" fill="#5FD4D6"/>
+    <circle class="a a4" cx="16" cy="48" r="10" fill="#8E9BFF"/>
+    <circle class="a a5" cx="48" cy="48" r="10" fill="#F28DC8"/>
+    <circle class="a a6" cx="80" cy="48" r="10" fill="#F5B544"/>
+    <circle class="a a7" cx="16" cy="80" r="10" fill="#FF9C7A"/>
+    <circle class="a a8" cx="48" cy="80" r="10" fill="#5FD6A5"/>
+    <circle class="a a9" cx="80" cy="80" r="10" fill="#B8D96A"/>
+  </g>
+
+  <text class="word" x="160" y="84">Ennead</text>
+  <text class="tag" x="163" y="114">NINE AGENTS · ONE CALM DESK</text>
+</svg>

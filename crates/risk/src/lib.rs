@@ -1,0 +1,9 @@
+//! Owner: task A. Sizing and policy gates. Depends only on `domain`.
+pub mod gates;
+pub mod negotiate;
+pub mod policy;
+pub mod sizing;
+
+pub use gates::{evaluate_gates, GateContext, GateMandate};
+pub use policy::{evaluate_policy, PolicyContext, PolicyGuards};
+pub use sizing::{size_long, Binding, RiskError, SizingInput, SizingResult};

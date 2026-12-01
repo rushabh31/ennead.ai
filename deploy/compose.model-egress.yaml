@@ -1,0 +1,48 @@
+# Overlay: the research worker may call model providers.
+#   docker compose -f deploy/compose.yaml -f deploy/compose.model-egress.yaml up -d --wait
+# (add -f deploy/compose.build.yaml for local images)
+#
+# Only `research` gets outbound access; it still holds no broker token and no cash access.
+#
+# Provider keys are optional. For each provider you use, write the key to a file (for example
+# deploy/secrets/model_openai) and name it in deploy/.env, relative to deploy/:
+#   MODEL_OPENAI_KEY_FILE=./secrets/model_openai
+# Likewise MODEL_ANTHROPIC_KEY_FILE, MODEL_GOOGLE_KEY_FILE, MODEL_OPENROUTER_KEY_FILE,
+# MODEL_GROQ_KEY_FILE and MODEL_CUSTOM_KEY_FILE. An unset one mounts /dev/null: an empty key,
+# which the worker treats as no credential. On Linux the files must be readable by uid 10001.
+#
+# Prices are optional and none are built in: without them a route reserves the per-call cap and
+# settles pending, and profile tests refuse routes other than Ollama. To supply them, write the
+# price table JSON (see load_price_table in the research worker) and name it in deploy/.env:
+#   MODEL_PRICE_TABLE_FILE=./secrets/model_prices.json
+#
+# Local inference: add `--profile ollama`. `research` reaches it as http://ollama:11434 over the
+# internal `book` network that both services are on; no key is needed.
+services:
+  research:
+    environment:
+      DESK_ALLOW_MODEL_EGRESS: "1"
+      # Empty (no table) unless MODEL_PRICE_TABLE_FILE is set.
+      DESK_PRICE_TABLE: "${MODEL_PRICE_TABLE_FILE:+/run/secrets/model_prices}"
+    networks: [book, model-egress]
+    secrets:
+      - db_research
+      - service_token
+      - model_openai
+      - model_anthropic
+      - model_google
+      - model_openrouter
+      - model_groq
+      - model_custom
+      - model_prices
+networks:
+  # Outbound access for the research worker only.
+  model-egress: {}
+secrets:
+  model_openai: {file: "${MODEL_OPENAI_KEY_FILE:-/dev/null}"}
+  model_anthropic: {file: "${MODEL_ANTHROPIC_KEY_FILE:-/dev/null}"}
+  model_google: {file: "${MODEL_GOOGLE_KEY_FILE:-/dev/null}"}
+  model_openrouter: {file: "${MODEL_OPENROUTER_KEY_FILE:-/dev/null}"}
+  model_groq: {file: "${MODEL_GROQ_KEY_FILE:-/dev/null}"}
+  model_custom: {file: "${MODEL_CUSTOM_KEY_FILE:-/dev/null}"}
+  model_prices: {file: "${MODEL_PRICE_TABLE_FILE:-/dev/null}"}

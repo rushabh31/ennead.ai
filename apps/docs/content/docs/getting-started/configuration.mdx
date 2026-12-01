@@ -1,0 +1,128 @@
+---
+title: "Configuration"
+description: "Every environment variable the desk reads, grouped by component, with the defaults found in code."
+---
+
+All runtime configuration is environment variables and files. Secrets are never passed as values: they are mounted as files and the variable names the path (the `_FILE` suffix). Defaults below are taken from the code that reads them.
+
+<Callout type="warn" title="Live trading is a separate, gated switch">
+
+`DESK_LIVE_TRADING` is off unless it is set to exactly `enabled`, on both the API and the worker. Even then a live order needs the five live-access steps with GO LIVE typed, an unexpired and unrevoked live authority, and an active Alpaca live connection. Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service. See [Enabling live](/docs/live-trading/enabling).
+
+</Callout>
+
+## How configuration is loaded
+
+- The Rust services read variables through a helper that treats an empty value as unset.
+- Duration variables are whole seconds and are clamped to at least 1.
+- Database access has two forms: a full URL, or host, name and user plus a password file. The password file keeps credentials out of the process environment.
+- In Compose, `deploy/compose.yaml` sets `DESK_DB_HOST=postgres`, `DESK_DB_NAME=desk` and `DESK_MODE=paper` and mounts the secrets under `/run/secrets`.
+
+## Database (API, account worker, research worker)
+
+| Variable | Used by | Default | Meaning |
+|---|---|---|---|
+| `DESK_DATABASE_URL` | API, account worker | none | Full Postgres URL for the component's role. Wins over the `DESK_DB_*` form |
+| `DESK_DB_HOST` | API, worker, research | none (required if no URL) | Database host |
+| `DESK_DB_NAME` | API, worker, research | `desk` | Database name |
+| `DESK_DB_USER` | API, worker, research | `desk_api`, `desk_worker`, `desk_research` | Role to connect as |
+| `DESK_DB_PORT` | research | `5432` | Port. The Rust services do not read it; put the port in `DESK_DATABASE_URL` instead |
+| `DESK_DB_PASSWORD_FILE` | API, worker, research | `/run/secrets/db_api`, `/run/secrets/db_worker`, `/run/secrets/db_research` | File holding the role password |
+| `DESK_RESEARCH_DSN` | research | none | libpq-style DSN; if it has no `password`, the password file is added |
+| `DATABASE_URL` | `deskctl migrate`, `register-setup-token`, `sqlx`, tests | none | Owner connection for migrations and seeding. Not used by the long-running services |
+
+## API (`deskctl serve`, `services/desk-api/src/config.rs`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_LISTEN` | `127.0.0.1:8080` | Listen address. The `--listen` flag also sets it; Compose uses `0.0.0.0:8080` inside the container |
+| `DESK_MODE` | `paper` | Environment: `paper` or `live`. Leave at `paper`; live is additionally gated by the flag below |
+| `DESK_WEB_DIR` | unset | Directory of built UI files served as the fallback. Unset: the API serves no UI (use `pnpm dev`) |
+| `DESK_FIXTURES_DIR` | `fixtures` | Fixture sessions |
+| `DESK_STRATEGIES_DIR` | `strategies` | Strategy manifests |
+| `DESK_SERVICE_TOKEN_FILE` | unset | Bearer token for `/internal/v1`. Unset or empty: every service call is rejected |
+| `DESK_COOKIE_SECURE` | off | `1` or `true` marks the session cookie `Secure` |
+| `DESK_LIVE_TRADING` | off | Operator flag: only the exact value `enabled` turns it on |
+| `DESK_ALPACA_CHECK` | unset | `worker` makes the API delegate Alpaca key checks to the worker (set by `compose.paper-broker.yaml`) |
+| `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE` | unset | Alpaca paper key files the API may verify. Both must be set; files lying at a default path are never sent anywhere |
+| `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE` | unset | Alpaca live key files, read once at GO LIVE. Both must be set |
+
+## Account worker (`deskctl worker`, `services/account-worker/src/lib.rs`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_GATEWAY` | `simulator` | `simulator`, `alpaca-paper`, `robinhood-mcp` or `alpaca-live`. The `--gateway` flag overrides it |
+| `DESK_READ_ONLY` | off | `1` is required for `robinhood-mcp`, which is refused otherwise |
+| `DESK_LIVE_TRADING` | off | `alpaca-live` refuses to start unless this is exactly `enabled` |
+| `DESK_WORKER_ID` | `worker-` plus a random UUID | Identity recorded with the writer lease |
+| `DESK_SIM_STATE_DIR` | `var/sim` | Simulator state. The venue's truth: no other service should mount it |
+| `DESK_FIXTURES_DIR` | `fixtures` | Fixture sessions |
+| `DESK_STRATEGIES_DIR` | `strategies` | Strategy manifests |
+| `DESK_RECONCILE_SECS` | `30` | Reconciler interval |
+| `DESK_DECISION_DEADLINE_SECS` | `345` | Decision deadline |
+| `DESK_SIM_FAULTS` | empty | Comma list for fault injection: `drop_ack_once`, `reject_stop_after_partial`, `fill_after_cancel`, `conflicting_duplicate`, `late_fee_after_close=<usd>`, `disconnect_at_bar=<bar>`. Unknown names are an error |
+| `DESK_ALPACA_KEY_ID_FILE` | `/run/secrets/alpaca_key_id` | Paper key id (only for `alpaca-paper`) |
+| `DESK_ALPACA_SECRET_FILE` | `/run/secrets/alpaca_secret` | Paper secret |
+| `DESK_ALPACA_SYMBOL_MAP` | empty | JSON object, desk symbol to Alpaca symbol. The bound connection's own map takes precedence |
+| `DESK_ALPACA_LIVE_KEY_ID_FILE` | `/run/secrets/alpaca_live_key_id` | Live key id (only for `alpaca-live`); must differ from the paper key id |
+| `DESK_ALPACA_LIVE_SECRET_FILE` | `/run/secrets/alpaca_live_secret` | Live secret |
+| `DESK_ALPACA_LIVE_SYMBOL_MAP` | empty | Live symbol map, never shared with the paper one |
+
+The Alpaca hosts are fixed in code: no variable can point the worker at another host.
+
+### Market data ingest (account worker)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_MARKET_DATA` | unset (ingest off) | `paper` or `live`. Must match the worker's gateway; `live` also needs `DESK_LIVE_TRADING=enabled` |
+| `DESK_MARKET_FEED` | `iex` | `iex` or `sip`; validated, but no longer selects the feed |
+| `DESK_MARKET_POLL_SECS` | `5` | Poll interval, 1 to 3600 |
+| `DESK_ALPACA_DATA_PAPER_KEY_ID_FILE` | `/run/secrets/alpaca_paper_data_key_id` | Paper data key id |
+| `DESK_ALPACA_DATA_PAPER_SECRET_FILE` | `/run/secrets/alpaca_paper_data_secret` | Paper data secret |
+| `DESK_ALPACA_DATA_LIVE_KEY_ID_FILE` | `/run/secrets/alpaca_live_data_key_id` | Live data key id |
+| `DESK_ALPACA_DATA_LIVE_SECRET_FILE` | `/run/secrets/alpaca_live_data_secret` | Live data secret |
+
+An invalid configuration is logged and ingest stays off; the order path is unaffected, and Market entries are then held for stale data. See [Market data](/docs/trading/market-data).
+
+## Research worker (`research-worker`, `services/research-worker`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_API_URL` | required | Base URL of the API, for example `http://api:8080` |
+| `DESK_SERVICE_TOKEN_FILE` | required | Token file for `/internal/v1`; an empty file is an error |
+| `DESK_WORKER_ID` | `research-<hostname>-<pid>` | Worker identity |
+| `DESK_FIXTURES_DIR` | `/usr/share/desk/fixtures` | Fixture sessions |
+| `DESK_ALLOW_MODEL_EGRESS` | unset | `1` is the second of two gates for a real model call; the first is `--provider profile` (alias `live`) |
+| `DESK_MODEL_KEY_<PROVIDER>` | unset | Provider key by upper-case provider name, for example `DESK_MODEL_KEY_OPENAI`. Falls back to the file `/run/secrets/model_<provider>` |
+| `DESK_PRICE_TABLE` | unset | Path to a price table JSON; without it a route reserves the per-call cap and settles pending |
+| `DESK_FIXTURE_FAULTS` | empty | Fault injection for the fixture provider |
+
+The CLI requires `--provider fixture|profile|live` and accepts `--once` to process at most one job. The research worker holds no broker token and no cash access. See [Model gateway](/docs/research/model-gateway).
+
+## deskctl host commands
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_DEPLOY_DIR` | `deploy` | Directory with `compose.yaml`, `release.lock`, `.env` and `secrets` (the `--deploy-dir` flag) |
+| `DESK_API_URL` | `http://127.0.0.1:8080` | API the CLI talks to |
+| `DESK_API_TOKEN` | unset | Session token; otherwise a one-hour session is minted inside the running API container |
+| `DESK_SECRETS_DIR` | `/run/secrets` | Where `migrate --bootstrap-roles` reads the role passwords |
+| `DESK_FIXTURES_DIR`, `DESK_STRATEGIES_DIR` | `fixtures`, `strategies` | Reference data for `migrate --load-reference` |
+
+## Compose-level variables (`deploy/.env`)
+
+`deskctl init` writes `DESK_IMAGE` (default `desk:local`), `RESEARCH_IMAGE` (default `desk-research:local`), `PG_IMAGE` and `OLLAMA_IMAGE` (both from `release.lock`). `deploy/env.example` documents the optional ones: `DESK_LIVE_TRADING`, `DESK_ALPACA_LIVE_SYMBOL_MAP`, `DESK_MARKET_DATA`, `DESK_MARKET_DATA_LIVE` (default `live`, used by `compose.live.yaml` only), `DESK_MARKET_POLL_SECS`, `DESK_MARKET_FEED`, `ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE`, `ALPACA_DATA_PAPER_KEY_ID_FILE`, `ALPACA_DATA_PAPER_SECRET_FILE`, `ALPACA_DATA_LIVE_KEY_ID_FILE` and `ALPACA_DATA_LIVE_SECRET_FILE` (file paths relative to `deploy/`). `compose.model-egress.yaml` adds `MODEL_OPENAI_KEY_FILE`, `MODEL_ANTHROPIC_KEY_FILE`, `MODEL_GOOGLE_KEY_FILE`, `MODEL_OPENROUTER_KEY_FILE`, `MODEL_GROQ_KEY_FILE`, `MODEL_CUSTOM_KEY_FILE` and `MODEL_PRICE_TABLE_FILE`, and sets `DESK_ALLOW_MODEL_EGRESS=1` for the research service only. Never put a key or secret value in `deploy/.env`; name a file under `deploy/secrets`.
+
+## Host development values
+
+`scripts/dev-db.sh` creates roles with password `dev`, so a local run uses:
+
+```bash
+export DATABASE_URL=postgres://localhost:5432/desk_dev
+export DESK_DATABASE_URL=postgres://desk_api:dev@localhost:5432/desk_dev     # API
+# worker: postgres://desk_worker:dev@localhost:5432/desk_dev
+export DESK_RESEARCH_DSN="host=localhost dbname=desk_dev user=desk_research password=dev"
+export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+```
+
+Those passwords are for local development only. See the [Quickstart](/docs/getting-started/quickstart).
