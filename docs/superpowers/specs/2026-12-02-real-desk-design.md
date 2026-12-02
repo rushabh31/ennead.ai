@@ -1,6 +1,6 @@
 # Real desk: no demo data, crew-found candidates, guidance on screen (design, 2026-12-02)
 
-Status: design only. Nothing here is built. Base: branch `ennead-v8-baseline`, HEAD `2a015ba`, migrations up to `0034`.
+Status: designed by Fable (2026-12-02); built by parallel Sonnet agents (packages P0, A-I, L) and reviewed by Fable; merged in f811fd9 and 92aff8d. Base: branch `ennead-v8-baseline`, HEAD `2a015ba`, migrations up to `0034`.
 Builds on `2026-12-01-market-calibration-design.md` (calibration, package I scan) and `plans/2026-12-01-live-readiness-plan.md`.
 
 ## 1. One-screen summary
