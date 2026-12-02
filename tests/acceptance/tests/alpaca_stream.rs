@@ -5,8 +5,8 @@
 mod support;
 
 use account_worker::WorkerConfig;
-use domain::enums::GatewayKind;
 use brokers::testkit::alpaca::{update, MockAlpaca};
+use domain::enums::GatewayKind;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::PgPool;

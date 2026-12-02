@@ -331,7 +331,10 @@ async fn two_seed_42_replays_with_one_stop_override_share_an_economic_digest() {
     let (first, first_terms) = replay(&desk, &bin, "earnings-session", &flags).await;
     let (second, second_terms) = replay(&desk, &bin, "earnings-session", &flags).await;
     assert_eq!(first, second, "economic digests differ");
-    assert_ne!(first_terms, second_terms, "terms digests bind the decision id");
+    assert_ne!(
+        first_terms, second_terms,
+        "terms digests bind the decision id"
+    );
     assert_eq!(
         desk.count(
             "SELECT count(*) FROM desk.decision_amendment

@@ -13,12 +13,12 @@
 mod support;
 
 use account_worker::WorkerConfig;
+use brokers::testkit::alpaca::MockAlpaca;
 use chrono::{DateTime, Duration as Span, DurationRound, Utc};
 use domain::enums::{Environment, GatewayKind};
 use market::session::TradingSession;
 use market::source::{MarketBar, MarketQuote};
 use market::Universe;
-use brokers::testkit::alpaca::MockAlpaca;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};

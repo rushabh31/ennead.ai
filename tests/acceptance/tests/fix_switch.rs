@@ -6,9 +6,9 @@
 mod common;
 
 use account_worker::WorkerConfig;
+use brokers::testkit::alpaca::MockAlpaca;
 use common::*;
 use domain::enums::GatewayKind;
-use brokers::testkit::alpaca::MockAlpaca;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;

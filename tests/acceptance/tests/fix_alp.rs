@@ -5,9 +5,9 @@
 mod common;
 
 use account_worker::WorkerConfig;
+use brokers::testkit::alpaca::MockAlpaca;
 use common::*;
 use domain::enums::GatewayKind;
-use brokers::testkit::alpaca::MockAlpaca;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
