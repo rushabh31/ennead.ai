@@ -95,6 +95,32 @@ deskctl doctor
 
 The sign-in URL printed by `init` is `http://127.0.0.1:8080/setup?token=...`, usable once within 24 hours. `init` binds to `127.0.0.1` only and `--mode paper` only in this release.
 
+### Existing installation
+
+`init` refuses to run when `deploy/.env` or `deploy/secrets/` already exists. To bring an existing installation back up, skip `init`:
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+```
+
+To get a new sign-in link for it, write a fresh token and register it while `postgres` is running:
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml run --rm --no-deps -T migrate register-setup-token /run/secrets/setup_token
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+The same `register-setup-token` step is what `deskctl restore` runs after restoring a backup.
+
+### Stopping
+
+```bash
+docker compose -f deploy/compose.yaml down
+```
+
+`down` stops and removes the containers and keeps the named volumes, so the database survives. Add `-v` only if you mean to delete the data.
+
 ## Secrets
 
 `deskctl init` creates `deploy/secrets/` (mode 0700) with six random 64-character files: `db_admin`, `db_api`, `db_worker`, `db_research`, `service_token`, `setup_token`. File mode is 0600 on macOS and 0644 on Linux (the non-root containers need the read bit on a bind mount; the 0700 directory keeps other host users out). Compose mounts them at `/run/secrets/<name>`.

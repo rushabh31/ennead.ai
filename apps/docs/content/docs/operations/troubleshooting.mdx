@@ -119,7 +119,17 @@ Errors are returned as the `Error` contract with a `code`. The codes defined in 
 | `--roles-only needs --bootstrap-roles` | Flag misuse | Add `--bootstrap-roles` |
 | `unknown simulator fault` at worker start | A bad `DESK_SIM_FAULTS` value | Unset it |
 | `gateway ... is not allowed in this release` | `--gateway`/`DESK_GATEWAY` is not a supported value | Use `simulator`, `alpaca-paper` (or `alpaca-live` with the flag) |
-| Setup URL says the token is invalid | The setup token is one-use and expires after 24 h | `deskctl register-setup-token <file>` with a fresh token file, then use `/setup?token=...` |
+| Setup URL says the token is invalid | The setup token is one-use and expires after 24 h | Register a fresh token: see [Existing installation](/docs/operations/deployment#existing-installation) |
+| `WARN No services to build` from `docker compose ... run` | The images already exist, so there is nothing to build | Harmless; ignore it |
+
+## Docker commands hang
+
+If `docker info`, `docker compose ps` or `docker compose up` sit with no output and never return, Docker Desktop's engine has stopped answering even though the app is open. The project is not involved: every `docker` command waits on the same engine. A common sign is many duplicate `com.docker.backend services` processes (`pgrep -fl com.docker.backend`).
+
+1. Press Ctrl+C to stop the waiting command.
+2. Quit Docker Desktop from the menu-bar whale icon. If it will not quit: `killall Docker && killall com.docker.backend`.
+3. Reopen Docker Desktop and wait until the dashboard shows "Engine running".
+4. Check that `docker info` returns within a few seconds, then run `up` again.
 
 ## Rebuilding a broken development database
 

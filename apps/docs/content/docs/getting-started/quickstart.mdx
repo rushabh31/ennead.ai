@@ -122,12 +122,49 @@ Open the setup URL printed in step 3. Vite serves the UI on `127.0.0.1:5173` and
 
 The Compose topology (`deploy/compose.yaml`) runs `postgres`, a one-shot `migrate`, `api` (with the embedded UI, published on `127.0.0.1:8080`), `account-worker` on the simulator gateway and `research`.
 
+<Callout type="info" title="Start Docker Desktop first">
+
+Docker Desktop must be running and show "Engine running". If every `docker` command hangs (including `docker info`), see [Docker commands hang](/docs/operations/troubleshooting#docker-commands-hang).
+
+</Callout>
+
+### First install
+
 ```bash
 cargo run -p deskctl --locked -- init
 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
 ```
 
-`deskctl init` generates random secret files under `deploy/secrets`, writes `deploy/.env` with the image references from `deploy/release.lock`, and prints a one-use setup URL of the form `http://127.0.0.1:8080/setup?token=...`. It never overwrites an existing installation and, in this release, supports only `--mode paper` bound to `127.0.0.1`. The `compose.build.yaml` overlay builds the images locally from `Dockerfile.desk` and `Dockerfile.research`. See [Deployment](/docs/operations/deployment).
+`deskctl init` generates random secret files under `deploy/secrets`, writes `deploy/.env` with the image references from `deploy/release.lock`, and prints a one-use setup URL of the form `http://127.0.0.1:8080/setup?token=...`. It never overwrites an existing installation and, in this release, supports only `--mode paper` bound to `127.0.0.1`. The `compose.build.yaml` overlay builds the images locally from `Dockerfile.desk` and `Dockerfile.research`; the first build takes several minutes. See [Deployment](/docs/operations/deployment).
+
+### Existing install
+
+If `init` stops with `deploy/.env exists: refusing to overwrite an existing installation`, you already have an install. Skip `init` and start the stack:
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+```
+
+If you have set up a workspace before, open `http://127.0.0.1:8080`. If you need a new sign-in link (the one from `init` is valid once, for 24 hours), register a fresh setup token while the stack is up:
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml run --rm --no-deps -T migrate register-setup-token /run/secrets/setup_token
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+`register-setup-token` runs inside a one-off `migrate` container, reads the token from `/run/secrets/setup_token` and stores its hash with a 24-hour expiry. The `postgres` service must already be running, so run `up` first. Compose may print `WARN No services to build` here; it is harmless.
+
+### Options and stopping
+
+| Goal | Add or run |
+|---|---|
+| Let the research crew call hosted model providers | add `-f deploy/compose.model-egress.yaml` to `up` |
+| Run a local model instead | add `--profile ollama` to `up` |
+| Trade against Alpaca paper instead of the Simulator | add `-f deploy/compose.paper-broker.yaml` (see [Deployment](/docs/operations/deployment#overlays)) |
+| Stop the stack | `docker compose -f deploy/compose.yaml down` |
+
+The `research` container has no outbound network access by default. To use a hosted model provider such as Groq or OpenAI, add the model-egress overlay; to stay fully offline, use the `ollama` profile.
 
 ## Check it works (Compose)
 

@@ -132,7 +132,42 @@ cd apps/desk-web && pnpm install --frozen-lockfile && pnpm dev
 
 This is paper trading only. Alpaca live routing is gated and has never been exercised against the real service.
 
-If you prefer containers, run `cargo run -p deskctl --locked -- init`, then `docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait`.
+## Run with Docker
+
+You need Docker Desktop, started and showing "Engine running". Everything runs in containers on `127.0.0.1`, on paper, with the built-in Simulator.
+
+**First install**
+
+```bash
+cargo run -p deskctl --locked -- init                                  # secrets, deploy/.env, one-use sign-in URL
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait   # build images and start the stack
+```
+
+Open the URL `init` prints (`http://127.0.0.1:8080/setup?token=...`). It works once, within 24 hours.
+
+**Existing install** (`init` says `deploy/.env exists: refusing to overwrite an existing installation`)
+
+Skip `init`. Start the stack, then register a new sign-in link if you need one:
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml run --rm --no-deps -T migrate register-setup-token /run/secrets/setup_token
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+If you have already set up a workspace, just open http://127.0.0.1:8080.
+
+**Options**
+
+- **Research crew models:** the `research` container has no internet access by default. Add `-f deploy/compose.model-egress.yaml` to let it call hosted model providers, or `--profile ollama` to run a local model.
+- **Alpaca paper:** add `-f deploy/compose.paper-broker.yaml` to trade against Alpaca's paper venue instead of the Simulator.
+- **Check health:** `cargo run -p deskctl --locked -- doctor`
+- **Stop:** `docker compose -f deploy/compose.yaml down`
+
+**If every `docker` command hangs**, Docker Desktop's engine is stuck. That includes `docker info` and `docker compose ps`. Quit Docker Desktop from the menu bar (or run `killall Docker && killall com.docker.backend`), reopen it, wait for "Engine running", and check that `docker info` answers within seconds.
+
+More detail: [quickstart](apps/docs/content/docs/getting-started/quickstart.mdx) (Path B) and [deployment](apps/docs/content/docs/operations/deployment.mdx).
 
 ## Documentation
 
