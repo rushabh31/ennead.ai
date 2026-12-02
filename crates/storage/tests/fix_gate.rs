@@ -42,6 +42,7 @@ fn reading() -> BrokerReading {
     BrokerReading {
         broker_account_ref: "PA-LIVE-0001".into(),
         cash: dec!(5000.00),
+        positions: Vec::new(),
     }
 }
 
@@ -668,6 +669,7 @@ mod platform_fix_gate {
                     BrokerReading {
                         broker_account_ref: placeholder.into(),
                         cash: dec!(0),
+                        positions: Vec::new(),
                     },
                     true,
                     now(),
@@ -724,6 +726,7 @@ mod platform_fix_gate {
                 BrokerReading {
                     broker_account_ref: "PA-LIVE-OTHER".into(),
                     cash: dec!(10),
+                    positions: Vec::new(),
                 },
                 true,
                 now(),

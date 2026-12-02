@@ -4,6 +4,7 @@ pub mod alpaca_data; // BE-MARKET
 pub mod alpaca_news; // BE-MARKET
 pub mod capabilities;
 pub mod conformance;
+pub mod host_policy; // live-readiness W0 (frozen), filled by P1
 pub mod robinhood_mcp;
 pub mod simulator;
 #[cfg(feature = "testkit")]

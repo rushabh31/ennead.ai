@@ -36,6 +36,10 @@
 #  4. In the app, Go live: broker, paper proof, limits, authority, then type GO LIVE. The API reads
 #     the live account (id and cash) once at unlock; opening cash comes only from that read.
 #
+# Before the first session, from the host: `deskctl live-check` (read-only: account, configuration,
+# positions, clock). During it: `deskctl worker-health`, `deskctl doctor`, `deskctl breaks`. To stop:
+# `deskctl live revoke --reason "..."`. docs/runbooks/live.md has the checklist and the kill procedure.
+#
 # Switching off: revoke in the app (entries stop at once), or unset DESK_LIVE_TRADING and
 # recreate the API and the worker. After revoke or expiry, protective stops, exits, cancels and a
 # flatten of an open live position still route, with the flag on or off (off: exits-only). The
@@ -54,6 +58,15 @@ services:
       # Read once, at GO LIVE, to record the live account id and its cash.
       DESK_ALPACA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_key_id
       DESK_ALPACA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_secret
+    # V-14 (owner decision pending, unchanged): the API holds the live ORDER key only to read the
+    # account once at GO LIVE (id, cash, configuration, positions). If the venue lets you issue a
+    # second key limited to reading the account, name it here instead and the API can no longer
+    # place an order. Left as it is until the owner agrees; see docs/runbooks/live.md.
+    #  DESK_ALPACA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_read_key_id
+    #  DESK_ALPACA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_read_secret
+    #  (and swap the two secrets below for secrets named alpaca_live_read_key_id and
+    #  alpaca_live_read_secret, files from ALPACA_LIVE_READ_KEY_ID_FILE and
+    #  ALPACA_LIVE_READ_SECRET_FILE)
     secrets: [db_api, service_token, alpaca_live_key_id, alpaca_live_secret]
   account-worker-live:
     image: ${DESK_IMAGE:?run deskctl init}
@@ -64,6 +77,15 @@ services:
     cap_drop: [ALL]
     restart: unless-stopped
     command: [worker, --gateway, alpaca-live]
+    healthcheck:
+      # Reads the live writer lease as the worker role (no venue call): unhealthy when the lease has
+      # lapsed while a live position is open, i.e. nothing is supervising it. A worker that idles
+      # with nothing live is healthy. Docker only marks the container; it does not restart it.
+      test: [CMD, deskctl, worker-health, --local]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     environment:
       DESK_DB_HOST: postgres
       DESK_DB_NAME: desk
@@ -72,6 +94,8 @@ services:
       DESK_LIVE_TRADING: ${DESK_LIVE_TRADING:-}
       DESK_ALPACA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_key_id
       DESK_ALPACA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_secret
+      # Leave unset: the live adapter refuses every entry whose venue symbol differs from the desk
+      # symbol (stops and exits still route), so a map can only restrict the worker.
       DESK_ALPACA_LIVE_SYMBOL_MAP: ${DESK_ALPACA_LIVE_SYMBOL_MAP:-}
       # Real quotes for Market runs. Only "live" matches this worker; it also needs the flag.
       DESK_MARKET_DATA: ${DESK_MARKET_DATA_LIVE:-live}

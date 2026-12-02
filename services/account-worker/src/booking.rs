@@ -263,6 +263,11 @@ pub(crate) async fn sync_shared(
     for correction in &corrections {
         book_correction(ctx, tenant, account, env, None, correction).await?;
     }
+    // Every booking pass, the per-run sync and the reconcile sweep alike, re-checks the calibrations
+    // this account's runs used: a run closed by the sweep is judged on this pass, not the next one.
+    if let Err(e) = crate::calibration_monitor::after_booking(&ctx.pool, tenant, account).await {
+        tracing::warn!(error = %e, "calibration monitor");
+    }
     Ok(())
 }
 
@@ -347,7 +352,8 @@ pub(crate) async fn sync_fills(
 ) -> anyhow::Result<()> {
     if ctx.cfg.gateway != GatewayKind::Simulator {
         // One broker account serves every run: route each fill to its owner.
-        return sync_shared(ctx, tenant, run.account_id, run.environment, adapter).await;
+        sync_shared(ctx, tenant, run.account_id, run.environment, adapter).await?;
+        return Ok(());
     }
     let mut cursor = None;
     let mut corrections = Vec::new();

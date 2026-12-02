@@ -49,6 +49,7 @@ execution = { path = "crates/execution" }
 brokers = { path = "crates/brokers" }
 ledger = { path = "crates/ledger" }
 sim = { path = "crates/sim" }
+calibration = { path = "crates/calibration" }
 storage = { path = "crates/storage" }
 desk-api = { path = "services/desk-api" }
 account-worker = { path = "services/account-worker" }

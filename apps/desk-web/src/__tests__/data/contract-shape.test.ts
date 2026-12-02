@@ -245,6 +245,14 @@ async function scenario(mock: Mock) {
     await post('approveStrategyVersion', path, { confirm: 'APPROVE ' + v.strategy_version_id, content_digest: v.content_digest, note: 'drift test' });
     await post('withdrawStrategyVersion', path, { reason: 'drift test' });
   }
+  // market calibration (P0 stub handlers: an empty list, every id unknown; package F replaces them)
+  {
+    const none = '00000000-0000-4000-8000-000000000001';
+    await get('listCalibrations', {}, { symbol: 'AAPL' });
+    await get('getCalibration', { calibrationId: none }, undefined);
+    await post('approveCalibration', { calibrationId: none }, { confirm: 'APPROVE CALIBRATION cal-00000000', digest: 'sha256:' + '0'.repeat(64) }, { status: 404 });
+    await post('revokeCalibration', { calibrationId: none }, {}, { status: 404 });
+  }
   // round 1: a Market run (the paper book's own Alpaca connection), its snapshot, and the requote of an expired decision
   {
     const w = mock.world!;

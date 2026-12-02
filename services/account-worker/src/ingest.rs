@@ -379,6 +379,12 @@ pub async fn run(
                 for (feed, error) in &report.failures {
                     tracing::warn!(feed = feed.as_str(), %error, "market data poll failed");
                 }
+                if report.bars > 0 {
+                    // Deterministic Market scan (inert unless DESK_MARKET_SCAN is set).
+                    if let Err(e) = crate::market_scan::after_poll(&pool, &cfg, now).await {
+                        tracing::warn!(error = %e, "market scan");
+                    }
+                }
                 if let Some(ms) = report.throttle_ms {
                     wait = wait.max(std::time::Duration::from_millis(ms.min(MAX_THROTTLE_MS)));
                 }

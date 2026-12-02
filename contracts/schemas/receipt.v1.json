@@ -41,6 +41,8 @@
     "llm_direct": { "$ref": "#/$defs/Money2" },
     "llm_allocated": { "$ref": "#/$defs/Money2" },
     "other_allocated": { "$ref": "#/$defs/Money2" },
+    "calibration": { "type": "object", "required": ["label", "digest"], "additionalProperties": false, "description": "Market calibration the run was scored from (design 11.6). Omitted when the run used none, so fixture receipts are unchanged.",
+      "properties": { "label": { "type": "string" }, "digest": { "type": "string" } } },
     "allocation_note": { "type": "string", "description": "FIX-MKT2: on a Market run's receipt, in place of llm_allocated and other_allocated (no allocation pools exist outside fixture sessions)." },
     "average_entry_price": { "$ref": "#/$defs/Money2" },
     "policy_revision": { "type": "integer" },

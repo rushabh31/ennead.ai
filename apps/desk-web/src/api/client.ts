@@ -167,6 +167,11 @@ export const routes: Record<OperationId, readonly [Method, string, true?]> = {
   listStrategyApprovals: ['GET', '/v1/strategy-approvals'],
   approveStrategyVersion: ['POST', '/v1/strategy-versions/{strategyVersionId}/approve', true],
   withdrawStrategyVersion: ['POST', '/v1/strategy-versions/{strategyVersionId}/withdraw', true],
+  // market calibration (P0 registration; the Calibrations section of the Strategy library uses them)
+  listCalibrations: ['GET', '/v1/calibrations'],
+  getCalibration: ['GET', '/v1/calibrations/{calibrationId}'],
+  approveCalibration: ['POST', '/v1/calibrations/{calibrationId}/approve', true],
+  revokeCalibration: ['POST', '/v1/calibrations/{calibrationId}/revoke', true],
   // v2 reads (contract): what needs the person, a run's evidence, a decision's plan options
   getAttention: ['GET', '/v1/accounts/{accountId}/attention'],
   getRunEvidence: ['GET', '/v1/runs/{runId}/evidence'],
@@ -522,6 +527,15 @@ export const apiX = {
     call('approveStrategyVersion', { strategyVersionId }, body, opts),
   withdrawStrategyVersion: (strategyVersionId: string, reason: string, opts?: Opts) =>
     call('withdrawStrategyVersion', { strategyVersionId }, { reason }, opts),
+  /** stored calibrations, newest first; the filter feeds the strategy card dialog */
+  listCalibrations: (query: { symbol?: string; strategy_version_id?: string; status?: string } = {}, opts?: Opts) =>
+    call('listCalibrations', query, undefined, opts),
+  getCalibration: (calibrationId: string, opts?: Opts) => call('getCalibration', { calibrationId }, undefined, opts),
+  /** `confirm` is exactly the calibration's `approve_phrase`; `digest` is the one the user reviewed (409 otherwise) */
+  approveCalibration: (calibrationId: string, body: Body<'approveCalibration'>, opts?: Opts) =>
+    call('approveCalibration', { calibrationId }, body, opts),
+  revokeCalibration: (calibrationId: string, note?: string, opts?: Opts) =>
+    call('revokeCalibration', { calibrationId }, note ? { note } : {}, opts),
 
   /** the server checks `confirm` is exactly "GO LIVE" */
   unlockLiveAccess: (confirm: 'GO LIVE' = 'GO LIVE', opts?: Opts) => call('unlockLiveAccess', {}, { confirm }, opts),

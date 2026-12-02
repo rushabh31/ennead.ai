@@ -37,7 +37,7 @@ All runtime configuration is environment variables and files. Secrets are never 
 |---|---|---|
 | `DESK_LISTEN` | `127.0.0.1:8080` | Listen address. The `--listen` flag also sets it; Compose uses `0.0.0.0:8080` inside the container |
 | `DESK_MODE` | `paper` | Environment: `paper` or `live`. Leave at `paper`; live is additionally gated by the flag below |
-| `DESK_WEB_DIR` | unset | Directory of built UI files served as the fallback. Unset: the API serves no UI (use `pnpm dev`) |
+| `DESK_WEB_DIR` | unset | Directory of built UI files served as the fallback. Unset: the API serves no UI (use `pnpm dev`). It serves whatever is in the folder: run `pnpm build` in `apps/desk-web` first, since nothing rebuilds `dist/` for you |
 | `DESK_FIXTURES_DIR` | `fixtures` | Fixture sessions |
 | `DESK_STRATEGIES_DIR` | `strategies` | Strategy manifests |
 | `DESK_SERVICE_TOKEN_FILE` | unset | Bearer token for `/internal/v1`. Unset or empty: every service call is rejected |
@@ -47,6 +47,8 @@ All runtime configuration is environment variables and files. Secrets are never 
 | `DESK_ALPACA_CHECK` | unset | `worker` makes the API delegate Alpaca key checks to the worker (set by `compose.paper-broker.yaml`) |
 | `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE` | unset | Alpaca paper key files the API may verify. Both must be set; files lying at a default path are never sent anywhere |
 | `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE` | unset | Alpaca live key files, read once at GO LIVE. Both must be set |
+
+To see the current UI without a backend, run `VITE_MOCK=1 pnpm dev` in `apps/desk-web`. A fresh desk opens in *Review every proposal*; switch the mandate to *Automatic execution* to see the autonomous Desk panel. Before starting the API, check that no earlier `deskctl serve` still holds the port (`lsof -nP -iTCP:8080 -sTCP:LISTEN`): a stale API answers in place of the new one and rejects the new research worker's service token.
 
 ## Account worker (`deskctl worker`, `services/account-worker/src/lib.rs`)
 

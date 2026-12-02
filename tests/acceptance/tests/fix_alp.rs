@@ -1,15 +1,13 @@
 //! Fix batch ALP, CA-06 (gate C, ch.14 game day): Alpaca paper end to end against the offline
 //! mock. A baseline fixture run is approved through the API on an Alpaca-connected paper account;
 //! the account worker trades `SYN:KITE` as the mapped venue symbol.
-#[path = "../../../crates/brokers/tests/support/mod.rs"]
-mod mock;
 
 mod common;
 
 use account_worker::WorkerConfig;
 use common::*;
 use domain::enums::GatewayKind;
-use mock::alpaca::MockAlpaca;
+use brokers::testkit::alpaca::MockAlpaca;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};

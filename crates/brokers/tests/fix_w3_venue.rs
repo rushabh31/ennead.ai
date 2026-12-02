@@ -1,6 +1,7 @@
 //! W3-VENUE: what the adapter reports after a restart (R-A 2), the paper account's short-sale
 //! setting as it changes (R-A 10), a fee activity's own time, and quote condition codes (R-E 9).
 //! All against local mocks; nothing here touches a real host.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::alpaca::AlpacaPaperAdapter;

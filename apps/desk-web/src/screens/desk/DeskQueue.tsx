@@ -9,6 +9,7 @@ import { toast } from '../../shell/toast';
 import { useUi } from '../../room/uiState';
 import { useActions } from '../../state/actions';
 import { useStore } from '../../state/store';
+import { useLiveHealth } from '../admin/data';
 import { moneyStr, smoney } from '../../ui/format';
 import { AGlyph, Btn, Empty, Icon, LinkTo, Notice } from '../../ui/primitives';
 import { openFlatten } from '../book/FlattenDialog';
@@ -122,6 +123,7 @@ export function QueueItemBody({ item, onChanged }: { item: DeskItem; onChanged?:
 /** Mock all-clear card: three branches (in play, closed and reconciled, quiet). */
 export function AllClear() {
   const { runs, orders, summary, liveAccess, mode: env } = useStore();
+  const liveHealth = useLiveHealth(env === 'live');
   const active: Run | undefined = (runs ?? []).find((r) => ACTIVE.includes(r.status));
   const symbol = useRunSymbol(active?.run_id) ?? '';
   const held = active ? (orders?.items.find((o) => o.run_id === active.run_id)?.shares_held ?? active.shares_held ?? 0) : 0;
@@ -147,7 +149,7 @@ export function AllClear() {
         {active ? (
           <Btn label="Watch the trade" action="openRun" style_="primary" arg={active.display_id} onClick={() => openRun(active.run_id)} />
         ) : (
-          <Btn label="Start a research run" action="newRun" style_="primary" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready)} />
+          <Btn label="Start a research run" action="newRun" style_="primary" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready, liveHealth?.live?.mode === 'exits_only')} />
         )}
         <LinkTo label="Open Agent Room" route="room" />
       </div>

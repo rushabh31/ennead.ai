@@ -212,3 +212,99 @@ pub async fn verify(
     })
     .await
 }
+
+/// Lease time a send needs beyond its deadline (design M4: send only with at least the command
+/// deadline plus this much lease left; otherwise the send waits for the next renew).
+pub const SEND_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `worker_id`'s lease at `epoch` has left, read against the database clock. `Fenced`
+/// when the epoch or owner no longer match (or there is no lease). An expired lease that still
+/// carries the right epoch and owner has nothing left (zero). A read error propagates: the caller
+/// treats an error as no lease left and waits (fail closed).
+pub async fn remaining(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    env: Environment,
+    epoch: i64,
+    worker_id: &str,
+) -> Result<std::time::Duration, StorageError> {
+    let mut tx = tx::scoped_read(pool, tenant).await?;
+    let row: Option<(i64, String, f64, i64)> = sqlx::query_as(
+        "SELECT l.writer_epoch, l.owner_id,
+                EXTRACT(EPOCH FROM (l.lease_expires_at - clock_timestamp()))::float8,
+                a.writer_epoch
+           FROM desk.account_writer_lease l
+           JOIN desk.account a USING (tenant_id, account_id, environment)
+          WHERE l.tenant_id = desk.current_tenant() AND l.account_id = $1
+            AND l.environment = $2::desk.environment",
+    )
+    .bind(account.as_uuid())
+    .bind(env.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    match row {
+        Some((lease_epoch, owner, secs, account_epoch))
+            if lease_epoch == epoch && account_epoch == epoch && owner == worker_id =>
+        {
+            Ok(std::time::Duration::from_secs_f64(secs.max(0.0)))
+        }
+        _ => Err(StorageError::Fenced),
+    }
+}
+
+/// Whether a lease with `remaining` left may carry a send whose command deadline is `deadline`
+/// (design M4): at least the deadline plus [`SEND_MARGIN`]. Otherwise the send waits for the next
+/// renew, entries and exits alike.
+pub fn long_enough(remaining: std::time::Duration, deadline: std::time::Duration) -> bool {
+    remaining >= deadline + SEND_MARGIN
+}
+
+/// The live account's writer-lease expiry, `None` when no worker ever held one (desk-api health).
+pub async fn live_expiry(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT lease_expires_at FROM desk.account_writer_lease
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND environment = 'live'",
+    )
+    .bind(account.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// One live writer lease as the live worker's healthcheck reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveLease {
+    pub owner: String,
+    /// Unexpired against the database clock.
+    pub held: bool,
+    /// The account has a position episode that is not closed.
+    pub exposed: bool,
+}
+
+/// Every live writer lease of the tenant, judged against the database clock.
+pub async fn live_leases(pool: &PgPool, tenant: TenantId) -> Result<Vec<LiveLease>, StorageError> {
+    let mut tx = tx::scoped_read(pool, tenant).await?;
+    let rows: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT l.owner_id, l.lease_expires_at > clock_timestamp(),
+                EXISTS (SELECT 1 FROM desk.position_episode e
+                         WHERE e.tenant_id = l.tenant_id AND e.account_id = l.account_id
+                           AND e.environment = 'live' AND e.state <> 'closed')
+           FROM desk.account_writer_lease l
+          WHERE l.tenant_id = desk.current_tenant() AND l.environment = 'live'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, held, exposed)| LiveLease {
+            owner,
+            held,
+            exposed,
+        })
+        .collect())
+}

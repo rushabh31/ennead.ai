@@ -291,10 +291,48 @@ pub fn checks(report: &Value) -> Vec<Check> {
     out
 }
 
+/// The report's rows plus the live worker, venue break, build and baseline rows. The baseline
+/// comes from `GET /v1/live-access`; a read that fails leaves it unknown, which is not healthy
+/// once live access is ready.
+async fn doctor_rows(api: &Api) -> anyhow::Result<Vec<Check>> {
+    let report = api.get("/v1/admin/health-report").await?;
+    let access = api.get("/v1/live-access").await.ok();
+    let mut rows = checks(&report);
+    rows.extend(crate::live::worker_rows(&report));
+    rows.push(crate::live::baseline_row(&report, access.as_ref()));
+    Ok(rows)
+}
+
+/// `deskctl worker-health`: true when the live worker, venue break and build rows are healthy.
+pub async fn worker_health(api: &Api) -> anyhow::Result<bool> {
+    let report = api.get("/v1/admin/health-report").await?;
+    Ok(crate::live::worker_health(&report))
+}
+
+/// `deskctl live revoke`: revokes live authority through the existing endpoint. There is no
+/// unlock command: only a person types GO LIVE in the app.
+pub async fn revoke_live(api: &Api, reason: &str) -> anyhow::Result<()> {
+    let view = api
+        .post("/v1/live-access/revoke", &json!({"reason": reason}), None)
+        .await?;
+    println!(
+        "live authority revoked: unlocked {}, live ready {}, revoked at {}",
+        view["unlocked"],
+        view["live_ready"],
+        view["revoked_at"].as_str().unwrap_or("unknown")
+    );
+    eprintln!(
+        "Revoke cancels entries not yet filled and keeps stops and exits routing. It does not sell \
+         positions. To stop everything: turn the flag off, then stop the live worker (see \
+         docs/runbooks/live.md)."
+    );
+    Ok(())
+}
+
 pub async fn doctor(api: &Api) -> anyhow::Result<bool> {
     let deadline = Instant::now() + DOCTOR_WAIT;
     let rows = loop {
-        let rows = checks(&api.get("/v1/admin/health-report").await?);
+        let rows = doctor_rows(api).await?;
         if rows.iter().all(|c| c.healthy) || Instant::now() >= deadline {
             break rows;
         }
@@ -790,7 +828,7 @@ fn live_skipped_notice(account: &str) -> String {
     format!(
         "live account {account} was skipped: its broker egress stays disabled, so no live \
          order leaves, exits and stops included. After a restore, compare the books with the \
-         broker (`deskctl live-check` when available, or the broker's own statement), then enable \
+         broker (`deskctl live-check`, or the broker's own statement), then enable \
          risk-reducing exits yourself: POST /v1/admin/accounts/{account}/reconcile, then \
          POST /v1/admin/accounts/{account}/egress with {{\"enable\": true, \"disposition\": \
          \"<what you compared>\"}} (needs admin:operate). New live entries need GO LIVE again."
@@ -904,7 +942,27 @@ pub async fn market_status(api: &Api, connection: Option<String>) -> anyhow::Res
 
 // ---- breaks ---------------------------------------------------------------
 
-/// The breaks of `account`, or of every paper account.
+/// The breaks of `account`, or of every paper account and the live account(s). A live account
+/// list that cannot be read is warned about, never silently dropped.
+async fn break_accounts(api: &Api) -> anyhow::Result<Vec<String>> {
+    let mut accounts = api.paper_accounts().await?;
+    match api.live_accounts().await {
+        Ok(live) => {
+            for account in live {
+                if !accounts.contains(&account) {
+                    accounts.push(account);
+                }
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: the live accounts could not be read ({error}): the breaks below do not \
+             include the live account. Check it yourself."
+        ),
+    }
+    Ok(accounts)
+}
+
+/// The breaks of `account`, or of every paper account and the live account.
 async fn account_breaks(
     api: &Api,
     account: Option<String>,
@@ -912,7 +970,7 @@ async fn account_breaks(
 ) -> anyhow::Result<Vec<Value>> {
     let accounts = match account {
         Some(account) => vec![account],
-        None => api.paper_accounts().await?,
+        None => break_accounts(api).await?,
     };
     let mut items = Vec::new();
     for account in accounts {

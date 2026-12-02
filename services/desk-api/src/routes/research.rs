@@ -125,8 +125,9 @@ async fn start_run(
 }
 
 /// startRun with `run_source = market` (BE-MARKET): scored through the app's scoring source. In
-/// production that is `NoCalibration`, so the run abstains with `NO_MODEL_SUPPORT`; a qualifying
-/// pair (test calibration only) gets a server-built proposal that goes through every gate.
+/// production that is `StoredOrNone`: the run scores from the tenant's usable stored calibrations
+/// and, with none, abstains with `NO_MODEL_SUPPORT`; a qualifying pair gets a server-built proposal
+/// that goes through every gate.
 async fn start_market_run(
     state: &AppState,
     principal: &Principal,

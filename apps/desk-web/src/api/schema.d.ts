@@ -997,6 +997,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/calibrations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * @description Stored market calibrations of this workspace, newest first (scope research:read, user session only: the
+         *     service token is 401, and nothing calibration-related exists under /internal). status is derived at read time
+         *     from the calibration's latest event and the clock, never stored. A calibration is evidence from past data; it
+         *     does not promise a profit. Alpaca live and Alpaca data have never been exercised against the real service.
+         */
+        get: operations["listCalibrations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/calibrations/{calibrationId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description One calibration of this workspace (scope research:read, user session only). 404 NOT_FOUND for an unknown id or another workspace's. */
+        get: operations["getCalibration"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/calibrations/{calibrationId}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description A person approves the calibration for live entries (scope live:unlock, user session only: the service token is
+         *     401, and nothing approval-related exists under /internal). confirm must be exactly 'APPROVE CALIBRATION <label>'
+         *     and digest (the digest the person reviewed) is required: 422 VALIDATION otherwise. 404 NOT_FOUND for an unknown
+         *     id. 409 CONFLICT with reason one of not_draft (status is not draft), digest_mismatch (digest is not the stored
+         *     digest), family_grown (more lineages hold a selection-passed, unexpired calibration for the same data_to than
+         *     the family_size this calibration was corrected for; recalibrate) or paper_record (fewer closed paper trades of this calibration than paper_trades_required, a failing
+         *     verdict over them, or a calibration of the same symbol and strategy version suspended in the last 45 days).
+         *     An approval does not carry over to a later calibration. Same Idempotency-Key + body returns the original
+         *     response; another body is 409 IDEMPOTENCY_CONFLICT. Approval never unlocks live, never changes limits or
+         *     authority and never sends an order; every live condition still applies at submission, T1 and send. Activity
+         *     'Calibration cal-... approved for live entries' (kind Live).
+         */
+        post: operations["approveCalibration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/calibrations/{calibrationId}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Revokes the calibration (scope live:unlock or risk:pause, user session only; no phrase, stopping is always
+         *     easy). Revoking an already revoked calibration records nothing new. A pending decision that pinned it is
+         *     refused at T1; open positions, stops, targets, time stops and flatten are not touched. Not held back by the
+         *     rate limit (it only narrows). Same Idempotency-Key + body returns the original response. Activity
+         *     'Calibration cal-... revoked' (kind Live).
+         */
+        post: operations["revokeCalibration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/evaluations": {
         parameters: {
             query?: never;
@@ -1576,6 +1667,10 @@ export interface paths {
          *     GET /v2/account/configurations does not report no_shorting=true (R1-11: message 'Turn off shorting on the
          *     Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens
          *     a short.'); a failed or unreadable configuration read refuses too.
+         *     The same broker read also lists the live account's positions (GET /v2/positions); a failed or unreadable positions
+         *     read refuses with 409 CONFLICT (test-vectors/live-access.json#readiness.messages.baseline_unreadable). A successful
+         *     unlock writes exactly one desk.live_baseline row (cash and every position) in the unlock transaction; a replay
+         *     writes none. No refusal message or error detail ever carries key material.
          */
         post: operations["unlockLiveAccess"];
         delete?: never;
@@ -2229,7 +2324,7 @@ export interface components {
             /** @description Effective Target 2; null when the policy has none. */
             final_target: null | components["schemas"]["Decimal"];
         };
-        /** @description FIX-MKT2. Present only on a Market run's snapshot (run_source = market); a fixture run's snapshot never carries it. For a Market run `bars` holds bars 0..clock.bar only (one per minute since the open, a minute without a stored venue bar repeating the previous close) and every per-bar series has that length; `role_states[].one_line` comes from the run's own events and `usage_source` is 'No model call' for a role that made none; `live_authority` is live access readiness at read time for a live Market run. */
+        /** @description FIX-MKT2. Present only on a Market run's snapshot (run_source = market); a fixture run's snapshot never carries it. For a Market run `bars` holds bars 0..clock.bar only (one per minute since the open, a minute without a stored venue bar repeating the previous close) and every per-bar series has that length; `role_states[].one_line` comes from the run's own events and `usage_source` is 'No model call' for a role that made none; `live_authority` is live access readiness at read time for a live Market run. When the run scored from stored calibrations, the frozen run snapshot (run.created) carries a `calibrations` array, one entry per scored version ({strategy_version, calibration_id, digest, label, status, sample_size, evaluation_from, evaluation_to, ev_net, lower_bound, es95, stress_ratio, stress_ok, capacity_ok}, money as strings) and `scoring_source` is the calibration label; with no stored calibration the key is absent. */
         MarketRunView: {
             symbol: string;
             /** Format: uuid */
@@ -2986,8 +3081,11 @@ export interface components {
             break_id: string;
             /** Format: uuid */
             account_id: string;
-            /** @enum {string} */
-            kind: "conflicting_execution" | "unknown_submission" | "cash_mismatch" | "position_mismatch" | "external_activity" | "uncovered_quantity" | "writer_conflict" | "schema_drift";
+            /**
+             * @description Live readiness kinds (migration 0031): venue_unreadable (critical), unprotected_position (critical, two-readings grace), live_baseline_drift (critical), foreign_holding (warning), live_exposure_flag_off (warning). Each blocks live entries only; stops and exits still route.
+             * @enum {string}
+             */
+            kind: "conflicting_execution" | "unknown_submission" | "cash_mismatch" | "position_mismatch" | "external_activity" | "uncovered_quantity" | "writer_conflict" | "schema_drift" | "venue_unreadable" | "unprotected_position" | "live_baseline_drift" | "foreign_holding" | "live_exposure_flag_off";
             /** @enum {string} */
             severity: "info" | "warning" | "critical";
             /** @enum {string} */
@@ -3045,6 +3143,106 @@ export interface components {
         };
         StrategyApprovalList: {
             items: components["schemas"]["StrategyApproval"][];
+        };
+        /**
+         * @description Derived at read time, never stored (first match wins in this order of the design's table 6.3).
+         * @enum {string}
+         */
+        CalibrationStatus: "draft" | "approved" | "expired" | "revoked" | "suspended" | "superseded" | "stale_manifest" | "unsupported";
+        CalibrationApproveInput: {
+            /** @description Exactly the calibration's approve_phrase. */
+            confirm: string;
+            /** @description Required: the digest the person reviewed. 409 digest_mismatch when it is not the stored digest. */
+            digest: components["schemas"]["Digest"];
+            note?: string;
+        };
+        CalibrationRevokeInput: {
+            note?: string;
+        };
+        CalibrationApproval: {
+            actor_name: string | null;
+            occurred_at: components["schemas"]["Timestamp"];
+            note: string | null;
+        };
+        CalibrationSuspension: {
+            /** @enum {string} */
+            reason_code: "loss_streak" | "below_lower_bound" | "drawdown";
+            /** @description The figures that tripped the monitor (decimal strings */
+            detail: {
+                [key: string]: unknown;
+            };
+            occurred_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Money and statistics are decimal strings, never numbers. score_bp is computed by the server with
+         *     strategy::score_pair's formula for display; the browser does no arithmetic. paper_trades_required comes from
+         *     DESK_CALIBRATION_PAPER_TRADES (default 10, floor 10: a lower value reads as 10). A calibration is evidence from past data and does not
+         *     promise a profit; it only supplies a score: every live condition still applies and fails closed.
+         */
+        Calibration: {
+            /** Format: uuid */
+            calibration_id: string;
+            label: string;
+            digest: components["schemas"]["Digest"];
+            symbol: string;
+            strategy_version_id: components["schemas"]["StrategyVersionId"];
+            manifest_digest: components["schemas"]["Digest"];
+            /** @example calib@1 */
+            method_version: string;
+            /** @enum {string} */
+            feed: "iex" | "sip";
+            universe_size: number;
+            seed: number;
+            /** @description The job ran with a seed other than the default 42. */
+            seed_overridden: boolean;
+            /** Format: date */
+            data_from: string;
+            /** Format: date */
+            data_to: string;
+            /** Format: date */
+            selection_from: string;
+            /** Format: date */
+            selection_to: string;
+            /** Format: date */
+            evaluation_from: string;
+            /** Format: date */
+            evaluation_to: string;
+            data_digest: components["schemas"]["Digest"];
+            family_size: number;
+            signals: number;
+            unfilled: number;
+            selection_trades: number;
+            /** @description Trades of the evaluation window. */
+            sample_size: number;
+            trade_sessions: number;
+            ev_net: null | components["schemas"]["Decimal"];
+            lower_bound: null | components["schemas"]["Decimal"];
+            es95: null | components["schemas"]["Decimal"];
+            stdev: null | components["schemas"]["Decimal"];
+            stress_ratio: null | components["schemas"]["Decimal"];
+            /** @description Server-computed display score in basis points; null when there is no model support. */
+            score_bp: null | components["schemas"]["Decimal"];
+            lambda: components["schemas"]["Decimal"];
+            reserved_capital: components["schemas"]["Decimal"];
+            model_support: boolean;
+            support_reasons: string[];
+            capacity_ok: boolean;
+            status: components["schemas"]["CalibrationStatus"];
+            valid_until: components["schemas"]["Timestamp"];
+            created_at: components["schemas"]["Timestamp"];
+            /** @description The approve_live event when it is the latest event. */
+            approval: null | components["schemas"]["CalibrationApproval"];
+            /** @description The suspend event when it is the latest event. */
+            suspension: null | components["schemas"]["CalibrationSuspension"];
+            /** @description Closed paper trades of this calibration. */
+            paper_trades: number;
+            live_trades: number;
+            paper_trades_required: number;
+            approve_phrase: string;
+        };
+        CalibrationList: {
+            /** @description Newest first. */
+            items: components["schemas"]["Calibration"][];
         };
         ReasonInput: {
             reason: string;
@@ -3173,9 +3371,29 @@ export interface components {
                 blocked_reason?: string | null;
                 authority_expires_at?: string | null;
                 revoked_at?: string | null;
+                /** @description The live account's writer lease is held and unexpired at wall-clock now. Omitted when the lease cannot be read. */
                 worker_healthy?: boolean;
-                venue_break?: Record<string, never> | null;
-                /** @enum {string} */
+                /** @description Wall-clock end of the live account's writer lease; null when no worker has held one. Omitted when it cannot be read. */
+                worker_lease_expires_at?: null | components["schemas"]["Timestamp"];
+                /** @description The newest open critical venue break of the live account (venue_unreadable, unprotected_position, live_baseline_drift, or the existing live_venue external_activity break); null when none is open. Omitted when breaks cannot be read. While non-null, new live entries are refused and stops and exits still route. */
+                venue_break?: null | {
+                    /**
+                     * @example venue_unreadable
+                     * @example unprotected_position
+                     * @example live_baseline_drift
+                     * @example external_activity
+                     */
+                    kind: string;
+                    opened_at: components["schemas"]["Timestamp"];
+                    /** @description Short reason for an operator; never key material. */
+                    detail: string;
+                };
+                /** @description The live account holds a position or a working order (the input of mode). Omitted when it cannot be read. */
+                live_exposure?: boolean;
+                /**
+                 * @description testkit only in a build compiled with the testkit feature (decision D1), which may route the live arm to a loopback stub; a release build never can.
+                 * @enum {string}
+                 */
                 build?: "release" | "testkit";
             };
         };
@@ -3521,6 +3739,19 @@ export interface components {
             /** @description True when a live-access row with a broker choice, limits, authority or unlock exists, also after expiry: the UI keeps "Revoke live authority" enabled. Revoking is always accepted. */
             revocable?: boolean;
             revision: number;
+            baseline?: components["schemas"]["LiveBaselineSummary"];
+        };
+        /** @description Read-only summary of the newest desk.live_baseline row: what the live venue account held at GO LIVE (written in the unlock transaction from the broker reading). Absent until a GO LIVE recorded one. Never written through the API. */
+        LiveBaselineSummary: {
+            captured_at: components["schemas"]["Timestamp"];
+            /** @description Venue cash at GO LIVE (2 dp). */
+            cash: components["schemas"]["Decimal"];
+            position_count: number;
+            positions: {
+                /** @description Venue symbol exactly as the venue reported it. */
+                symbol: string;
+                qty: components["schemas"]["Decimal"];
+            }[];
         };
         LiveBrokerInput: {
             /** @enum {string} */
@@ -3840,6 +4071,11 @@ export interface components {
             llm_direct?: components["schemas"]["Money2"];
             llm_allocated?: components["schemas"]["Money2"];
             other_allocated?: components["schemas"]["Money2"];
+            /** @description Market calibration the run was scored from (design 11.6). Omitted when the run used none, so fixture receipts are unchanged. */
+            calibration?: {
+                label: string;
+                digest: string;
+            };
             /** @description FIX-MKT2: on a Market run's receipt, in place of llm_allocated and other_allocated (no allocation pools exist outside fixture sessions). */
             allocation_note?: string;
             average_entry_price?: components["schemas"]["Money2"];
@@ -3949,6 +4185,7 @@ export interface components {
         StrategyVersionId: components["schemas"]["StrategyVersionId"];
         ProfileId: string;
         ConnectionId: string;
+        CalibrationId: string;
         IdempotencyKey: string;
         IdempotencyKeyRequired: string;
         IfMatch: string;
@@ -5433,6 +5670,122 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StrategyApproval"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    listCalibrations: {
+        parameters: {
+            query?: {
+                symbol?: string;
+                strategy_version_id?: components["schemas"]["StrategyVersionId"];
+                status?: components["schemas"]["CalibrationStatus"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalibrationList"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+        };
+    };
+    getCalibration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                calibrationId: components["parameters"]["CalibrationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Calibration"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    approveCalibration: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["IdempotencyKeyRequired"];
+            };
+            path: {
+                calibrationId: components["parameters"]["CalibrationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CalibrationApproveInput"];
+            };
+        };
+        responses: {
+            /** @description Approved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Calibration"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    revokeCalibration: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["IdempotencyKeyRequired"];
+            };
+            path: {
+                calibrationId: components["parameters"]["CalibrationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CalibrationRevokeInput"];
+            };
+        };
+        responses: {
+            /** @description Revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Calibration"];
                 };
             };
             401: components["responses"]["Error"];

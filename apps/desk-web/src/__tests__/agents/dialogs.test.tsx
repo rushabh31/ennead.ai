@@ -21,7 +21,9 @@ describe('strategy card', () => {
     // deviation strategy-score-unscored: the card of a version whose tile shows "Observed score —" has no run note
     const tile = document.querySelectorAll('.tiles section')[i];
     const unscored = [...(tile?.querySelectorAll('.row') ?? [])].some((r) => r.children[0]?.textContent === 'Observed score' && r.children[1]?.textContent === '—');
-    sameMarkup(without(dialogHtml(), '#approvalForm'), ref.dialog().html, { unscored });
+    // deviation strategies-calibrations-section: the Calibrations section after the live approval form
+    expect(document.querySelector('#dialogBody section[aria-label="Calibrations"]')).not.toBeNull();
+    sameMarkup(without(dialogHtml(), '#approvalForm, section[aria-label="Calibrations"]'), ref.dialog().html, { unscored });
   });
 });
 

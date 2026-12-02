@@ -40,6 +40,7 @@ export default defineConfig({
     { name: 'desk-layout', testMatch: /31-desk\.spec\.ts/ },
     { name: 'plan', testMatch: /32-plan\.spec\.ts/ },
     { name: 'room', testMatch: /33-room\.spec\.ts/ },
+    { name: 'features', testMatch: /34-features\.spec\.ts/, timeout: 25_000, expect: { timeout: 4_000 } },
     { name: 'a11y-ref', testMatch: /40-a11y\.spec\.ts/, use: { target: 'ref' } },
     { name: 'a11y-app', testMatch: /40-a11y\.spec\.ts/, use: { target: 'app' }, timeout: 25_000, expect: { timeout: 4_000 } },
   ],

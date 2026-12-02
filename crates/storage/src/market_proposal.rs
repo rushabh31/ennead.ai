@@ -7,8 +7,9 @@
 //! fixture session or invents a number:
 //!
 //! - Selection: the pair the run's scoring source qualified at start (highest score, then the
-//!   version id), recorded in the snapshot by the server. With the production `NoCalibration`
-//!   source nothing qualifies and no proposal exists.
+//!   version id), recorded in the snapshot by the server. The production source is `StoredOrNone`:
+//!   the tenant's stored, usable calibrations score the run (pinned in the snapshot, re-checked
+//!   in T1); with none, nothing qualifies and no proposal exists.
 //! - Entry limit: the latest ask of the snapshot (a marketable limit; the manifests define no other
 //!   entry rule). An ask off the 2 dp grid is refused, never re-rounded.
 //! - Exits: `execution::resolve_exit_policy` at the intended limit price, first with one share to

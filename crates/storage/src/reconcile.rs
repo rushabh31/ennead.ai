@@ -389,6 +389,59 @@ pub struct SharedVenueReading {
     pub open_orders: Vec<String>,
 }
 
+/// What a point read, by client order id, said about one desk stop the listing did not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRead {
+    /// The venue still has the order working, or it is filled (the booking path handles that),
+    /// or its status is not known to be final: never written off.
+    Working,
+    /// The venue has no such order, or it ended without filling (canceled, expired, rejected).
+    Gone,
+}
+
+/// R4-B: what the worker learned beyond the listing, for the lost-stop write-off. The default
+/// (no checks) never writes a stop off: a missing fact fails closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VenueChecks {
+    /// The open-order listing left out no order it could not read (a schema-drift omission makes
+    /// it a failed reading for the write-off, not an absent order).
+    pub listing_complete: bool,
+    /// The point read of each desk stop the listing did not show, by client order id. A stop whose
+    /// read failed has no entry.
+    pub stops: BTreeMap<String, StopRead>,
+}
+
+/// R4-B: the client order ids of the live account's acknowledged protective stops that
+/// `open_orders` does not list: the ones the worker point-reads before reconcile may write them off.
+pub async fn missing_stops(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    open_orders: &[String],
+) -> Result<Vec<String>, StorageError> {
+    let open_orders = open_orders.to_vec();
+    tx::with_retry(pool, tenant, move |tx| {
+        let open_orders = open_orders.clone();
+        async move {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT client_order_id FROM desk.order_intent
+                  WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                    AND environment = 'live' AND kind = 'protective'
+                    AND state IN ('acknowledged','partially_filled')
+                    AND NOT (client_order_id = ANY($2))
+                  ORDER BY client_order_id",
+            )
+            .bind(account.as_uuid())
+            .bind(&open_orders)
+            .fetch_all(&mut **tx)
+            .await?;
+            Ok(ids)
+        }
+        .boxed()
+    })
+    .await
+}
+
 const SHARED_CASH_REF: &str = "venue:shared:cash";
 
 fn shared_position_ref(instrument: &str) -> String {
@@ -528,15 +581,49 @@ pub async fn compare_shared_venue_mapped(
     order_symbols: &[(String, String)],
     sent_under: &BTreeMap<String, String>,
 ) -> Result<bool, StorageError> {
+    compare_shared_venue_checked(
+        pool,
+        tenant,
+        account,
+        reading,
+        order_symbols,
+        sent_under,
+        &VenueChecks::default(),
+    )
+    .await
+}
+
+/// [`compare_shared_venue_mapped`] with what the worker point-read beyond the listing
+/// ([`VenueChecks`]); without it a live stop is never written off as lost.
+pub async fn compare_shared_venue_checked(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    reading: &SharedVenueReading,
+    order_symbols: &[(String, String)],
+    sent_under: &BTreeMap<String, String>,
+    checks: &VenueChecks,
+) -> Result<bool, StorageError> {
     let reading = reading.clone();
     let order_symbols = order_symbols.to_vec();
     let sent_under = sent_under.clone();
+    let checks = checks.clone();
     tx::with_retry(pool, tenant, move |tx| {
         let reading = reading.clone();
         let order_symbols = order_symbols.clone();
         let sent_under = sent_under.clone();
+        let checks = checks.clone();
         async move {
-            compare_shared_tx(tx, tenant, account, &reading, &order_symbols, &sent_under).await
+            compare_shared_tx(
+                tx,
+                tenant,
+                account,
+                &reading,
+                &order_symbols,
+                &sent_under,
+                &checks,
+            )
+            .await
         }
         .boxed()
     })
@@ -568,6 +655,7 @@ pub async fn compare_shared_venue_with(
                 &reading,
                 &order_symbols,
                 &BTreeMap::new(),
+                &VenueChecks::default(),
             )
             .await
         }
@@ -583,6 +671,7 @@ async fn compare_shared_tx(
     reading: &SharedVenueReading,
     order_symbols: &[(String, String)],
     sent_under: &BTreeMap<String, String>,
+    checks: &VenueChecks,
 ) -> Result<bool, StorageError> {
     let env: String = sqlx::query_scalar(
         "SELECT environment::text FROM desk.account
@@ -714,11 +803,27 @@ async fn compare_shared_tx(
         .collect();
     leftovers.sort();
     leftovers.dedup();
-    let pending = json!({
+    let mut pending = json!({
         "cash": cash_off.then(|| cash_diff.to_string()),
         "positions": position_diffs,
         "orders": leftovers,
     });
+    // Live readiness: unprotected shares and the GO LIVE baseline (live account only).
+    if env == Environment::Live {
+        pending["live"] = compare_live(
+            tx,
+            tenant,
+            account,
+            reading,
+            &held,
+            &venue_symbols,
+            &previous["live"],
+            checks,
+            tolerance,
+            now,
+        )
+        .await?;
+    }
     // Cash break.
     if cash_off && previous["cash"].is_string() {
         positions::open_break(
@@ -897,6 +1002,621 @@ async fn compare_shared_tx(
     .execute(&mut **tx)
     .await?;
     Ok(!cash_off && position_diffs.is_empty() && leftovers.is_empty())
+}
+
+/// The `details.ref` of the `live_baseline_drift` break.
+pub const DRIFT_REF: &str = "live_baseline:drift";
+
+fn foreign_ref(symbol: &str) -> String {
+    format!("live_baseline:foreign:{symbol}")
+}
+
+/// Live readiness, one reading of a live account (design M3, B1): returns the `live` part of the
+/// comparison's pending state, which the next reading reads back as `previous` (the two-readings
+/// grace: a difference that a fill or a stop placement can explain opens a break only when the
+/// previous reading saw the same difference).
+///
+/// - `unprotected_position` (critical): an open live position whose shares are not all covered by
+///   a protective order the venue lists as open plus the exits already working. Opened on the
+///   second reading in a row. Nothing is cancelled or sent here: exits and the supervisor's own
+///   stop placement carry on (entries are what the break blocks).
+/// - `live_baseline_drift` (critical): against the newest GO LIVE baseline, a baseline holding
+///   that the desk does not trade whose venue quantity moved, a holding of an instrument the desk
+///   trades that differs from baseline plus the books, a venue holding that is neither in the
+///   baseline nor an instrument the desk traded, or cash that moved while the desk booked no
+///   execution since GO LIVE. A disposition by a person of the tenant accepts what is drifting at
+///   that moment (the same difference does not reopen).
+/// - `foreign_holding` (warning): a baseline holding outside the desk's instruments that is still
+///   there. Blocks nothing.
+///
+/// A venue quantity is read in whole shares, so a difference under one share is no difference.
+#[allow(clippy::too_many_arguments)]
+async fn compare_live(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    reading: &SharedVenueReading,
+    held: &[(String, i64)],
+    venue_symbols: &BTreeMap<String, String>,
+    previous: &Value,
+    checks: &VenueChecks,
+    tolerance: Decimal,
+    now: DateTime<Utc>,
+) -> Result<Value, StorageError> {
+    use domain::live::break_kind;
+    let whole = |a: Decimal, b: Decimal| (a - b).abs() < Decimal::ONE;
+    // Unprotected shares.
+    let episodes: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT run_id, instrument_id, held_qty FROM desk.position_episode
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1
+            AND environment = 'live' AND state <> 'closed' AND held_qty > 0
+          ORDER BY run_id",
+    )
+    .bind(account.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut unprotected: Vec<String> = Vec::new();
+    let mut unprotected_detail = serde_json::Map::new();
+    for (run, instrument, qty) in &episodes {
+        let covered: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(leaves_qty), 0)::bigint FROM desk.order_intent
+              WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND kind = 'protective'
+                AND state IN ('acknowledged','partially_filled','replace_pending')
+                AND client_order_id = ANY($2)",
+        )
+        .bind(run)
+        .bind(&reading.open_orders)
+        .fetch_one(&mut **tx)
+        .await?;
+        let exiting: i64 = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(SUM(leaves_qty), 0)::bigint FROM desk.order_intent
+              WHERE tenant_id = desk.current_tenant() AND run_id = $1
+                AND kind IN ('exit','flatten') AND state IN {}",
+            positions::LIVE_STATES
+        ))
+        .bind(run)
+        .fetch_one(&mut **tx)
+        .await?;
+        if covered + exiting < *qty {
+            unprotected.push(run.to_string());
+            unprotected_detail.insert(
+                run.to_string(),
+                json!({ "instrument_id": instrument, "held_qty": qty,
+                        "stop_at_venue_qty": covered, "exit_working_qty": exiting }),
+            );
+        }
+    }
+    let seen_before: Vec<&str> = previous["unprotected"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    // R4-B: the stops of unprotected runs the venue's listing lacks and a point read found gone
+    // (not found, or ended without filling). A write-off needs the same stop gone on two
+    // readings in a row: this reading's set is kept in `pending` for the next.
+    let mut stop_missing: Vec<Uuid> = Vec::new();
+    for run in &unprotected {
+        if let Ok(run_id) = run.parse::<Uuid>() {
+            stop_missing.extend(gone_stops(tx, account, run_id, reading, checks).await?);
+        }
+    }
+    let stop_missing_before: Vec<Uuid> = previous["stop_missing"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str()?.parse::<Uuid>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let confirmed_lost: Vec<Uuid> = stop_missing
+        .iter()
+        .filter(|i| stop_missing_before.contains(i))
+        .copied()
+        .collect();
+    for run in &unprotected {
+        if seen_before.contains(&run.as_str()) {
+            let opened = positions::open_break(
+                tx,
+                tenant,
+                account,
+                Environment::Live,
+                break_kind::UNPROTECTED_POSITION,
+                break_kind::CRITICAL,
+                run,
+                json!({ "run_id": run, "position": unprotected_detail[run.as_str()],
+                        "problem": "A live position has no protective stop at the broker." }),
+            )
+            .await?;
+            if opened {
+                crate::alerts::append_tx(
+                    tx,
+                    &crate::alerts::NewAlert {
+                        account_id: account,
+                        kind: crate::alerts::kind::UNPROTECTED_SHARES,
+                        severity: crate::alerts::AlertSeverity::Critical,
+                        payload: json!({ "run_id": run, "position": unprotected_detail[run.as_str()] }),
+                    },
+                )
+                .await?;
+            }
+            // LS1-3: the break blocks entries; re-arming the protection is what ends it.
+            if let Ok(run_id) = run.parse::<Uuid>() {
+                rearm_lost_stops(
+                    tx,
+                    tenant,
+                    account,
+                    run_id,
+                    &reading.open_orders,
+                    &confirmed_lost,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+    let open_unprotected: Vec<String> = sqlx::query_scalar(
+        "SELECT details->>'ref' FROM desk.reconciliation_break
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND status = 'open'
+            AND kind = 'unprotected_position'",
+    )
+    .bind(account.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    for reference in open_unprotected {
+        if !unprotected.contains(&reference) {
+            positions::resolve_break(
+                tx,
+                account,
+                break_kind::UNPROTECTED_POSITION,
+                &reference,
+                "protection covers the position",
+            )
+            .await?;
+        }
+    }
+    // The GO LIVE baseline.
+    let mut drift = serde_json::Map::new();
+    if let Some(baseline) = crate::live_baseline::latest(tx, account).await? {
+        // An instrument with an open live position is the desk's even before its lots are read.
+        let desk_traded = |symbol: &str| {
+            held.iter()
+                .map(|(i, _)| i)
+                .chain(episodes.iter().map(|(_, i, _)| i))
+                .any(|i| venue_keys(venue_symbols, i).iter().any(|k| k == symbol))
+        };
+        let maps_to = |instrument: &str, symbol: &str| {
+            venue_keys(venue_symbols, instrument)
+                .iter()
+                .any(|k| k == symbol)
+        };
+        let venue_now = |symbol: &str| {
+            Decimal::from(
+                reading
+                    .positions
+                    .iter()
+                    .filter(|(k, _)| k == symbol)
+                    .map(|(_, q)| q)
+                    .sum::<i64>(),
+            )
+        };
+        let mut foreign_open: Vec<String> = Vec::new();
+        for position in &baseline.positions {
+            let symbol = position.symbol.as_str();
+            let now_qty = venue_now(symbol);
+            let desk_total: i64 = held
+                .iter()
+                .filter(|(i, _)| maps_to(i, symbol))
+                .map(|(_, q)| (*q).max(0))
+                .sum();
+            let traded = desk_traded(symbol);
+            if traded {
+                let expected = position.qty + Decimal::from(desk_total);
+                if !whole(now_qty, expected) {
+                    drift.insert(
+                        format!("pos:{symbol}"),
+                        json!(format!(
+                            "venue {now_qty}, baseline {} plus books {desk_total}",
+                            position.qty
+                        )),
+                    );
+                }
+            } else {
+                if !whole(now_qty, position.qty) {
+                    drift.insert(
+                        format!("foreign:{symbol}"),
+                        json!(format!("venue {now_qty}, baseline {}", position.qty)),
+                    );
+                }
+                if now_qty != Decimal::ZERO {
+                    foreign_open.push(foreign_ref(symbol));
+                    positions::open_break(
+                        tx,
+                        tenant,
+                        account,
+                        Environment::Live,
+                        break_kind::FOREIGN_HOLDING,
+                        break_kind::WARNING,
+                        &foreign_ref(symbol),
+                        json!({ "symbol": symbol, "baseline_qty": position.qty.to_string(),
+                                "venue_qty": now_qty.to_string(),
+                                "problem": "The live account holds shares outside the desk's instruments." }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        // LS1-1: a desk-traded instrument the baseline does not list held nothing at GO LIVE:
+        // the venue must show exactly the books (a missing baseline entry counts as 0), so
+        // "GO LIVE with no AAPL, books 5, venue 7" (or 3) is drift. This runs on the live
+        // reading itself, so the generic comparison's first-sight offset (which absorbs a
+        // difference into its own baseline) cannot hide it.
+        let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for instrument in held
+            .iter()
+            .map(|(i, _)| i)
+            .chain(episodes.iter().map(|(_, i, _)| i))
+        {
+            let keys = venue_keys(venue_symbols, instrument);
+            if baseline.positions.iter().any(|p| keys.contains(&p.symbol)) {
+                continue;
+            }
+            let symbol = venue_symbol(venue_symbols, instrument);
+            if !checked.insert(symbol.clone()) {
+                continue;
+            }
+            let now_qty = Decimal::from(
+                reading
+                    .positions
+                    .iter()
+                    .filter(|(k, _)| keys.contains(k))
+                    .map(|(_, q)| q)
+                    .sum::<i64>(),
+            );
+            let desk_total: i64 = held
+                .iter()
+                .filter(|(i, _)| {
+                    venue_keys(venue_symbols, i)
+                        .iter()
+                        .any(|k| keys.contains(k))
+                })
+                .map(|(_, q)| (*q).max(0))
+                .sum();
+            if !whole(now_qty, Decimal::from(desk_total)) {
+                drift.insert(
+                    format!("pos:{symbol}"),
+                    json!(format!(
+                        "venue {now_qty}, baseline 0 plus books {desk_total}"
+                    )),
+                );
+            }
+        }
+        for (symbol, qty) in &reading.positions {
+            let known =
+                baseline.positions.iter().any(|p| &p.symbol == symbol) || desk_traded(symbol);
+            if *qty != 0 && !known {
+                drift.insert(format!("unknown:{symbol}"), json!(format!("venue {qty}")));
+            }
+        }
+        let booked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM desk.execution
+              WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                AND (venue_time >= $2 OR received_at >= $2))",
+        )
+        .bind(account.as_uuid())
+        .bind(baseline.captured_at)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !booked && (reading.cash - baseline.cash).abs() > tolerance {
+            drift.insert(
+                "cash".into(),
+                json!(format!(
+                    "venue {}, baseline {}",
+                    reading.cash, baseline.cash
+                )),
+            );
+        }
+        // A foreign warning whose holding is gone resolves.
+        let open_foreign: Vec<String> = sqlx::query_scalar(
+            "SELECT details->>'ref' FROM desk.reconciliation_break
+              WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND status = 'open'
+                AND kind = 'foreign_holding'",
+        )
+        .bind(account.as_uuid())
+        .fetch_all(&mut **tx)
+        .await?;
+        for reference in open_foreign {
+            if !foreign_open.contains(&reference) {
+                positions::resolve_break(
+                    tx,
+                    account,
+                    break_kind::FOREIGN_HOLDING,
+                    &reference,
+                    "the holding is gone",
+                )
+                .await?;
+            }
+        }
+        // A person's disposition of a drift break accepts what is drifting now.
+        let mut accepted = previous["accepted"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let since = previous["accepted_at"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map_or(DateTime::<Utc>::UNIX_EPOCH, |at| at.with_timezone(&Utc));
+        let mut accepted_at = previous["accepted_at"].clone();
+        if accepted_since(
+            tx,
+            account,
+            break_kind::LIVE_BASELINE_DRIFT,
+            DRIFT_REF,
+            since,
+        )
+        .await?
+        {
+            accepted = previous["drift"].as_object().cloned().unwrap_or_default();
+            accepted_at = json!(now.to_rfc3339());
+        }
+        drift.retain(|k, v| accepted.get(k) != Some(v));
+        let confirmed: serde_json::Map<String, Value> = drift
+            .iter()
+            .filter(|(k, v)| previous["drift"].get(k.as_str()) == Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if confirmed.is_empty() {
+            positions::resolve_break(
+                tx,
+                account,
+                break_kind::LIVE_BASELINE_DRIFT,
+                DRIFT_REF,
+                "the live broker account matches its GO LIVE baseline",
+            )
+            .await?;
+        } else {
+            let opened = positions::open_break(
+                tx,
+                tenant,
+                account,
+                Environment::Live,
+                break_kind::LIVE_BASELINE_DRIFT,
+                break_kind::CRITICAL,
+                DRIFT_REF,
+                json!({ "items": confirmed, "baseline_at": baseline.captured_at,
+                        "problem": "The live broker account no longer matches what it held at GO LIVE." }),
+            )
+            .await?;
+            if opened {
+                tracing::error!(page = "operator", %account, items = ?confirmed,
+                    "live account drifted from its GO LIVE baseline");
+            }
+        }
+        return Ok(json!({ "unprotected": unprotected, "drift": drift,
+                          "accepted": accepted, "accepted_at": accepted_at,
+                          "stop_missing": stop_missing }));
+    }
+    Ok(json!({ "unprotected": unprotected, "stop_missing": stop_missing }))
+}
+
+/// LS1-3: how many acknowledged stops of one run the desk writes off as lost at the venue and
+/// replaces (the scale-out cap: a venue that never keeps a stop is not asked for ever).
+const MAX_STOP_REARMS: i64 = 3;
+
+/// The alert kind of a re-placed stop the venue refused, or of an exhausted re-arm budget.
+pub const REARM_REFUSED_ALERT: &str = "protection_rearm_refused";
+
+/// R4-B: the acknowledged stops of one run that this reading's listing lacks and that the worker's
+/// point read found gone at the venue (not found, or ended without filling). Empty unless the
+/// listing was complete: a listing that left out an order it could not read proves nothing.
+async fn gone_stops(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    run: Uuid,
+    reading: &SharedVenueReading,
+    checks: &VenueChecks,
+) -> Result<Vec<Uuid>, StorageError> {
+    if !checks.listing_complete {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT intent_id, client_order_id FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND run_id = $2
+            AND kind = 'protective' AND state IN ('acknowledged','partially_filled')
+            AND NOT (client_order_id = ANY($3))
+          ORDER BY created_at, intent_id",
+    )
+    .bind(account.as_uuid())
+    .bind(run)
+    .bind(&reading.open_orders)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(missing
+        .into_iter()
+        .filter(|(_, client)| checks.stops.get(client) == Some(&StopRead::Gone))
+        .map(|(intent, _)| intent)
+        .collect())
+}
+
+/// LS1-3: reconcile has seen, on two readings in a row, that a live run holds shares whose
+/// acknowledged protective stop the venue does not list as open. R4-B: the stop is written off
+/// only when a point read by client order id also found it gone (not found, canceled, expired or
+/// rejected) on two readings in a row, and only from a complete listing. The stop is written off as lost
+/// at the venue (`state = 'canceled'`, `native_status = 'lost_at_venue'`, a `protection.updated`
+/// trace event: nothing append-only is updated), so the supervisor's protect path places a fresh
+/// stop for the full held quantity, exactly as it does when a run has no live stop. Nothing
+/// blocks it: no cancel is sent first (a cancel of an order the venue does not know could only
+/// come back refused), and the venue refuses a second sell above the held quantity
+/// (`insufficient_qty`) if it does still hold the old stop; that refusal is not retried here, it
+/// writes one alert, and the critical break stays open (entries stay blocked) until a reading
+/// shows the position covered. At most [`MAX_STOP_REARMS`] stops of a run are written off.
+async fn rearm_lost_stops(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    run: Uuid,
+    open_orders: &[String],
+    confirmed_lost: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<(), StorageError> {
+    let lost: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT intent_id, client_order_id, leaves_qty FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND run_id = $2
+            AND kind = 'protective' AND state IN ('acknowledged','partially_filled')
+            AND NOT (client_order_id = ANY($3)) AND intent_id = ANY($4)
+          ORDER BY created_at, intent_id FOR UPDATE",
+    )
+    .bind(account.as_uuid())
+    .bind(run)
+    .bind(open_orders)
+    .bind(confirmed_lost)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut used: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND kind = 'protective'
+            AND native_status = 'lost_at_venue'",
+    )
+    .bind(run)
+    .fetch_one(&mut **tx)
+    .await?;
+    for (intent, client, leaves) in lost {
+        if used >= MAX_STOP_REARMS {
+            note_rearm(
+                tx,
+                tenant,
+                account,
+                run,
+                format!("protection.rearm_exhausted:{run}"),
+                "Stop re-placement stopped: the venue has lost this position's stop too often.",
+                json!({ "run_id": run, "attempts": used }),
+                now,
+                true,
+            )
+            .await?;
+            break;
+        }
+        let marked = sqlx::query(
+            "UPDATE desk.order_intent SET state = 'canceled', native_status = 'lost_at_venue',
+                    updated_at = now()
+              WHERE tenant_id = desk.current_tenant() AND intent_id = $1
+                AND state IN ('acknowledged','partially_filled')",
+        )
+        .bind(intent)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if marked == 0 {
+            continue;
+        }
+        used += 1;
+        sqlx::query(
+            "UPDATE desk.position_episode
+                SET confirmed_protective_qty = GREATEST(0, confirmed_protective_qty - $2)
+              WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND state <> 'closed'",
+        )
+        .bind(run)
+        .bind(leaves)
+        .execute(&mut **tx)
+        .await?;
+        note_rearm(
+            tx,
+            tenant,
+            account,
+            run,
+            format!("protection.lost:{intent}"),
+            "A protective stop the venue no longer lists was written off; a new one is placed.",
+            json!({ "run_id": run, "intent_id": intent, "client_order_id": client,
+                    "leaves_qty": leaves }),
+            now,
+            false,
+        )
+        .await?;
+    }
+    // The re-placed stop was refused for want of shares: the venue still holds the old one.
+    let refused: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT intent_id FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND run_id = $2
+            AND kind = 'protective' AND state = 'rejected'
+            AND native_status = 'insufficient_qty'
+          ORDER BY created_at, intent_id",
+    )
+    .bind(account.as_uuid())
+    .bind(run)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (intent,) in refused {
+        note_rearm(
+            tx,
+            tenant,
+            account,
+            run,
+            format!("protection.rearm_refused:{intent}"),
+            "The venue refused the re-placed stop for want of shares; the old stop may still work.",
+            json!({ "run_id": run, "intent_id": intent }),
+            now,
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// One append-only `protection.updated` trace event (idempotent on its key; a run that has no
+/// trace row, as in a bare test, simply has no event) and, when `alert`, one critical alert the
+/// first time.
+#[allow(clippy::too_many_arguments)]
+async fn note_rearm(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    run: Uuid,
+    key: String,
+    summary: &str,
+    payload: Value,
+    now: DateTime<Utc>,
+    alert: bool,
+) -> Result<(), StorageError> {
+    let appended = crate::trace::append(
+        tx,
+        tenant,
+        crate::trace::NewEvent {
+            run_id: domain::ids::RunId::from_uuid(run),
+            account_id: account,
+            environment: Environment::Live,
+            decision_id: None,
+            event_type: domain::events::EventType::ProtectionUpdated,
+            producer: "account.reconciler".into(),
+            producer_key: key,
+            occurred_at: now,
+            parent_event_ids: Vec::new(),
+            causation_id: None,
+            strategy_version: None,
+            evidence_refs: Vec::new(),
+            summary: summary.into(),
+            payload: payload.clone(),
+            display: None,
+            tape: false,
+        },
+    )
+    .await;
+    let first = match appended {
+        Ok(done) => !done.replayed,
+        // No trace row for this run: the alert (once per reading pass) is the record.
+        Err(StorageError::NotFound(_)) => true,
+        Err(e) => return Err(e),
+    };
+    if alert && first {
+        crate::alerts::append_tx(
+            tx,
+            &crate::alerts::NewAlert {
+                account_id: account,
+                kind: REARM_REFUSED_ALERT,
+                severity: crate::alerts::AlertSeverity::Critical,
+                payload,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// V-3 leftover: once the comparison has confirmed (an open `venue:shared:<instrument>` break)
@@ -1097,6 +1817,80 @@ pub async fn record_broker_read(
         .boxed()
     })
     .await
+}
+
+/// The `broker_cursor` stream of the venue's order-update socket (`trade_updates`).
+pub const TRADE_UPDATES_STREAM: &str = "trade_updates";
+
+/// M5: stamps `stream` of the account's Alpaca connection (of `gateway`) as read now: the worker
+/// calls it on every stream event and on a disconnect, so that [`stream_lags`] and the health
+/// report show the stream's own age, never masked by the reconcile cursor.
+pub async fn record_stream_event(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    gateway: GatewayKind,
+    stream: &str,
+) -> Result<(), StorageError> {
+    let broker = match gateway {
+        GatewayKind::Simulator => "simulator",
+        GatewayKind::AlpacaPaper | GatewayKind::AlpacaLive => "alpaca",
+        GatewayKind::RobinhoodMcp => "robinhood_mcp",
+    };
+    let stream = stream.to_owned();
+    tx::with_retry(pool, tenant, move |tx| {
+        let stream = stream.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO desk.broker_cursor (tenant_id, connection_id, stream, cursor_value)
+                 SELECT tenant_id, connection_id, $4, clock_timestamp()::text
+                   FROM desk.broker_connection
+                  WHERE tenant_id = $1 AND account_id = $2 AND broker = $3
+                    AND support_status <> 'withdrawn'
+                 ON CONFLICT (tenant_id, connection_id, stream) DO UPDATE
+                   SET cursor_value = excluded.cursor_value, updated_at = now()",
+            )
+            .bind(tenant.as_uuid())
+            .bind(account.as_uuid())
+            .bind(broker)
+            .bind(&stream)
+            .execute(&mut **tx)
+            .await?;
+            Ok(())
+        }
+        .boxed()
+    })
+    .await
+}
+
+/// Age in milliseconds of one broker stream of an account's connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLag {
+    pub stream: String,
+    pub lag_ms: i64,
+}
+
+/// M5: the age of every stream cursor of `account`'s connections (`reconcile`, `fills`,
+/// `trade_updates`, ...), newest reading per stream, oldest-lagging first.
+pub async fn stream_lags(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+) -> Result<Vec<StreamLag>, StorageError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT b.stream,
+                (EXTRACT(EPOCH FROM clock_timestamp() - max(b.updated_at)) * 1000)::bigint
+           FROM desk.broker_cursor b
+           JOIN desk.broker_connection c USING (tenant_id, connection_id)
+          WHERE c.tenant_id = desk.current_tenant() AND c.account_id = $1
+          GROUP BY b.stream ORDER BY 2 DESC, 1",
+    )
+    .bind(account.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(stream, lag_ms)| StreamLag { stream, lag_ms })
+        .collect())
 }
 
 /// The reference of the warning [`note_paper_shorting`] keeps. Not under `venue:shared:` or
@@ -1559,8 +2353,14 @@ pub async fn worker_status(tx: &mut Tx<'_>) -> Result<WorkerStatus, StorageError
              WHERE tenant_id = desk.current_tenant() AND NOT terminal)
            OR EXISTS (SELECT 1 FROM desk.position_episode
              WHERE tenant_id = desk.current_tenant() AND state <> 'closed'),
-           (SELECT (EXTRACT(EPOCH FROM clock_timestamp() - max(updated_at)) * 1000)::bigint
-              FROM desk.broker_cursor WHERE tenant_id = desk.current_tenant()),
+           -- M5: the order-update stream's own age when a worker keeps one (a fresh reconcile
+           -- cursor must not mask a dead stream); else the newest cursor of any stream.
+           COALESCE(
+             (SELECT (EXTRACT(EPOCH FROM clock_timestamp() - max(updated_at)) * 1000)::bigint
+                FROM desk.broker_cursor
+               WHERE tenant_id = desk.current_tenant() AND stream = 'trade_updates'),
+             (SELECT (EXTRACT(EPOCH FROM clock_timestamp() - max(updated_at)) * 1000)::bigint
+                FROM desk.broker_cursor WHERE tenant_id = desk.current_tenant())),
            EXISTS (SELECT 1 FROM desk.reconciliation_break
              WHERE tenant_id = desk.current_tenant() AND status = 'open'
                AND kind = 'schema_drift')",

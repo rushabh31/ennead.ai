@@ -1,5 +1,6 @@
 /** The five live-access steps (reference `golive()`, lines 1076-1086; `liveSubmit`, 1108-1115). */
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { copy } from '../../copy';
 import { toast } from '../../shell/toast';
 import { useStore } from '../../state/store';
 import { moneyStr, smoney } from '../../ui/format';
@@ -199,7 +200,12 @@ export function Stepper({ access, reload, locked = false }: { access: LiveAccess
     ],
     [
       'Unlock',
-      st[4] ? 'Live trading is unlocked. Revoke any time from Safety controls.' : 'The last step is yours alone. Agents cannot unlock live trading.',
+      st[4]
+        ? 'Live trading is unlocked. Revoke any time from Safety controls.' +
+          (access.baseline
+            ? ` ${copy.shell.goLiveBaseline}: ${moneyStr(access.baseline.cash)} cash · ${access.baseline.position_count} position${access.baseline.position_count === 1 ? '' : 's'}.`
+            : '')
+        : 'The last step is yours alone. Agents cannot unlock live trading.',
     ],
   ];
 

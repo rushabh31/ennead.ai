@@ -70,6 +70,7 @@ async fn unlock_live(owner: &PgPool, seed: &SeededTenant, venue_ref: &str) -> Da
     let reading = BrokerReading {
         broker_account_ref: venue_ref.into(),
         cash: dec("5000"),
+        positions: Vec::new(),
     };
     live_access::unlock(&api, tenant, user, "GO LIVE", reading, true, now)
         .await

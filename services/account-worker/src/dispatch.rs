@@ -1,11 +1,12 @@
 //! T2 gateway loop of one account.
-use crate::{booking, gateway, WorkerCtx};
+use crate::{booking, gateway, guards, obs, WorkerCtx};
 use brokers::{
     BrokerAdapter, CancelRequest, CommandOutcome, OrderLookup, ReplaceRequest, SimOrderRole,
 };
 use domain::enums::GatewayKind;
 use domain::ids::{AccountId, IntentId, TenantId};
 use domain::live::{LiveAction, RunSource};
+use domain::time::Clock as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use storage::clock::RunState;
@@ -105,12 +106,49 @@ async fn preflight(
             run_source,
             automatic,
         );
+        let is_entry = matches!(action, LiveAction::Entry { .. });
         // User decision D3: a worker without DESK_LIVE_TRADING runs exits-only. It never sends
         // a non-exit command, whatever the database would say.
-        let mut live = if !ctx.cfg.live_trading && matches!(action, LiveAction::Entry { .. }) {
+        let mut live = if !ctx.cfg.live_trading && is_entry {
             tracing::error!(intent = %claimed.intent_id,
                 "live entry refused: DESK_LIVE_TRADING is off (exits only)");
             Some("local:live_disabled")
+        } else {
+            None
+        };
+        // P3 guards of a live entry (never of an exit): the symbol reaches the venue under its
+        // own name, the venue was readable lately, and the venue clock says open. After the flag
+        // check, so that an exits-only worker makes no venue read, and before the gate, which
+        // stays last. Any read that fails refuses (fail closed).
+        if live.is_none() && is_entry {
+            if let Some(hold) =
+                guards::entry_hold(ctx, tenant, claimed.account_id, &claimed.request.symbol).await
+            {
+                tracing::error!(intent = %claimed.intent_id, account = %claimed.account_id,
+                    reason = %hold.reason(), "live entry held at send");
+                obs::inc(hold.counter());
+                live = Some(guards::HELD);
+            }
+        }
+        // Every live command, entry or exit, needs lease runway (deadline plus margin). It is
+        // bought by renewing the lease, never by refusing a stop; only a lease that cannot be
+        // renewed makes the command wait. A fenced writer propagates.
+        if live.is_none() {
+            let runway = guards::ensure_runway(
+                ctx,
+                tenant,
+                claimed.account_id,
+                domain::enums::Environment::Live,
+                claimed.writer_epoch,
+                is_entry,
+            )
+            .await?;
+            if !runway {
+                live = Some("local:lease_runway");
+            }
+        }
+        let mut live = if live.is_some() {
+            live
         } else {
             live_refusal(
                 ctx,
@@ -235,7 +273,13 @@ pub(crate) async fn live_refusal(
 ) -> anyhow::Result<Option<&'static str>> {
     let operator_enabled = ctx.cfg.live_trading && ctx.cfg.gateway == GatewayKind::AlpacaLive;
     let now = ctx.clock.now();
-    let checked = storage::live_access::check_send_command(
+    // LS2-2: an entry also needs a venue read within 2 x DESK_RECONCILE_SECS (wall clock, as
+    // `venue_health` is written); exits never read it.
+    let fresh = Some(storage::live_access::VenueFreshness {
+        now: domain::time::SystemClock.now(),
+        max_age: guards::freshness_bound(ctx),
+    });
+    let checked = storage::live_access::check_send_command_fresh(
         &ctx.pool,
         tenant,
         account,
@@ -244,6 +288,7 @@ pub(crate) async fn live_refusal(
         now,
         action,
         command,
+        fresh,
     )
     .await;
     match checked {
@@ -382,12 +427,51 @@ async fn settle_now(
     }
 }
 
+/// A live command whose outcome the venue never confirmed: an alert row, once per command
+/// (best effort, never delays the pass). The order's fate is settled by its lookup; the row tells
+/// the operator that real shares may exist that the books do not show yet.
+async fn alert_unknown_submission(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    claimed: &ClaimedIntent,
+    reason: &str,
+) {
+    obs::inc(obs::Counter::UnknownSubmission);
+    tracing::error!(page = "operator", account = %claimed.account_id, intent = %claimed.intent_id,
+        event = %claimed.event_type, reason, "live submission outcome unknown");
+    let key = format!(
+        "unknown_submission:{}:{}:{}",
+        claimed.intent_id, claimed.event_type, claimed.attempt_no
+    );
+    obs::raise(
+        &ctx.pool,
+        tenant,
+        claimed.account_id,
+        &key,
+        storage::alerts::kind::UNKNOWN_SUBMISSION,
+        storage::alerts::AlertSeverity::Critical,
+        serde_json::json!({
+            "intent_id": claimed.intent_id.to_string(),
+            "event": claimed.event_type,
+            "kind": claimed.kind,
+            "symbol": claimed.request.symbol,
+            "reason": reason,
+        }),
+    )
+    .await;
+}
+
 /// Pre-flight, send and record of one claimed command.
 async fn execute(ctx: &WorkerCtx, tenant: TenantId, claimed: &ClaimedIntent) -> anyhow::Result<()> {
     let refusal = match preflight(ctx, tenant, claimed).await {
         Ok(Preflight::Send(run, adapter)) => {
             let outcome = send(ctx, tenant, claimed, &run, adapter.as_ref()).await;
             storage::dispatch::record_outcome(&ctx.pool, tenant, claimed, &outcome).await?;
+            if claimed.gateway == GatewayKind::AlpacaLive {
+                if let CommandOutcome::Unknown { reason, .. } = &outcome {
+                    alert_unknown_submission(ctx, tenant, claimed, reason).await;
+                }
+            }
             let request = matches!(
                 claimed.event_type.as_str(),
                 "cancel.requested" | "replace.requested"
@@ -451,6 +535,19 @@ pub(crate) async fn drain_with(
     let epoch = crate::held_epoch(ctx, account).await?;
     let mut claimed_count = 0;
     while claimed_count < MAX_COMMANDS && !(stop_on_shutdown && ctx.shutdown.is_cancelled()) {
+        // Live: a drain of many commands, each with a deadline of its own, outlasts a 30 s lease,
+        // so the lease is renewed inside the drain (design M4). A fenced writer ends the drain.
+        if ctx.cfg.gateway == GatewayKind::AlpacaLive {
+            crate::lease::renew_in_drain(
+                &ctx.pool,
+                tenant,
+                account,
+                domain::enums::Environment::Live,
+                epoch,
+                &ctx.cfg.worker_id,
+            )
+            .await?;
+        }
         let Some(claimed) = storage::dispatch::claim_next_skipping(
             &ctx.pool,
             tenant,

@@ -114,6 +114,10 @@ pub struct LiveAccessView {
     /// UI not to disable the button (R1-13).
     pub revocable: bool,
     pub revision: i32,
+    /// Read-only summary of the newest GO LIVE baseline (`LiveAccess.baseline`, live-readiness
+    /// W0); absent until one is recorded. P2 fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<crate::live_baseline::LiveBaselineSummary>,
 }
 
 /// Step 2.
@@ -155,6 +159,10 @@ pub struct BrokerReading {
     /// The venue's account id; becomes the connection's `external_account_ref`.
     pub broker_account_ref: String,
     pub cash: Decimal,
+    /// Every position of the venue account (`GET /v2/positions`), venue symbols as reported;
+    /// becomes the GO LIVE baseline (`crate::live_baseline`). Live-readiness W0 adds the field;
+    /// P4 fills it from the broker read and P2 stores it. Empty until then.
+    pub positions: Vec<crate::live_baseline::BaselinePosition>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,7 +355,136 @@ pub async fn check_entry(
         run_source,
         automatic,
     };
-    live::live_gate(&f, action, now).map_err(refused)
+    live::live_gate(&f, action, now).map_err(refused)?;
+    entry_guards(tx, account).await
+}
+
+/// `LIVE_DISABLED` messages of the live-readiness entry guards (`contracts/test-vectors/
+/// live-access.json#readiness.messages`).
+pub mod guard_message {
+    pub const VENUE_UNREADABLE: &str =
+        "Live entries are paused: the live broker could not be read. Stops and exits still route.";
+    pub const UNPROTECTED_POSITION: &str = "Live entries are paused: a live position has no protective stop at the broker. Stops and exits still route.";
+    pub const CALIBRATION_UNKNOWN: &str =
+        "Live entries are paused: the run's calibration could not be checked. Stops and exits still route.";
+    pub const LIVE_BASELINE_DRIFT: &str = "Live entries are paused: the live broker account no longer matches what it held at GO LIVE. Stops and exits still route.";
+}
+
+fn guard_refusal(message: &str) -> StorageError {
+    StorageError::Api(ApiError {
+        gate: Some(GateCode::LiveDisabled),
+        ..ApiError::new(ErrorCode::LiveDisabled, message)
+    })
+}
+
+/// The live-readiness guards of a live ENTRY (never an exit, stop, cancel or flatten): the live
+/// venue could not be read (`venue_health`, or its open break), a live position has no protective
+/// stop past the two-readings grace, or the venue account drifted from its GO LIVE baseline.
+/// Each refuses `LIVE_DISABLED`. A missing `venue_health` row is a venue not read yet and refuses
+/// nothing (the gate itself is unchanged); a read error propagates, so the entry is refused. These
+/// narrow the gate and never widen it.
+pub async fn entry_guards(tx: &mut Tx<'_>, account: AccountId) -> Result<(), StorageError> {
+    entry_guards_at(tx, account, None).await
+}
+
+/// How fresh the live venue read must be for an entry: `now` (the caller's wall clock) and the
+/// bound, `2 x DESK_RECONCILE_SECS` (LS2-2).
+#[derive(Debug, Clone, Copy)]
+pub struct VenueFreshness {
+    pub now: DateTime<Utc>,
+    pub max_age: std::time::Duration,
+}
+
+/// [`entry_guards`] with the venue read freshness (LS2-2): with `fresh` given, a `venue_health`
+/// row whose last successful read is older than the bound (or that never had one), and a missing
+/// row, refuse `LIVE_DISABLED` (fail closed). Without it the behaviour is [`entry_guards`]'s.
+pub async fn entry_guards_fresh(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    fresh: VenueFreshness,
+) -> Result<(), StorageError> {
+    entry_guards_at(tx, account, Some(fresh)).await
+}
+
+async fn entry_guards_at(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    fresh: Option<VenueFreshness>,
+) -> Result<(), StorageError> {
+    let health = crate::venue_health::state_tx(tx, account).await?;
+    if let Some(h) = &health {
+        if h.unreadable() {
+            return Err(guard_refusal(guard_message::VENUE_UNREADABLE));
+        }
+    }
+    if let Some(f) = fresh {
+        if !health.is_some_and(|h| h.fresh(f.now, f.max_age)) {
+            return Err(guard_refusal(guard_message::VENUE_UNREADABLE));
+        }
+    }
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT kind FROM desk.reconciliation_break
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND status = 'open'
+            AND severity = 'critical'
+            AND kind IN ('venue_unreadable','unprotected_position','live_baseline_drift')",
+    )
+    .bind(account.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    let has = |k: &str| kinds.iter().any(|x| x == k);
+    if has(live::break_kind::VENUE_UNREADABLE) {
+        Err(guard_refusal(guard_message::VENUE_UNREADABLE))
+    } else if has(live::break_kind::UNPROTECTED_POSITION) {
+        Err(guard_refusal(guard_message::UNPROTECTED_POSITION))
+    } else if has(live::break_kind::LIVE_BASELINE_DRIFT) {
+        Err(guard_refusal(guard_message::LIVE_BASELINE_DRIFT))
+    } else {
+        Ok(())
+    }
+}
+
+/// The `details.ref` of the `live_exposure_flag_off` warning.
+pub const FLAG_OFF_REF: &str = "live:exposure_flag_off";
+
+/// Keeps the warning break `live_exposure_flag_off`: open while the operator flag is off and the
+/// live account holds exposure (exits-only), resolved otherwise. Informational only: it blocks
+/// nothing and never changes a gate. For the account worker. Returns whether it is open now.
+pub async fn note_exposure_flag_off(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    operator_enabled: bool,
+) -> Result<bool, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move {
+            let exposed = !operator_enabled && live_exposure(tx, account).await?;
+            if exposed {
+                crate::positions::open_break(
+                    tx,
+                    tenant,
+                    account,
+                    Environment::Live,
+                    live::break_kind::LIVE_EXPOSURE_FLAG_OFF,
+                    live::break_kind::WARNING,
+                    FLAG_OFF_REF,
+                    json!({ "problem": "The operator flag is off while the live account holds exposure: only exits route." }),
+                )
+                .await?;
+            } else {
+                crate::positions::resolve_break(
+                    tx,
+                    account,
+                    live::break_kind::LIVE_EXPOSURE_FLAG_OFF,
+                    FLAG_OFF_REF,
+                    "the live flag is on or the account holds nothing",
+                )
+                .await?;
+            }
+            Ok(exposed)
+        }
+        .boxed()
+    })
+    .await
 }
 
 /// Refuses a live-account change that widens what the account may do (activating a live mandate,
@@ -456,6 +593,35 @@ pub async fn check_send_command(
     action: LiveAction,
     command: Option<OutgoingCommand>,
 ) -> Result<(), StorageError> {
+    check_send_command_fresh(
+        pool,
+        tenant,
+        account,
+        intent,
+        operator_enabled,
+        now,
+        action,
+        command,
+        None,
+    )
+    .await
+}
+
+/// [`check_send_command`] with the venue read freshness bound of an ENTRY (LS2-2; exits never
+/// read it) and, for a Market entry, the calibration pinned by the intent's run read again
+/// (LS2-4): a revoke or suspend between T1 and send refuses the entry `LIVE_DISABLED`.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_send_command_fresh(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    intent: IntentId,
+    operator_enabled: bool,
+    now: DateTime<Utc>,
+    action: LiveAction,
+    command: Option<OutgoingCommand>,
+    fresh: Option<VenueFreshness>,
+) -> Result<(), StorageError> {
     let mut tx = tx::scoped_read(pool, tenant).await?;
     let (f, strategy) = match action {
         LiveAction::Exit => (
@@ -467,6 +633,23 @@ pub async fn check_send_command(
             // V-2: the strategy approval is read again at send time, for entries only. A
             // withdrawn or digest-voided approval refuses an entry admitted while it held.
             let strategy = intent_entry_approved(&mut tx, account, intent).await?;
+            // Live readiness: an unreadable venue, an unprotected position or a baseline drift
+            // refuses an ENTRY here too (never an exit).
+            let strategy = match strategy {
+                Ok(()) => entry_guards_at(&mut tx, account, fresh).await,
+                refused => refused,
+            };
+            // LS2-4: a Market entry's pinned calibration is checked again at send.
+            let strategy = match (strategy, action) {
+                (
+                    Ok(()),
+                    LiveAction::Entry {
+                        run_source: RunSource::Market,
+                        ..
+                    },
+                ) => pinned_at_send(&mut tx, account, intent, now).await,
+                (other, _) => other,
+            };
             (f, strategy)
         }
     };
@@ -483,6 +666,41 @@ pub async fn check_send_command(
         live::exits_only_allows(command, held, other_sells).map_err(refused)?;
     }
     strategy
+}
+
+/// LS2-4: [`crate::calibration::check_pinned`] for the run of `intent` against the live
+/// environment, as of `now`. A Market entry whose intent names no run refuses (fail closed).
+async fn pinned_at_send(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    intent: IntentId,
+    now: DateTime<Utc>,
+) -> Result<(), StorageError> {
+    let run: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT COALESCE(i.run_id, d.run_id) FROM desk.order_intent i
+           LEFT JOIN desk.decision d
+             ON d.tenant_id = i.tenant_id AND d.decision_id = i.decision_id
+          WHERE i.tenant_id = desk.current_tenant() AND i.account_id = $1 AND i.intent_id = $2",
+    )
+    .bind(account.as_uuid())
+    .bind(intent.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    let Some(run) = run else {
+        return Err(guard_refusal(guard_message::CALIBRATION_UNKNOWN));
+    };
+    match crate::calibration::check_pinned(
+        tx,
+        domain::ids::RunId::from_uuid(run),
+        Environment::Live,
+        now,
+    )
+    .await
+    {
+        Err(StorageError::Api(e)) if e.code == ErrorCode::LiveDisabled => Err(StorageError::Api(e)),
+        other => other,
+    }
 }
 
 /// Review E: the strategy check of one claimed entry, `intent` of `account`. No intent, no
@@ -598,6 +816,29 @@ pub async fn live_exposure(tx: &mut Tx<'_>, account: AccountId) -> Result<bool, 
     .bind(account.as_uuid())
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// LS2-3: whether the live worker must hold and sweep `account` whether or not it has work: its
+/// live access is unlocked (and not revoked), or it holds live exposure (an open position, a
+/// working or unsent order, a reservation). A read error propagates; the caller treats it as
+/// "yes" (unknown is not "nothing").
+pub async fn needs_service(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+) -> Result<bool, StorageError> {
+    let mut tx = tx::scoped_read(pool, tenant).await?;
+    let unlocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.live_access
+                         WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                           AND unlocked_at IS NOT NULL AND revoked_at IS NULL)",
+    )
+    .bind(account.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    let needed = unlocked || live_exposure(&mut tx, account).await?;
+    tx.commit().await?;
+    Ok(needed)
 }
 
 /// The live mode of `account` now: the operator flag of this process and the account's live
@@ -968,6 +1209,7 @@ fn view(
             || row.unlocked_at.is_some()
             || row.limits.is_some(),
         revision: row.revision.max(1),
+        baseline: None,
     }
 }
 
@@ -983,7 +1225,11 @@ async fn view_in_tx(
     });
     let proof = paper_proof(tx).await?;
     let f = facts(tx, account, operator_enabled).await?;
-    Ok(view(account, &row, proof, &f, operator_enabled, now))
+    let mut out = view(account, &row, proof, &f, operator_enabled, now);
+    out.baseline = crate::live_baseline::latest(tx, account)
+        .await?
+        .map(|b| b.summary());
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1905,6 +2151,9 @@ pub async fn unlock_checked(
                 ),
                 _ => e.into(),
             })?;
+            // M3: what the venue account held at this GO LIVE, in this same transaction (a replay
+            // returned above and writes none).
+            crate::live_baseline::capture(tx, account, now, &reading).await?;
             sqlx::query(
                 "UPDATE desk.live_access SET unlocked_at = $2, unlocked_by = $3,
                         revoked_at = NULL, revoked_by = NULL, revoke_reason = NULL,

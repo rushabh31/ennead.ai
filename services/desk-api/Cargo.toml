@@ -6,7 +6,9 @@ publish.workspace = true
 
 [features]
 default = []
-testkit = ["dep:http-body-util"]
+# Test-only (decision D1): forwards brokers/testkit (loopback Alpaca live stub). Never in a release
+# image (scripts/check-release-features.sh).
+testkit = ["dep:http-body-util", "brokers/testkit"]
 
 [dependencies]
 domain = { workspace = true }

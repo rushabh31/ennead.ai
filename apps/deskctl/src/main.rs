@@ -2,8 +2,10 @@
 //! receipt, reconcile, connection, breaks, backup and restore run on the host against the local
 //! Compose stack.
 mod api;
+mod calibrate;
 mod compose;
 mod init;
+mod live;
 mod migrate;
 
 use anyhow::{bail, Context};
@@ -118,7 +120,7 @@ enum Command {
     },
     /// List reconciliation breaks, or resolve one.
     Breaks {
-        /// Limit to this account (default: every paper account).
+        /// Limit to this account (default: every paper account and the live account).
         #[arg(long, global = true)]
         account: Option<String>,
         /// Include resolved breaks.
@@ -127,11 +129,39 @@ enum Command {
         #[command(subcommand)]
         action: Option<BreaksAction>,
     },
+    /// Market calibration: replay Market strategies over stored history and store the result.
+    /// Writes calibrations only; it never starts a run, approves anything or sends an order.
+    Calibrate(calibrate::CalibrateCmd),
     /// Real market data (BE-MARKET): the universe and feed status of an Alpaca connection, and
     /// one ingest poll. Nothing here places an order.
     Market {
         #[command(subcommand)]
         action: MarketAction,
+    },
+    /// Read-only pre-flight of the Alpaca live account (GET only: account, configuration,
+    /// positions, clock). Prints the account id suffix, status, no_shorting, cash and the position
+    /// count; never a key. It sends nothing and unlocks nothing.
+    LiveCheck {
+        /// Live key id file (default: DESK_ALPACA_LIVE_KEY_ID_FILE, else secrets/alpaca_live_key_id
+        /// in the deploy directory).
+        #[arg(long, env = "DESK_ALPACA_LIVE_KEY_ID_FILE")]
+        key_id_file: Option<PathBuf>,
+        /// Live secret file (default: DESK_ALPACA_LIVE_SECRET_FILE, else
+        /// secrets/alpaca_live_secret in the deploy directory).
+        #[arg(long, env = "DESK_ALPACA_LIVE_SECRET_FILE")]
+        secret_file: Option<PathBuf>,
+    },
+    /// Live access operator actions. There is no unlock: only a person types GO LIVE in the app.
+    Live {
+        #[command(subcommand)]
+        action: LiveAction,
+    },
+    /// The live worker's lease, the open live venue break and the build, from the health report;
+    /// non-zero exit when any is unhealthy. `--local` is the container healthcheck.
+    WorkerHealth {
+        /// Inside the live worker container: read the live writer lease from the database.
+        #[arg(long)]
+        local: bool,
     },
     /// Back up the database and the evidence volume.
     Backup { dir: PathBuf },
@@ -144,6 +174,17 @@ enum Command {
         file: PathBuf,
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LiveAction {
+    /// Revoke live authority now (the same as Revoke in the app): entries stop, unfilled entry
+    /// orders are cancelled, stops and exits keep routing, positions are not sold.
+    Revoke {
+        /// Why (10 to 500 characters).
+        #[arg(long, value_parser = reason)]
+        reason: String,
     },
 }
 
@@ -404,6 +445,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             api.close().await;
             result?;
         }
+        Command::Calibrate(cmd) => calibrate::run(cmd).await?,
         Command::Market {
             action: MarketAction::PollOnce { gateway },
         } => {
@@ -431,6 +473,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             api.close().await;
             result?;
+        }
+        Command::LiveCheck {
+            key_id_file,
+            secret_file,
+        } => {
+            let secrets = compose.deploy_dir.join("secrets");
+            let key_id_file = key_id_file.unwrap_or_else(|| secrets.join("alpaca_live_key_id"));
+            let secret_file = secret_file.unwrap_or_else(|| secrets.join("alpaca_live_secret"));
+            return Ok(passed(live::live_check(&key_id_file, &secret_file).await?));
+        }
+        Command::Live {
+            action: LiveAction::Revoke { reason },
+        } => {
+            let api = api::Api::connect(&compose)?;
+            let result = api::revoke_live(&api, &reason).await;
+            api.close().await;
+            result?;
+        }
+        Command::WorkerHealth { local: true } => {
+            let cfg = account_worker::WorkerConfig::from_env_for(Some("alpaca-live"))?;
+            live::worker_health_local(&cfg.database_url).await?;
+        }
+        Command::WorkerHealth { local: false } => {
+            let api = api::Api::connect(&compose)?;
+            let ok = api::worker_health(&api).await;
+            api.close().await;
+            return Ok(passed(ok?));
         }
         Command::Backup { dir } => compose::backup(&compose, &dir)?,
         Command::Restore { dir } => compose::restore(&compose, &dir)?,
@@ -584,6 +653,39 @@ mod tests {
             Ok(Command::Market { action: MarketAction::PollOnce { gateway } }) if gateway == "alpaca-paper"
         ));
         assert!(parse(&["market", "poll-once", "--gateway", "simulator"]).is_err());
+    }
+
+    #[test]
+    fn live_operator_commands_parse_and_there_is_no_unlock() {
+        assert!(matches!(
+            parse(&["live", "revoke", "--reason", "Closing the first session."]),
+            Ok(Command::Live { action: LiveAction::Revoke { reason } }) if reason == "Closing the first session."
+        ));
+        assert!(parse(&["live", "revoke"]).is_err());
+        assert!(parse(&["live", "revoke", "--reason", "short"]).is_err());
+        for args in [
+            &["live", "unlock"][..],
+            &["live", "unlock", "--reason", "Going live now."],
+            &["live", "go-live"],
+            &["unlock"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert!(matches!(
+            parse(&["live-check"]),
+            Ok(Command::LiveCheck {
+                key_id_file: None,
+                secret_file: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["worker-health", "--local"]),
+            Ok(Command::WorkerHealth { local: true })
+        ));
+        assert!(matches!(
+            parse(&["worker-health"]),
+            Ok(Command::WorkerHealth { local: false })
+        ));
     }
 
     #[test]

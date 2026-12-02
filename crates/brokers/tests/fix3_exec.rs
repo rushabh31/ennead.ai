@@ -2,6 +2,7 @@
 //! A foreign fractional order (fills 0.5 then 1: the second has qty "1" and cum_qty "1.5") is a
 //! real venue shape, not an Alpaca bug: its activity is reported unreadable with its owner, and the
 //! fills before and after it are still listed. Nothing here contacts a real Alpaca host.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::BrokerAdapter;

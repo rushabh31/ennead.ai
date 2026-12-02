@@ -85,3 +85,20 @@ Migrations: one file per slice (0009 live access and the shared DDL, 0010 guards
 | `crates/strategy/**`, `crates/execution/**`, `strategies/market/**` | BE-STRAT |
 | `apps/desk-web/**` | PAR-FINAL (web port) |
 | Wiring (`routes/mod.rs`, `seed.rs` scopes, `identity.rs` readable), contract reconciliation and type regeneration, shared test fixes, `deploy/**`, `docs/superpowers/STATUS.md`, this table | BE-INTEG |
+
+## Live-readiness wave (2026-12-01)
+Plan: `docs/superpowers/plans/2026-12-01-live-readiness-plan.md` (package table there). W0 froze contracts, migrations 0031-0033, the testkit features and the signatures below before P1-P6 start. **`crates/brokers/**` is reassigned from task C to P1 for this wave** (C's Wave 1 ownership is closed). No package except W0 edits `contracts/**`, `contracts/db/schema.sql`, `apps/desk-web/src/api/schema.d.ts`, any `Cargo.toml` or `Cargo.lock`; a package that needs a contract change reports `CONTRACT ISSUE:` to the W0 owner. Migration numbers 0034+ belong to the market calibration design (`crates/calibration/**`, `crates/storage/src/{scoring,calibration}.rs`, `AppState.scoring` in `services/desk-api/src/lib.rs`); no package here touches them.
+
+| Path | Owner |
+|---|---|
+| `contracts/**`, `db/migrations/0031_venue_health.sql`, `0032_alert_outbox.sql`, `0033_live_baseline.sql`, `apps/desk-web/src/api/schema.d.ts`, `crates/domain/src/live.rs` (break-kind constants only), every `Cargo.toml` / `Cargo.lock` (testkit features only), this section | W0 |
+| `crates/brokers/**` (incl. W0 stubs `src/host_policy.rs`, `src/testkit/mod.rs`, `read_live_positions`, `read_clock`) | P1 |
+| `crates/storage/src/{live_access,reconcile,lease,booking,positions}.rs`, W0 stubs `crates/storage/src/{venue_health,alerts,live_baseline}.rs`, `crates/storage/tests/live_*.rs` | P2 |
+| `services/account-worker/**` | P3 |
+| `services/desk-api/src/routes/{admin,live_access}.rs`, `services/desk-api/src/config.rs`, `services/desk-api/src/platform/tests/**` | P4 |
+| `apps/deskctl/**`, `deploy/compose.live.yaml`, `deploy/env.example`, `docs/runbooks/live.md`, `apps/docs/**/account-worker.mdx`, `scripts/check-release-features.sh` | P5 |
+| `apps/desk-web/src/**` except `api/schema.d.ts` and `styles/**`; never `e2e/stack/**` | P6 |
+| `tests/acceptance/tests/live_{e2e,drills,negative}.rs`, `tests/acceptance/src/**`, `services/research-worker/tests/test_no_broker_reach.py` | P7a (after P1-P4) |
+| `tests/ui-parity/stack.sh` (stub phase), `e2e/stack/{t1-71-live-reject,81-live-on}.spec.ts` (with session bc) | P7b (blocked on calibration) |
+
+W0 touched, mechanically and without changing any assertion, every `BrokerReading { .. }` literal (added `positions: Vec::new()`) in `crates/storage/tests/*`, `services/desk-api/src/{routes/live_access,trading/plan_options}.rs`, `services/account-worker/src/{lib,supervisor}.rs`, `tests/acceptance/tests/market_proofs.rs`, plus one exhaustive-match arm in `crates/brokers/src/alpaca_data.rs`.

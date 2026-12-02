@@ -1,5 +1,6 @@
 /** The shell chrome of the reference mock: rail, top bar, bottom navigation and their dialogs. */
 import { Fragment, type ReactNode } from 'react';
+import { api } from '../api/client';
 import { useRun } from '../room/useRun';
 import { copy } from '../copy';
 import { groups, names, quick, type RouteKey } from '../routes';
@@ -237,18 +238,33 @@ export function LiveStrip() {
 export function LiveHealthBanner() {
   const { env } = useBook();
   const health = useSharedRead(env === 'live' ? 'health-report:live' : undefined, getHealthReport, 15_000);
+  const liveId = useStore().accountIds.live;
+  // Warning-level breaks are not in the health block: read the live account's open breaks (never guessed when unreadable).
+  const breaks = useSharedRead(
+    env === 'live' && liveId ? 'breaks:live:' + liveId : undefined,
+    () => api.listAccountBreaks({ accountId: liveId!, status: 'open' }),
+    15_000,
+  ).data?.items;
   const live = health.data?.live;
   if (env !== 'live' || !live) return null;
   const when = (at: string) => (expiryLabel(at) ? ' Seen ' + expiryLabel(at) + '.' : '');
   const items: ReactNode[] = [];
   if (live.mode === 'exits_only') items.push(<Notice key="x" cls="warn">{copy.shell.liveExitsOnly}</Notice>);
-  if (live.venue_break)
+  if (live.venue_break) {
+    const k = live.venue_break.kind;
+    const lead =
+      k === 'unprotected_position' ? copy.shell.liveUnprotected : k === 'live_baseline_drift' ? copy.shell.liveBaselineDrift : copy.shell.liveVenueNotReady;
     items.push(
       <Notice key="b" cls="warn">
-        {copy.shell.liveVenueNotReady} {live.venue_break.detail}.{when(live.venue_break.opened_at)}
+        {lead} {live.venue_break.detail}.{when(live.venue_break.opened_at)}
       </Notice>,
     );
-  else if (live.mode === 'full' && live.operator_enabled && live.worker_healthy === false)
+  }
+  if (breaks?.some((b) => b.kind === 'foreign_holding'))
+    items.push(<Notice key="f" cls="warn">{copy.shell.liveForeignHolding}</Notice>);
+  if (live.mode !== 'exits_only' && breaks?.some((b) => b.kind === 'live_exposure_flag_off'))
+    items.push(<Notice key="o" cls="warn">{copy.shell.liveExposureFlagOff}</Notice>);
+  if (!live.venue_break && live.mode === 'full' && live.operator_enabled && live.worker_healthy === false)
     items.push(<Notice key="w" cls="warn">{copy.shell.liveVenueNotReady}</Notice>);
   if (live.live_ready && health.data?.egress?.live === 'disabled')
     items.push(<Notice key="e" cls="warn">{copy.shell.liveEgressOff}</Notice>);

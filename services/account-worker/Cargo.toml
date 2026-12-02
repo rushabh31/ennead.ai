@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Test-only (decision D1): forwards brokers/testkit (loopback Alpaca live stub). Never in a release
+# image (scripts/check-release-features.sh).
+testkit = ["brokers/testkit"]
+
 [dependencies]
 domain = { workspace = true }
 market = { workspace = true }
@@ -14,6 +20,7 @@ ledger = { workspace = true }
 sim = { workspace = true }
 brokers = { workspace = true }
 storage = { workspace = true }
+calibration = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }

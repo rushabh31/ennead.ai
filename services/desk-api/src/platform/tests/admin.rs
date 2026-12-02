@@ -46,10 +46,122 @@ async fn health_report_states_the_operator_flag_and_live_egress(pool: PgPool) {
     assert_eq!(body["live"]["mode"], "full", "{body}");
     assert_eq!(body["live"]["operator_enabled"], true);
     assert_eq!(body["live"]["live_ready"], false);
-    // facts the server cannot state today are absent (unknown), never reported healthy
-    for key in ["worker_healthy", "venue_break", "build"] {
-        assert!(body["live"].get(key).is_none(), "{key}: {body}");
+    // No worker ever held the live lease: stated as not healthy, with no expiry; no venue break;
+    // no exposure; and the build is the compiled one (this test crate is a testkit build).
+    assert_eq!(body["live"]["worker_healthy"], false, "{body}");
+    assert_eq!(
+        body["live"]["worker_lease_expires_at"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert_eq!(
+        body["live"]["venue_break"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert_eq!(body["live"]["live_exposure"], false, "{body}");
+    assert_eq!(body["live"]["build"], "testkit", "{body}");
+}
+
+/// The live block states the live account's writer lease (full and stale), the newest open
+/// critical venue break, and exposure; each read on its own rows, never guessed.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn health_report_live_block_states_worker_break_and_exposure(pool: PgPool) {
+    let flagged = |pool: PgPool, on: bool| {
+        TestApp::with_state(pool, move |state| {
+            state.cfg = std::sync::Arc::new(crate::ApiConfig {
+                live_trading: on,
+                ..crate::testkit::test_config("test-service-token")
+            });
+        })
+    };
+    let app = flagged(pool.clone(), true).await;
+    let (tenant, live) = (app.seeded.ids.tenant, app.seeded.ids.live_account);
+    let lease = |expires: &'static str| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO desk.account_writer_lease
+                   (tenant_id, account_id, environment, writer_epoch, owner_id, lease_expires_at)
+                 VALUES ($1, $2, 'live', 1, 'w1', now() + $3::interval)
+                 ON CONFLICT (tenant_id, account_id, environment)
+                 DO UPDATE SET lease_expires_at = EXCLUDED.lease_expires_at",
+            )
+            .bind(tenant.as_uuid())
+            .bind(live.as_uuid())
+            .bind(expires)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    // Full: lease held and unexpired.
+    lease("1 minute").await;
+    let (_, body) = app.get("/v1/admin/health-report").await;
+    assert_eq!(body["live"]["mode"], "full", "{body}");
+    assert_eq!(body["live"]["worker_healthy"], true, "{body}");
+    assert!(
+        body["live"]["worker_lease_expires_at"].is_string(),
+        "{body}"
+    );
+    assert_eq!(
+        body["live"]["venue_break"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    // Stale worker: the lease ran out.
+    lease("-1 minute").await;
+    let (_, body) = app.get("/v1/admin/health-report").await;
+    assert_eq!(body["live"]["worker_healthy"], false, "{body}");
+    // An open critical venue break is named; a warning or an unrelated break is not.
+    for (kind, severity, details) in [
+        ("uncovered_quantity", "critical", json!({"ref": "e1"})),
+        ("foreign_holding", "warning", json!({"ref": "XYZ"})),
+        (
+            "venue_unreadable",
+            "critical",
+            json!({"ref": "venue", "problem": "the live venue could not be read"}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO desk.reconciliation_break
+               (tenant_id, break_id, account_id, environment, kind, severity, details)
+             VALUES ($1, gen_random_uuid(), $2, 'live', $3, $4, $5)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(live.as_uuid())
+        .bind(kind)
+        .bind(severity)
+        .bind(details)
+        .execute(&app.pool)
+        .await
+        .unwrap();
     }
+    let (_, body) = app.get("/v1/admin/health-report").await;
+    let venue_break = &body["live"]["venue_break"];
+    assert_eq!(venue_break["kind"], "venue_unreadable", "{body}");
+    assert_eq!(venue_break["detail"], "the live venue could not be read");
+    assert!(venue_break["opened_at"].is_string());
+    // Exits-only: flag off, live exposure.
+    sqlx::query(
+        "INSERT INTO desk.position_episode (tenant_id, episode_id, account_id, environment,
+           mandate_id, run_id, instrument_id, strategy_version_id, exit_policy, held_qty,
+           desired_protective_qty, confirmed_protective_qty, state, opened_at)
+         VALUES ($1, gen_random_uuid(), $2, 'live', $3, gen_random_uuid(), 'AAPL',
+           'event-continuation@6', '{}', 5, 5, 0, 'open', now())",
+    )
+    .bind(tenant.as_uuid())
+    .bind(live.as_uuid())
+    .bind(app.seeded.ids.mandate.as_uuid())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let off = flagged(pool, false).await;
+    let (_, body) = off.get("/v1/admin/health-report").await;
+    assert_eq!(body["live"]["mode"], "exits_only", "{body}");
+    assert_eq!(body["live"]["live_exposure"], true, "{body}");
+    assert_eq!(body["live"]["operator_enabled"], false);
+    assert_eq!(body["live"]["venue_break"]["kind"], "venue_unreadable");
 }
 
 /// The `live` block of the health report: flag off without exposure is `off`, flag off with live

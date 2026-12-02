@@ -59,6 +59,7 @@ tags:
   - { name: live, description: "x-owner liveaccess (Ennead wave B2). User session only; never on /internal/v1." }
   - { name: guards, description: "x-owner guards (Ennead wave B3)" }
   - { name: routing, description: "x-owner routing (Ennead wave B4)" }
+  - { name: calibrations, description: "x-owner CALIB (market calibration). User session only; never on /internal/v1." }
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -806,6 +807,85 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
 
+  /v1/calibrations:
+    get:
+      tags: [calibrations]
+      operationId: listCalibrations
+      x-owner: CALIB
+      description: |
+        Stored market calibrations of this workspace, newest first (scope research:read, user session only: the
+        service token is 401, and nothing calibration-related exists under /internal). status is derived at read time
+        from the calibration's latest event and the clock, never stored. A calibration is evidence from past data; it
+        does not promise a profit. Alpaca live and Alpaca data have never been exercised against the real service.
+      parameters:
+        - { name: symbol, in: query, required: false, schema: { type: string } }
+        - { name: strategy_version_id, in: query, required: false, schema: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' } }
+        - { name: status, in: query, required: false, schema: { $ref: '#/components/schemas/CalibrationStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CalibrationList' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /v1/calibrations/{calibrationId}:
+    get:
+      tags: [calibrations]
+      operationId: getCalibration
+      x-owner: CALIB
+      description: One calibration of this workspace (scope research:read, user session only). 404 NOT_FOUND for an unknown id or another workspace's.
+      parameters: [ { $ref: '#/components/parameters/CalibrationId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Calibration' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/calibrations/{calibrationId}/approve:
+    post:
+      tags: [calibrations]
+      operationId: approveCalibration
+      x-owner: CALIB
+      description: |
+        A person approves the calibration for live entries (scope live:unlock, user session only: the service token is
+        401, and nothing approval-related exists under /internal). confirm must be exactly 'APPROVE CALIBRATION <label>'
+        and digest (the digest the person reviewed) is required: 422 VALIDATION otherwise. 404 NOT_FOUND for an unknown
+        id. 409 CONFLICT with reason one of not_draft (status is not draft), digest_mismatch (digest is not the stored
+        digest), family_grown (more lineages hold a selection-passed, unexpired calibration for the same data_to than
+        the family_size this calibration was corrected for; recalibrate) or paper_record (fewer closed paper trades of this calibration than paper_trades_required, a failing
+        verdict over them, or a calibration of the same symbol and strategy version suspended in the last 45 days).
+        An approval does not carry over to a later calibration. Same Idempotency-Key + body returns the original
+        response; another body is 409 IDEMPOTENCY_CONFLICT. Approval never unlocks live, never changes limits or
+        authority and never sends an order; every live condition still applies at submission, T1 and send. Activity
+        'Calibration cal-... approved for live entries' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/CalibrationId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CalibrationApproveInput' } } } }
+      responses:
+        '200': { description: Approved, content: { application/json: { schema: { $ref: '#/components/schemas/Calibration' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/calibrations/{calibrationId}/revoke:
+    post:
+      tags: [calibrations]
+      operationId: revokeCalibration
+      x-owner: CALIB
+      description: |
+        Revokes the calibration (scope live:unlock or risk:pause, user session only; no phrase, stopping is always
+        easy). Revoking an already revoked calibration records nothing new. A pending decision that pinned it is
+        refused at T1; open positions, stops, targets, time stops and flatten are not touched. Not held back by the
+        rate limit (it only narrows). Same Idempotency-Key + body returns the original response. Activity
+        'Calibration cal-... revoked' (kind Live).
+      parameters: [ { $ref: '#/components/parameters/CalibrationId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CalibrationRevokeInput' } } } }
+      responses:
+        '200': { description: Revoked, content: { application/json: { schema: { $ref: '#/components/schemas/Calibration' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
   /v1/evaluations:
     get:
       tags: [research]
@@ -1247,6 +1327,10 @@ paths:
         GET /v2/account/configurations does not report no_shorting=true (R1-11: message 'Turn off shorting on the
         Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens
         a short.'); a failed or unreadable configuration read refuses too.
+        The same broker read also lists the live account's positions (GET /v2/positions); a failed or unreadable positions
+        read refuses with 409 CONFLICT (test-vectors/live-access.json#readiness.messages.baseline_unreadable). A successful
+        unlock writes exactly one desk.live_baseline row (cash and every position) in the unlock transaction; a replay
+        writes none. No refusal message or error detail ever carries key material.
       parameters: [ { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LiveUnlockInput' } } } }
       responses:
@@ -1363,6 +1447,7 @@ components:
     StrategyVersionId: { name: strategyVersionId, in: path, required: true, schema: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' } }
     ProfileId: { name: profileId, in: path, required: true, schema: { type: string, pattern: '^(paper|live)\.[a-z_]+$' } }
     ConnectionId: { name: connectionId, in: path, required: true, schema: { type: string, format: uuid } }
+    CalibrationId: { name: calibrationId, in: path, required: true, schema: { type: string, format: uuid } }
     IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string, minLength: 8, maxLength: 200 } }
     IdempotencyKeyRequired: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 200 } }
     IfMatch: { name: If-Match, in: header, required: true, schema: { type: string } }
@@ -1770,7 +1855,7 @@ components:
         final_target: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'Effective Target 2; null when the policy has none.' }
     MarketRunView:
       type: object
-      description: "FIX-MKT2. Present only on a Market run's snapshot (run_source = market); a fixture run's snapshot never carries it. For a Market run `bars` holds bars 0..clock.bar only (one per minute since the open, a minute without a stored venue bar repeating the previous close) and every per-bar series has that length; `role_states[].one_line` comes from the run's own events and `usage_source` is 'No model call' for a role that made none; `live_authority` is live access readiness at read time for a live Market run."
+      description: "FIX-MKT2. Present only on a Market run's snapshot (run_source = market); a fixture run's snapshot never carries it. For a Market run `bars` holds bars 0..clock.bar only (one per minute since the open, a minute without a stored venue bar repeating the previous close) and every per-bar series has that length; `role_states[].one_line` comes from the run's own events and `usage_source` is 'No model call' for a role that made none; `live_authority` is live access readiness at read time for a live Market run. When the run scored from stored calibrations, the frozen run snapshot (run.created) carries a `calibrations` array, one entry per scored version ({strategy_version, calibration_id, digest, label, status, sample_size, evaluation_from, evaluation_to, ev_net, lower_bound, es95, stress_ratio, stress_ok, capacity_ok}, money as strings) and `scoring_source` is the calibration label; with no stored calibration the key is absent."
       required: [symbol, connection_id, session_date, open_at, close_at, last_bar, bars_from_venue, quote, mark, decision_expires_at, decision_seconds_left, scoring_source, data_label]
       additionalProperties: false
       properties:
@@ -2398,7 +2483,7 @@ components:
       properties:
         break_id: { type: string, format: uuid }
         account_id: { type: string, format: uuid }
-        kind: { type: string, enum: [conflicting_execution, unknown_submission, cash_mismatch, position_mismatch, external_activity, uncovered_quantity, writer_conflict, schema_drift] }
+        kind: { type: string, enum: [conflicting_execution, unknown_submission, cash_mismatch, position_mismatch, external_activity, uncovered_quantity, writer_conflict, schema_drift, venue_unreadable, unprotected_position, live_baseline_drift, foreign_holding, live_exposure_flag_off], description: "Live readiness kinds (migration 0031): venue_unreadable (critical), unprotected_position (critical, two-readings grace), live_baseline_drift (critical), foreign_holding (warning), live_exposure_flag_off (warning). Each blocks live entries only; stops and exits still route." }
         severity: { type: string, enum: [info, warning, critical] }
         status: { type: string, enum: [open, resolved] }
         details: { type: object }
@@ -2451,6 +2536,99 @@ components:
       additionalProperties: false
       properties:
         items: { type: array, items: { $ref: '#/components/schemas/StrategyApproval' } }
+    CalibrationStatus:
+      type: string
+      enum: [draft, approved, expired, revoked, suspended, superseded, stale_manifest, unsupported]
+      description: Derived at read time, never stored (first match wins in this order of the design's table 6.3).
+    CalibrationApproveInput:
+      type: object
+      required: [confirm, digest]
+      additionalProperties: false
+      properties:
+        confirm: { type: string, pattern: '^APPROVE CALIBRATION cal-[0-9a-f]{8}$', description: "Exactly the calibration's approve_phrase." }
+        digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest', description: "Required: the digest the person reviewed. 409 digest_mismatch when it is not the stored digest." }
+        note: { type: string, maxLength: 500 }
+    CalibrationRevokeInput:
+      type: object
+      additionalProperties: false
+      properties:
+        note: { type: string, maxLength: 500 }
+    CalibrationApproval:
+      type: object
+      required: [actor_name, occurred_at, note]
+      additionalProperties: false
+      properties:
+        actor_name: { type: [string, 'null'] }
+        occurred_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        note: { type: [string, 'null'] }
+    CalibrationSuspension:
+      type: object
+      required: [reason_code, detail, occurred_at]
+      additionalProperties: false
+      properties:
+        reason_code: { type: string, enum: [loss_streak, below_lower_bound, drawdown] }
+        detail: { type: object, additionalProperties: true, description: The figures that tripped the monitor (decimal strings, never numbers). }
+        occurred_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    Calibration:
+      type: object
+      description: |
+        Money and statistics are decimal strings, never numbers. score_bp is computed by the server with
+        strategy::score_pair's formula for display; the browser does no arithmetic. paper_trades_required comes from
+        DESK_CALIBRATION_PAPER_TRADES (default 10, floor 10: a lower value reads as 10). A calibration is evidence from past data and does not
+        promise a profit; it only supplies a score: every live condition still applies and fails closed.
+      required: [calibration_id, label, digest, symbol, strategy_version_id, manifest_digest, method_version, feed, universe_size, seed, seed_overridden, data_from, data_to, selection_from, selection_to, evaluation_from, evaluation_to, data_digest, family_size, signals, unfilled, selection_trades, sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio, score_bp, lambda, reserved_capital, model_support, support_reasons, capacity_ok, status, valid_until, created_at, approval, suspension, paper_trades, live_trades, paper_trades_required, approve_phrase]
+      additionalProperties: false
+      properties:
+        calibration_id: { type: string, format: uuid }
+        label: { type: string, pattern: '^cal-[0-9a-f]{8}$' }
+        digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        symbol: { type: string }
+        strategy_version_id: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' }
+        manifest_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        method_version: { type: string, examples: ['calib@1'] }
+        feed: { type: string, enum: [iex, sip] }
+        universe_size: { type: integer, minimum: 1 }
+        seed: { type: integer, minimum: 0 }
+        seed_overridden: { type: boolean, description: The job ran with a seed other than the default 42. }
+        data_from: { type: string, format: date }
+        data_to: { type: string, format: date }
+        selection_from: { type: string, format: date }
+        selection_to: { type: string, format: date }
+        evaluation_from: { type: string, format: date }
+        evaluation_to: { type: string, format: date }
+        data_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        family_size: { type: integer, minimum: 1 }
+        signals: { type: integer, minimum: 0 }
+        unfilled: { type: integer, minimum: 0 }
+        selection_trades: { type: integer, minimum: 0 }
+        sample_size: { type: integer, minimum: 0, description: Trades of the evaluation window. }
+        trade_sessions: { type: integer, minimum: 0 }
+        ev_net: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+        lower_bound: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+        es95: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+        stdev: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+        stress_ratio: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
+        score_bp: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ], description: Server-computed display score in basis points; null when there is no model support. }
+        lambda: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        reserved_capital: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        model_support: { type: boolean }
+        support_reasons: { type: array, items: { type: string } }
+        capacity_ok: { type: boolean }
+        status: { $ref: '#/components/schemas/CalibrationStatus' }
+        valid_until: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        approval: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/CalibrationApproval' } ], description: The approve_live event when it is the latest event. }
+        suspension: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/CalibrationSuspension' } ], description: The suspend event when it is the latest event. }
+        paper_trades: { type: integer, minimum: 0, description: Closed paper trades of this calibration. }
+        live_trades: { type: integer, minimum: 0 }
+        paper_trades_required: { type: integer, minimum: 10 }
+        approve_phrase: { type: string, pattern: '^APPROVE CALIBRATION cal-[0-9a-f]{8}$' }
+    CalibrationList:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Calibration' }, description: Newest first. }
     ReasonInput:
       type: object
       required: [reason]
@@ -2537,9 +2715,21 @@ components:
             blocked_reason: { type: [string, 'null'] }
             authority_expires_at: { type: [string, 'null'] }
             revoked_at: { type: [string, 'null'] }
-            worker_healthy: { type: boolean }
-            venue_break: { type: [object, 'null'] }
-            build: { type: string, enum: [release, testkit] }
+            worker_healthy: { type: boolean, description: "The live account's writer lease is held and unexpired at wall-clock now. Omitted when the lease cannot be read." }
+            worker_lease_expires_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: "Wall-clock end of the live account's writer lease; null when no worker has held one. Omitted when it cannot be read." }
+            venue_break:
+              description: "The newest open critical venue break of the live account (venue_unreadable, unprotected_position, live_baseline_drift, or the existing live_venue external_activity break); null when none is open. Omitted when breaks cannot be read. While non-null, new live entries are refused and stops and exits still route."
+              oneOf:
+                - { type: 'null' }
+                - type: object
+                  required: [kind, opened_at, detail]
+                  additionalProperties: false
+                  properties:
+                    kind: { type: string, examples: [venue_unreadable, unprotected_position, live_baseline_drift, external_activity] }
+                    opened_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+                    detail: { type: string, description: 'Short reason for an operator; never key material.' }
+            live_exposure: { type: boolean, description: 'The live account holds a position or a working order (the input of mode). Omitted when it cannot be read.' }
+            build: { type: string, enum: [release, testkit], description: 'testkit only in a build compiled with the testkit feature (decision D1), which may route the live arm to a loopback stub; a release build never can.' }
     ReconcileReport:
       type: object
       required: [account_id, balanced, cash_ledger, cash_account, unknown_submissions, open_breaks, egress_enabled, checked_at]
@@ -2785,6 +2975,25 @@ components:
         revoked_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
         revocable: { type: boolean, description: 'True when a live-access row with a broker choice, limits, authority or unlock exists, also after expiry: the UI keeps "Revoke live authority" enabled. Revoking is always accepted.' }
         revision: { type: integer, minimum: 0 }
+        baseline: { $ref: '#/components/schemas/LiveBaselineSummary' }
+    LiveBaselineSummary:
+      type: object
+      description: "Read-only summary of the newest desk.live_baseline row: what the live venue account held at GO LIVE (written in the unlock transaction from the broker reading). Absent until a GO LIVE recorded one. Never written through the API."
+      required: [captured_at, cash, position_count, positions]
+      additionalProperties: false
+      properties:
+        captured_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        cash: { $ref: '#/components/schemas/Decimal', description: 'Venue cash at GO LIVE (2 dp).' }
+        position_count: { type: integer, minimum: 0 }
+        positions:
+          type: array
+          items:
+            type: object
+            required: [symbol, qty]
+            additionalProperties: false
+            properties:
+              symbol: { type: string, description: 'Venue symbol exactly as the venue reported it.' }
+              qty: { $ref: '#/components/schemas/Decimal' }
     LiveBrokerInput:
       type: object
       required: [broker, alias, ref]

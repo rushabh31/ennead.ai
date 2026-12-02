@@ -46,6 +46,12 @@ The `alpaca-live` gateway starts only with `DESK_LIVE_TRADING=enabled`, the live
 
 </Callout>
 
+## Watching the live worker
+
+The compose overlay `deploy/compose.live.yaml` gives `account-worker-live` a healthcheck, `deskctl worker-health --local`. It reads the live writer lease as the worker role (no venue call) and is unhealthy only when that lease has lapsed while a live position is open, so a worker that idles with nothing live is healthy. Docker only marks the container; it does not restart it.
+
+From the host, `deskctl worker-health` prints the live block of the health report (worker lease, open live venue break, build) and exits non-zero when any is unhealthy; `deskctl doctor` adds the same rows and a baseline row. `deskctl live-check` is a read-only pre-flight of the live account (four GETs: account, configuration, positions, clock) that prints no key. `deskctl live revoke --reason` revokes live authority; there is no unlock command. The checklist and the kill procedure are in `docs/runbooks/live.md`. Alpaca live has never been exercised against the real service.
+
 ## `lease.rs`: writer lease and epoch
 
 `desk.account.writer_epoch` is the fencing token; `desk.account_writer_lease` holds the owner and expiry (30 seconds, `LEASE_SECS` in `crates/storage/src/lease.rs`). The functions in `services/account-worker/src/lease.rs` delegate to `storage::lease`:

@@ -837,6 +837,7 @@ mod admission_live_override {
             BrokerReading {
                 broker_account_ref: "LIVE-1".into(),
                 cash: dec!(5000),
+                positions: Vec::new(),
             },
             true,
             at(),

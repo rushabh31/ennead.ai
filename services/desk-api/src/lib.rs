@@ -39,9 +39,11 @@ pub struct AppState {
     pub session_keys: crate::models::SessionKeyStore,
     /// In-memory platform state (heartbeats, rate-limit buckets), owned by task D.
     pub platform: crate::platform::PlatformState,
-    /// Where Market runs' pair statistics come from. Always `NoCalibration` in production (no
-    /// calibrated model exists for real symbols, and none is ever read from files or
-    /// configuration); a test may replace it in code with its own labelled calibration.
+    /// Where Market runs' pair statistics come from. In production this is `StoredOrNone`: a Market
+    /// run loads the tenant's usable stored calibrations (written only by the operator's calibrate
+    /// job, approved for live only by a person) and, with none usable, abstains with
+    /// `NO_MODEL_SUPPORT` exactly as `NoCalibration` does. Nothing is read from files or
+    /// configuration; a test may replace it in code with its own labelled calibration.
     pub scoring: Arc<dyn storage::scoring::ScoringSource>,
 }
 
@@ -54,7 +56,7 @@ impl AppState {
             clock: Arc::new(SystemClock),
             session_keys: Default::default(),
             platform: Default::default(),
-            scoring: Arc::new(storage::scoring::NoCalibration),
+            scoring: Arc::new(storage::scoring::StoredOrNone),
         }
     }
 }

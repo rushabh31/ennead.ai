@@ -53,7 +53,7 @@ async fn platform_every_contract_operation_is_routed(pool: PgPool) {
     let ops = operations();
     assert_eq!(
         ops.len(),
-        120,
+        124,
         "operation count changed; update the routers"
     );
     let user = format!("Bearer {}", app.seeded.token);

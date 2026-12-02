@@ -8,6 +8,7 @@ import { api, apiX, type Schemas } from '../../api/client';
 import type { AccountGuards, GuardKey, LiveAccess, LiveAccessStep } from '../../api/types';
 import { toast } from '../../shell/toast';
 import { useLoad } from '../../state/hooks';
+import { useSharedRead } from '../../state/reads';
 import { useStore, type Store } from '../../state/store';
 
 export type { AccountGuards, GuardKey, LiveAccess };
@@ -122,24 +123,10 @@ export const guardApi = {
 
 export const getHealth = () => api.getHealth({});
 
-/**
- * The health report's `live` block (live-readiness design, "Frozen interfaces"). The generated schema does not carry it
- * yet: S4 must expose it on `GET /v1/admin/health-report` as `live`. Absent (an older server) means no live notice.
- */
-export interface LiveHealth {
-  operator_enabled: boolean;
-  mode: 'full' | 'exits_only' | 'off';
-  live_ready: boolean;
-  blocked_reason: string | null;
-  authority_expires_at: string | null;
-  revoked_at: string | null;
-  /** absent = unknown: the shell shows no banner for it */
-  worker_healthy?: boolean;
-  worker_lease_expires_at?: string | null;
-  venue_break?: { kind: string; opened_at: string; detail: string } | null;
-  live_exposure?: string;
-  build?: 'release' | 'testkit';
-}
-export type HealthReportLive = Awaited<ReturnType<typeof api.getHealthReport>> & { live?: LiveHealth; egress?: { live?: string } };
-export const getHealthReport = () => api.getHealthReport({}) as Promise<HealthReportLive>;
+/** The health report with its `live` block (frozen contract, `HealthReport.live`). Absent means the server could not state it. */
+export type HealthReportLive = Awaited<ReturnType<typeof api.getHealthReport>>;
+export type LiveHealth = NonNullable<HealthReportLive['live']>;
+export const getHealthReport = () => api.getHealthReport({});
+/** The one shared read of the live book's health (shell banner, Go live, run buttons share it). */
+export const useLiveHealth = (on = true) => useSharedRead(on ? 'health-report:live' : undefined, getHealthReport, 15_000).data;
 export { useStore };

@@ -12,6 +12,7 @@ import { Badge, Btn, EnvPill, Head, LinkTo, Pill, Row } from '../ui/primitives';
 import { useAgentsStore } from './agents/data';
 import { useStore } from '../state/store';
 import { waiting } from './common';
+import { Calibrations } from './calibrations/Calibrations';
 
 type Strategy = Schemas['StrategyVersion'];
 
@@ -41,6 +42,7 @@ function StrategyCard({ listed }: { listed: Strategy }) {
         <LinkTo label="Compare in evaluation lab" route="lab" />
       </div>
       <ApprovalForm id={s.strategy_version_id} />
+      <Calibrations id={s.strategy_version_id} />
     </>
   );
 }

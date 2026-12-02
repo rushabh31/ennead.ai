@@ -524,6 +524,10 @@ pub(crate) fn to_source_error(e: BrokerError) -> SourceError {
         BrokerError::Rejected { code, message } => {
             SourceError::Refused(format!("{code} {message}"))
         }
+        // Order rejections never come from a data read; treated like any other refusal.
+        BrokerError::InsufficientQty { message } | BrokerError::WashTrade { message } => {
+            SourceError::Refused(message)
+        }
         BrokerError::SchemaDrift(m) => SourceError::Schema(m),
         BrokerError::Scope(m) => SourceError::SymbolNotAllowed(m),
         BrokerError::Unsupported(m) => SourceError::Unsupported(m),

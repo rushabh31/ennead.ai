@@ -1,12 +1,17 @@
 //! Owner: task B1. The single writer of an account: lease, session driver, dispatch, booking,
 //! supervision and reconciliation.
 mod booking;
+pub mod calibrate; // market calibration D (stub by P0)
+pub mod calibration_monitor; // market calibration G (stub by P0)
 mod dispatch;
 pub mod driver;
 mod feed;
 mod gateway;
+mod guards;
 pub mod ingest; // BE-MARKET
 pub mod lease;
+pub mod market_scan; // market calibration I (stub by P0)
+mod obs;
 pub mod reconcile;
 mod settle;
 mod supervisor;
@@ -43,7 +48,7 @@ fn worker_id_from(configured: Option<String>) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub database_url: String,
     /// `DESK_WORKER_ID` plus a per-process suffix, else a random id per process. The writer lease
@@ -66,6 +71,26 @@ pub struct WorkerConfig {
     /// otherwise (user decision D3, `LiveMode::ExitsOnly`). Never true for any other gateway's
     /// orders to matter: the live gate is consulted for Alpaca live intents only.
     pub live_trading: bool,
+}
+
+/// Never prints the database URL (it carries the worker's password) or any key: `alpaca` has its
+/// own redacting `Debug`.
+impl std::fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("database_url", &"<redacted>")
+            .field("worker_id", &self.worker_id)
+            .field("gateway", &self.gateway)
+            .field("sim_state_dir", &self.sim_state_dir)
+            .field("fixtures_dir", &self.fixtures_dir)
+            .field("strategies_dir", &self.strategies_dir)
+            .field("alpaca", &self.alpaca)
+            .field("reconcile_interval", &self.reconcile_interval)
+            .field("sim_faults", &self.sim_faults)
+            .field("decision_deadline", &self.decision_deadline)
+            .field("live_trading", &self.live_trading)
+            .finish()
+    }
 }
 
 const PAPER_API: &str = "https://paper-api.alpaca.markets";
@@ -289,15 +314,27 @@ impl WorkerConfig {
                     secret("DESK_ALPACA_KEY_ID_FILE", "/run/secrets/alpaca_key_id"),
                     &key_id,
                 )?;
+                // The fixed live hosts, unless a testkit build was given a loopback stub (the
+                // three stub variables, read only with the `testkit` feature; anything but a
+                // loopback IP literal fails the start, with no fallback to the real host).
+                let stub = stub_endpoints(cfg!(feature = "testkit"))?;
+                let (base_url, stream_url, loopback) = match stub.as_ref() {
+                    Some(e) => (
+                        e.base_url().unwrap_or(LIVE_API).to_owned(),
+                        e.stream_url().unwrap_or(LIVE_STREAM).to_owned(),
+                        true,
+                    ),
+                    None => (LIVE_API.to_owned(), LIVE_STREAM.to_owned(), false),
+                };
                 Some(AlpacaConfig {
-                    base_url: LIVE_API.into(),
-                    stream_url: LIVE_STREAM.into(),
+                    base_url,
+                    stream_url,
                     key_id,
                     secret: secret(
                         "DESK_ALPACA_LIVE_SECRET_FILE",
                         "/run/secrets/alpaca_live_secret",
                     )?,
-                    allow_non_paper_host_for_tests: false,
+                    allow_non_paper_host_for_tests: loopback,
                     symbol_map: parse_symbol_map(
                         &var("DESK_ALPACA_LIVE_SYMBOL_MAP").unwrap_or_default(),
                     )?,
@@ -432,19 +469,34 @@ async fn serves(
     Ok(serving(ctx, tenant, account, env).await? == Serving::Yes)
 }
 
-/// The Alpaca live configuration of this worker's live keys and hosts.
-fn live_config(alpaca: &AlpacaConfig) -> AlpacaLiveConfig {
+/// The loopback stub endpoints of the three stub variables (decision D1), read only when
+/// `enabled` (a build with the `testkit` feature): otherwise the environment is not even looked
+/// at, so a release build ignores them. `Err` fails the start when a variable is set but is not a
+/// loopback IP literal, or the base and stream URLs are not both set.
+fn stub_endpoints(enabled: bool) -> anyhow::Result<Option<brokers::host_policy::LiveEndpoints>> {
+    if !enabled {
+        return Ok(None);
+    }
+    Ok(brokers::host_policy::live_endpoints_from_env()?)
+}
+
+/// The Alpaca live configuration of this worker's live keys and hosts: the fixed live hosts. Only
+/// a testkit build or a unit test may carry a loopback stub in `alpaca` (from [`stub_endpoints`]
+/// or a mock), and the sealed host policy of the brokers crate still refuses anything but a
+/// loopback IP literal there, and the real live host in such a build. The error is a refusal to
+/// build the config; it never falls back to the real host.
+fn live_config(alpaca: &AlpacaConfig) -> anyhow::Result<AlpacaLiveConfig> {
     let credentials = AlpacaCredentials::new(
         AlpacaVenue::Live,
         alpaca.key_id.clone(),
         alpaca.secret.clone(),
     );
-    AlpacaLiveConfig {
-        base_url: alpaca.base_url.clone(),
-        stream_url: alpaca.stream_url.clone(),
-        allow_loopback_for_tests: alpaca.allow_non_paper_host_for_tests,
-        ..AlpacaLiveConfig::new(credentials, alpaca.symbol_map.clone())
+    let mut cfg = AlpacaLiveConfig::new(credentials, alpaca.symbol_map.clone());
+    if cfg!(any(test, feature = "testkit")) && alpaca.allow_non_paper_host_for_tests {
+        cfg.base_url = alpaca.base_url.clone();
+        cfg.stream_url = alpaca.stream_url.clone();
     }
+    Ok(cfg)
 }
 
 /// What the live venue looks like to this worker's live keys (R1-6, V-1, V-3).
@@ -529,17 +581,32 @@ async fn read_live_venue(
         .alpaca
         .as_ref()
         .context("the Alpaca live gateway needs credentials")?;
-    let live = live_config(alpaca);
+    let live = live_config(alpaca)?;
+    // LS2-1: a venue (or a stub) may echo request headers in an error body; the live key id and
+    // secret never reach a log line, `venue_health`, a break's details or a lease refusal.
+    let secrets = [alpaca.key_id.as_str(), alpaca.secret.as_str()];
+    let clean = |why: String| storage::venue_health::scrub(&why, &secrets);
     let timed = |e: tokio::time::error::Elapsed| e.to_string();
     let account_read = tokio::time::timeout(PROBE_DEADLINE, read_live_account(&live))
         .await
         .map_err(timed)
-        .and_then(|r| r.map_err(|e| e.to_string()));
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(clean);
     let configuration =
         tokio::time::timeout(PROBE_DEADLINE, read_live_account_configuration(&live))
             .await
             .map_err(timed)
-            .and_then(|r| r.map_err(|e| e.to_string()));
+            .and_then(|r| r.map_err(|e| e.to_string()))
+            .map_err(clean);
+    record_venue_read(
+        pool,
+        tenant,
+        account,
+        &account_read,
+        &configuration,
+        &secrets,
+    )
+    .await;
     let expected = row.external_account_ref.clone();
     let verified = account_read
         .as_ref()
@@ -550,6 +617,52 @@ async fn read_live_venue(
         judge_live_venue(account_read, configuration, &expected),
         verified,
     ))
+}
+
+/// Records one read of the live venue in `venue_health` (the running failure count): a read that
+/// failed or timed out counts, and the third in a row raises the `venue_unreadable` alert (the
+/// break is opened by the caller, as before). Best effort: a storage error is logged and never
+/// changes what the read decided (the guards read `venue_health` themselves and fail closed).
+async fn record_venue_read(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    account_read: &Result<AlpacaLiveAccount, String>,
+    configuration: &Result<AlpacaAccountConfiguration, String>,
+    secrets: &[&str],
+) {
+    let now = SystemClock.now();
+    // Scrubbed again here (idempotent) so that no caller can hand this function raw venue text:
+    // the reason is logged and stored, capped at 200 chars.
+    let failure = account_read
+        .as_ref()
+        .err()
+        .map(|why| format!("account read: {why}"))
+        .or_else(|| {
+            configuration
+                .as_ref()
+                .err()
+                .map(|why| format!("configuration read: {why}"))
+        })
+        .map(|why| storage::venue_health::scrub(&why, secrets));
+    let Some(why) = failure else {
+        match storage::venue_health::record_ok(pool, tenant, account, now).await {
+            Ok(()) => {}
+            Err(error) => tracing::error!(%error, %account, "venue read not recorded"),
+        }
+        return;
+    };
+    obs::inc(obs::Counter::VenueReadFailed);
+    tracing::warn!(target: "desk_worker::venue", %account, reason = %why, "live venue read failed");
+    match storage::venue_health::record_failure(pool, tenant, account, now, &why).await {
+        // `record_failure` itself opens the `venue_unreadable` break and writes its alert.
+        Ok(health) if health.unreadable() => {
+            tracing::error!(page = "operator", %account,
+                failures = health.consecutive_failures, "live venue unreadable");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!(%error, %account, "venue failure not recorded"),
+    }
 }
 
 /// Whether the account has anything open; unreadable counts as open.
@@ -684,6 +797,9 @@ async fn ensure_account(
             )
             .await?;
         }
+        if ctx.cfg.gateway == GatewayKind::AlpacaLive {
+            open_symbol_map_breaks(ctx, tenant, account).await;
+        }
         storage::dispatch::abandon_in_flight(&ctx.pool, tenant, account, epoch - 1).await?;
         // R-D 7: from here the epoch is kept. A venue that cannot be read now must not stop the
         // stops, exits, cancels and flattens of this account: the sweep is best-effort.
@@ -696,6 +812,36 @@ async fn ensure_account(
         ctx.epochs.lock().await.remove(&account);
     }
     recovered.map(|()| true)
+}
+
+/// A live worker whose symbol map sends a desk symbol to another venue ticker still starts (the
+/// adapter refuses its buys, so that an exposed account can be supervised and closed), but it
+/// opens one critical break naming each such entry, and `guards::entry_hold` routes no entry for
+/// that symbol whatever happens to the break. Stops and exits still go. Best effort: a break that
+/// cannot be recorded is logged (the per-symbol refusal does not depend on it).
+async fn open_symbol_map_breaks(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) {
+    let Some(alpaca) = ctx.cfg.alpaca.as_ref() else {
+        return;
+    };
+    for (desk, venue) in guards::non_identity(&alpaca.symbol_map) {
+        let problem = format!(
+            "The live worker's symbol map sends {desk} to {venue}. A live entry for {desk} would \
+             buy a different stock with real money, so none is routed; stops and exits still go."
+        );
+        tracing::error!(page = "operator", %account, %desk, %venue,
+            "live symbol map is not the identity: no entry is routed for this symbol");
+        if let Err(error) = storage::booking::open_venue_break(
+            &ctx.pool,
+            tenant,
+            account,
+            &guards::symbol_break_ref(&desk),
+            &problem,
+        )
+        .await
+        {
+            tracing::error!(%error, %account, %desk, "symbol map break not recorded");
+        }
+    }
 }
 
 /// The reference of the break a failed venue sweep holds open until a sweep succeeds.
@@ -766,6 +912,14 @@ async fn forsake(ctx: &WorkerCtx, schedule: &mut Schedule, tenant: TenantId, acc
         storage::reconcile::writer_conflict(&ctx.pool, tenant, account, worker).await
     {
         tracing::error!(%error, %account, "writer conflict not recorded");
+    }
+}
+
+/// Records a lease this process holds. A lease new to this process starts with no sweep on
+/// record, so that its first sweep is due at once (LS2-3).
+fn adopt(schedule: &mut Schedule, tenant: TenantId, account: AccountId, env: Environment) {
+    if schedule.leases.insert(account, (tenant, env)).is_none() {
+        schedule.reconciled.remove(&account);
     }
 }
 
@@ -908,7 +1062,7 @@ async fn renew_leases(ctx: &WorkerCtx, schedule: &mut Schedule) {
         }
         let worker = &ctx.cfg.worker_id;
         match lease::renew(&ctx.pool, tenant, account, env, epoch, worker).await {
-            Ok(()) => {}
+            Ok(()) => lease::note_renewed(account),
             Err(StorageError::Fenced) => forsake(ctx, schedule, tenant, account).await,
             Err(error) => tracing::error!(%error, %account, "lease renewal failed"),
         }
@@ -922,9 +1076,7 @@ async fn pass(ctx: &WorkerCtx, schedule: &mut Schedule) -> anyhow::Result<()> {
     for tenant in storage::clock::tenants_with_work(&ctx.pool).await? {
         for (account, env) in storage::lease::leased_accounts(&ctx.pool, tenant).await? {
             match take(ctx, schedule, tenant, account, env).await {
-                Ok(true) => {
-                    schedule.leases.insert(account, (tenant, env));
-                }
+                Ok(true) => adopt(schedule, tenant, account, env),
                 Ok(false) => {
                     schedule.leases.remove(&account);
                 }
@@ -948,7 +1100,7 @@ async fn pass(ctx: &WorkerCtx, schedule: &mut Schedule) -> anyhow::Result<()> {
                 if !take(ctx, schedule, tenant, account, work.environment).await? {
                     return Ok(());
                 }
-                schedule.leases.insert(account, (tenant, work.environment));
+                adopt(schedule, tenant, account, work.environment);
                 reconcile_if_due(ctx, schedule, tenant, account).await?;
                 for run in &work.runs {
                     // The bar the run's previous step processed: the clock only ever ticks
@@ -1023,16 +1175,97 @@ async fn reconcile_if_due(
     tenant: TenantId,
     account: AccountId,
 ) -> anyhow::Result<()> {
-    let due = schedule
-        .reconciled
-        .entry(account)
-        .or_insert_with(|| Instant::now() + ctx.cfg.reconcile_interval);
+    // LS2-3: the first sweep on a fresh lease runs at once (an account never swept is due now),
+    // not one interval after it.
+    let due = schedule.reconciled.entry(account).or_insert_with(Instant::now);
     if Instant::now() >= *due {
         *due = Instant::now() + ctx.cfg.reconcile_interval;
         abandon_stale_attempts(ctx, tenant, account).await;
         sweep_best_effort(ctx, tenant, account).await?;
+        if ctx.cfg.gateway == GatewayKind::AlpacaLive {
+            alert_open_breaks(ctx, tenant, account).await;
+            live_housekeeping(ctx, tenant, account).await;
+        }
     }
     Ok(())
+}
+
+/// Per sweep of the live account: the flag-off exposure warning (informational, blocks nothing)
+/// and the escalation of live entries stuck in `submission_unknown`. Best effort.
+async fn live_housekeeping(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) {
+    if let Err(error) = storage::live_access::note_exposure_flag_off(
+        &ctx.pool,
+        tenant,
+        account,
+        ctx.cfg.live_trading,
+    )
+    .await
+    {
+        tracing::error!(%error, %account, "flag-off exposure warning not kept");
+    }
+    if let Err(error) =
+        storage::alerts::escalate_unknown_entries(&ctx.pool, tenant, account, 120).await
+    {
+        tracing::error!(%error, %account, "unknown entries not escalated");
+    }
+}
+
+/// Alerts the operator to the open breaks of the live account that mean real shares are at risk:
+/// shares without a venue stop (`unprotected_position`, `uncovered_quantity`; the stale ones are
+/// the 30 s rule that cut a part-filled entry short) and an unreadable venue. One row per break
+/// (keyed by its id), best effort: it never fails the sweep.
+async fn alert_open_breaks(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) {
+    let breaks = async {
+        let mut tx = storage::tx::scoped_read(&ctx.pool, tenant).await?;
+        let rows = storage::reconcile::list_breaks(
+            &mut tx,
+            account,
+            storage::reconcile::BreakFilter::Open,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, StorageError>(rows)
+    }
+    .await;
+    let rows = match breaks {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(%error, %account, "open breaks not read for alerts");
+            return;
+        }
+    };
+    for b in rows {
+        let reference = b
+            .details
+            .get("ref")
+            .and_then(|r| r.as_str())
+            .unwrap_or_default();
+        let kind = match (b.kind.as_str(), reference) {
+            ("uncovered_quantity", r) if r.starts_with("uncovered:stale") => {
+                storage::alerts::kind::ENTRY_CANCELLED_UNPROTECTED
+            }
+            (domain::live::break_kind::UNPROTECTED_POSITION | "uncovered_quantity", _) => {
+                storage::alerts::kind::UNPROTECTED_SHARES
+            }
+            _ => continue,
+        };
+        let key = format!("break:{}", b.break_id);
+        obs::raise(
+            &ctx.pool,
+            tenant,
+            account,
+            &key,
+            kind,
+            storage::alerts::AlertSeverity::Critical,
+            serde_json::json!({
+                "break_id": b.break_id.to_string(),
+                "break_kind": b.kind,
+                "ref": reference,
+                "opened_at": b.created_at.to_rfc3339(),
+            }),
+        )
+        .await;
+    }
 }
 
 /// One broker account serves one desk account: the bound one, while this worker holds it. When
@@ -1054,6 +1287,32 @@ async fn poll_feed(ctx: &WorkerCtx, schedule: &mut Schedule) -> anyhow::Result<(
     if schedule.restart_when_bound && rows.len() == 1 {
         schedule.bound = true;
         return Ok(());
+    }
+    // LS2-3: the bound live account is held and swept on its reconcile interval whether or not it
+    // has work, while live access is unlocked or it holds live exposure (fills, stops and manual
+    // activity arrive at any time). A read that fails counts as needed.
+    if ctx.cfg.gateway == GatewayKind::AlpacaLive && rows.len() == 1 {
+        let row = &rows[0];
+        if !schedule.leases.contains_key(&row.account) {
+            let needed = storage::live_access::needs_service(&ctx.pool, row.tenant, row.account)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, account = %row.account, "live service need not read");
+                    true
+                });
+            if needed {
+                match take(ctx, schedule, row.tenant, row.account, Environment::Live).await {
+                    Ok(true) => adopt(schedule, row.tenant, row.account, Environment::Live),
+                    Ok(false) => {}
+                    Err(error) if is_fenced(&error) => {
+                        forsake(ctx, schedule, row.tenant, row.account).await;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, account = %row.account, "live takeover failed");
+                    }
+                }
+            }
+        }
     }
     let mut held = rows.iter().filter_map(|row| {
         schedule
@@ -1097,7 +1356,7 @@ fn adapter(cfg: &WorkerConfig) -> anyhow::Result<Arc<dyn BrokerAdapter>> {
         (None, GatewayKind::AlpacaPaper) => bail!("the Alpaca paper gateway needs credentials"),
         // Live keys and hosts only (`new_live` refuses the paper host and paper keys).
         (Some(alpaca), GatewayKind::AlpacaLive) => {
-            Arc::new(AlpacaPaperAdapter::new_live(live_config(alpaca))?)
+            Arc::new(AlpacaPaperAdapter::new_live(live_config(alpaca)?)?)
         }
         (None, GatewayKind::AlpacaLive) => bail!("the Alpaca live gateway needs credentials"),
         (_, kind) => Arc::new(gateway::Unavailable(kind)),
@@ -1556,6 +1815,9 @@ pub async fn run(cfg: WorkerConfig, shutdown: CancellationToken) -> anyhow::Resu
     }
 }
 
+/// How often the worker logs its counters as one structured event.
+const COUNTERS_EVERY: Duration = Duration::from_secs(60);
+
 /// How long an `alpaca-live` worker without `DESK_LIVE_TRADING` and without exposure idles before
 /// it looks at the account again.
 const NO_EXPOSURE_RECHECK: Duration = Duration::from_secs(30);
@@ -1753,7 +2015,12 @@ async fn run_worker(
         ..Schedule::default()
     };
     tracing::info!(worker = %ctx.cfg.worker_id, gateway = ctx.cfg.gateway.as_str(), "account worker started");
+    let mut counters_at = Instant::now() + COUNTERS_EVERY;
     while !ctx.shutdown.is_cancelled() {
+        if Instant::now() >= counters_at {
+            obs::log_snapshot();
+            counters_at = Instant::now() + COUNTERS_EVERY;
+        }
         let result = tokio::select! {
             result = async {
                 renew_leases(&ctx, &mut schedule).await;
@@ -1774,9 +2041,49 @@ async fn run_worker(
             () = ctx.shutdown.cancelled() => {}
         }
     }
+    alert_stopping_with_exposure(&ctx).await;
     cancel_working_entries_on_shutdown(&ctx).await;
     mark_in_flight_unknown(&ctx).await;
+    obs::log_snapshot();
     Ok(Exit::Shutdown)
+}
+
+/// A live worker that is stopping while its account holds exposure (positions, working orders,
+/// unknown submissions) leaves that exposure on its resting stop, with nobody supervising it
+/// until a worker starts again: an alert row per held live account, best effort.
+async fn alert_stopping_with_exposure(ctx: &WorkerCtx) {
+    if ctx.cfg.gateway != GatewayKind::AlpacaLive {
+        return;
+    }
+    let held: Vec<AccountId> = ctx.epochs.lock().await.keys().copied().collect();
+    let Ok(tenants) = storage::clock::tenants_with_work(&ctx.pool).await else {
+        return;
+    };
+    for tenant in tenants {
+        for account in &held {
+            // Row-level security makes the exposure read empty under any other tenant.
+            let open = match storage::connections::open_exposure(&ctx.pool, tenant, *account).await
+            {
+                Ok(open) => open,
+                Err(error) => vec![format!("exposure unreadable: {error}")],
+            };
+            if open.is_empty() {
+                continue;
+            }
+            tracing::error!(page = "operator", %account, exposure = %open.join(", "),
+                "the live worker is stopping while its account holds exposure");
+            obs::raise(
+                &ctx.pool,
+                tenant,
+                *account,
+                &format!("worker_stopping:{account}:{}", ctx.cfg.worker_id),
+                storage::alerts::kind::WORKER_STOPPING_WITH_EXPOSURE,
+                storage::alerts::AlertSeverity::Critical,
+                serde_json::json!({ "worker_id": ctx.cfg.worker_id, "exposure": open }),
+            )
+            .await;
+        }
+    }
 }
 
 /// Partly filled entry window (by design on a real venue: a stop cannot rest while the entry buy
@@ -2003,7 +2310,19 @@ mod tests {
             decision_deadline: Duration::from_secs(345),
             live_trading: true,
         };
-        let live = adapter(&cfg(LIVE_API)).expect("live host");
+        // The tests build brokers with the testkit feature, whose sealed host policy refuses the
+        // real live host (a stub build can never send a real order) and takes loopback only.
+        assert!(
+            adapter(&cfg(LIVE_API)).is_err(),
+            "a testkit build never takes the real live host"
+        );
+        let mut stub = cfg(LIVE_API);
+        if let Some(a) = stub.alpaca.as_mut() {
+            a.base_url = "http://127.0.0.1:9".into();
+            a.stream_url = "ws://127.0.0.1:9/stream".into();
+            a.allow_non_paper_host_for_tests = true;
+        }
+        let live = adapter(&stub).expect("loopback stub");
         assert_eq!(live.kind(), GatewayKind::AlpacaLive);
         assert!(adapter(&cfg(PAPER_API)).is_err(), "never the paper host");
         let mut none = cfg(LIVE_API);
@@ -2224,6 +2543,7 @@ mod tests {
         let reading = BrokerReading {
             broker_account_ref: "LIVE-1".into(),
             cash: rust_decimal::Decimal::from(5000),
+            positions: Vec::new(),
         };
         live_access::unlock(&api, tenant, user, "GO LIVE", reading, true, now)
             .await
@@ -2301,6 +2621,16 @@ mod tests {
             )
             .await,
         );
+        // An entry also needs a venue read within 2 x the reconcile interval (LS2-2).
+        assert_eq!(
+            refusal(&live, market).await.unwrap(),
+            Some("local:live_disabled"),
+            "no venue read yet"
+        );
+        storage::venue_health::record_ok(&live.pool, tenant, account, SystemClock.now())
+            .await
+            .unwrap();
+        pin_approved_calibration(&owner, tenant, seed.ids.user, intent.get()).await;
         assert_eq!(refusal(&live, market).await.unwrap(), None);
         assert_eq!(refusal(&live, LiveAction::Exit).await.unwrap(), None);
         assert_eq!(
@@ -2327,6 +2657,57 @@ mod tests {
             Some("local:live_disabled")
         );
         assert_eq!(refusal(&live, LiveAction::Exit).await.unwrap(), None);
+    }
+
+    /// LS2-4: a calibration revoked between T1 and send stops a Market entry at send; an exit
+    /// never reads it.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_calibration_revoked_before_the_send_stops_a_market_entry(owner: sqlx::PgPool) {
+        use domain::live::{LiveAction, RunSource};
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let live = context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await;
+        unlock_live(&owner, &seed).await;
+        let intent = crate::live_entry::approved_live_entry(
+            &owner,
+            tenant,
+            seed.ids.user,
+            seed.ids.paper_account,
+            seed.ids.mandate,
+            account,
+            SystemClock.now(),
+        )
+        .await;
+        storage::venue_health::record_ok(&live.pool, tenant, account, SystemClock.now())
+            .await
+            .unwrap();
+        let market = LiveAction::Entry {
+            run_source: RunSource::Market,
+            automatic: false,
+        };
+        let send = |action| dispatch::live_refusal(&live, tenant, account, intent, action, None);
+        // A stored-scored run carries a `calibrations` key in its run.created snapshot (CS
+        // narrowing); without a pin it is refused at send as at T1.
+        sqlx::query(
+            "INSERT INTO desk.trace_event (tenant_id, run_id, seq, event_id, event_type, account_id,
+               environment, correlation_id, producer, producer_key, occurred_at, summary, payload)
+             SELECT i.tenant_id, d.run_id, 1, gen_random_uuid(), 'run.created', i.account_id,
+                    i.environment, gen_random_uuid(), 'api', 'test-run-created', now(), 'created',
+                    '{\"snapshot\":{\"calibrations\":[]}}'::jsonb
+               FROM desk.order_intent i
+               JOIN desk.decision d ON d.tenant_id = i.tenant_id AND d.decision_id = i.decision_id
+              WHERE i.intent_id = $1",
+        )
+        .bind(intent.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        assert_eq!(send(market).await.unwrap(), Some("local:live_disabled"));
+        let cal = pin_approved_calibration(&owner, tenant, seed.ids.user, intent).await;
+        assert_eq!(send(market).await.unwrap(), None);
+        revoke_calibration(&owner, tenant, seed.ids.user, cal).await;
+        assert_eq!(send(market).await.unwrap(), Some("local:live_disabled"));
+        assert_eq!(send(LiveAction::Exit).await.unwrap(), None);
     }
 
     /// User decision D3 (2026-12-01): an `alpaca-live` worker without DESK_LIVE_TRADING exits
@@ -3489,6 +3870,393 @@ mod tests {
             state, "canceled",
             "queued, sent and resolved after shutdown"
         );
+    }
+
+    /// LS2-4: pins an approved live calibration to the run of `intent` (as the superuser), so that
+    /// the send-time `check_pinned` of a Market entry passes. Returns the calibration id.
+    async fn pin_approved_calibration(
+        owner: &sqlx::PgPool,
+        tenant: domain::ids::TenantId,
+        user: domain::ids::UserId,
+        intent: domain::ids::IntentId,
+    ) -> uuid::Uuid {
+        let (run, connection, version, manifest): (uuid::Uuid, uuid::Uuid, String, String) =
+            sqlx::query_as(
+                "SELECT d.run_id,
+                        (SELECT connection_id FROM desk.broker_connection
+                          WHERE tenant_id = i.tenant_id ORDER BY connection_id LIMIT 1),
+                        d.proposal->>'strategy_version',
+                        (SELECT content_digest FROM desk.strategy_version
+                          WHERE strategy_version_id = d.proposal->>'strategy_version')
+                   FROM desk.order_intent i
+                   JOIN desk.decision d ON d.tenant_id = i.tenant_id AND d.decision_id = i.decision_id
+                  WHERE i.intent_id = $1",
+            )
+            .bind(intent.as_uuid())
+            .fetch_one(owner)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let digest = format!("sha256:{}", id.simple());
+        sqlx::query(
+            "INSERT INTO desk.calibration (tenant_id, calibration_id, digest, label, connection_id,
+               symbol, strategy_version_id, manifest_digest, method_version, params, cost_model, seed,
+               feed, universe_size, data_from, data_to, selection_from, selection_to, evaluation_from,
+               evaluation_to, data_digest, family_size, signals, unfilled, selection_trades,
+               sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio,
+               model_support, capacity_ok, lambda, reserved_capital, valid_until)
+             VALUES ($1, $2, $3, 'cal-test', $4, 'AAPL', $5, $6, 'calib@1', '{}', '{}', 42, 'iex', 3,
+               current_date - 120, current_date, current_date - 120, current_date - 90,
+               current_date - 89, current_date, 'sha256:aa', 1, 120, 4, 20, 84, 31, 4.5, 1.2, 18, 9,
+               2.5, true, true, 0.1, 2000, timestamptz '2100-01-01')",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id)
+        .bind(&digest)
+        .bind(connection)
+        .bind(&version)
+        .bind(&manifest)
+        .execute(owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.calibration_event (tenant_id, calibration_id, action, actor_user_id)
+             VALUES ($1, $2, 'approve_live', $3)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id)
+        .bind(user.as_uuid())
+        .execute(owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.calibration_use (tenant_id, run_id, calibration_id, calibration_digest,
+               symbol, strategy_version_id, environment, used_at)
+             VALUES ($1, $2, $3, $4, 'AAPL', $5, 'live', now())",
+        )
+        .bind(tenant.as_uuid())
+        .bind(run)
+        .bind(id)
+        .bind(&digest)
+        .bind(&version)
+        .execute(owner)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// LS2-4: revokes the calibration (as the superuser): a Market entry that pinned it is refused at
+    /// its send.
+    async fn revoke_calibration(
+        owner: &sqlx::PgPool,
+        tenant: domain::ids::TenantId,
+        user: domain::ids::UserId,
+        id: uuid::Uuid,
+    ) {
+        sqlx::query(
+            "INSERT INTO desk.calibration_event (tenant_id, calibration_id, action, actor_user_id)
+             VALUES ($1, $2, 'revoke', $3)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id)
+        .bind(user.as_uuid())
+        .execute(owner)
+        .await
+        .unwrap();
+    }
+
+    async fn mount_clock(server: &wiremock::MockServer, is_open: bool) {
+        use wiremock::matchers::{method, path};
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v2/clock"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "timestamp": "2026-12-02T15:00:00Z",
+                    "is_open": is_open,
+                    "next_open": "2026-12-03T14:30:00Z",
+                    "next_close": "2026-12-02T21:00:00Z"
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// P3: a live entry is held at send when the venue clock says closed, when it cannot be read,
+    /// and when `venue_health` is missing or unreadable; an open clock with a healthy venue passes.
+    /// Nothing here reaches any host but the loopback mock.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_live_entry_is_held_when_the_venue_is_closed_unreadable_or_unknown(
+        owner: sqlx::PgPool,
+    ) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let now = SystemClock.now();
+        let base = || context(&owner, GatewayKind::AlpacaLive, "SELECT 1");
+        // No credentials: held.
+        let none = base().await;
+        assert_eq!(
+            guards::entry_hold(&none, tenant, account, "AAPL").await,
+            Some(guards::Hold::NoCredentials)
+        );
+        let open = live_venue("LIVE-1", "ACTIVE").await;
+        mount_clock(&open, true).await;
+        let ctx = with_live_venue(base().await, &open);
+        // The venue was never read: held (fail closed).
+        assert!(matches!(
+            guards::entry_hold(&ctx, tenant, account, "AAPL").await,
+            Some(guards::Hold::HealthUnknown(_))
+        ));
+        storage::venue_health::record_ok(&ctx.pool, tenant, account, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            guards::entry_hold(&ctx, tenant, account, "AAPL").await,
+            None
+        );
+        // Closed clock: held.
+        let closed = live_venue("LIVE-1", "ACTIVE").await;
+        mount_clock(&closed, false).await;
+        let ctx_closed = with_live_venue(base().await, &closed);
+        assert_eq!(
+            guards::entry_hold(&ctx_closed, tenant, account, "AAPL").await,
+            Some(guards::Hold::VenueClosed)
+        );
+        // Unreadable clock (no clock endpoint mounted): held.
+        let silent = live_venue("LIVE-1", "ACTIVE").await;
+        let ctx_silent = with_live_venue(base().await, &silent);
+        assert!(matches!(
+            guards::entry_hold(&ctx_silent, tenant, account, "AAPL").await,
+            Some(guards::Hold::ClockUnreadable(_))
+        ));
+        // Three failed reads in a row: held, whatever the clock says.
+        for _ in 0..storage::venue_health::UNREADABLE_AFTER {
+            storage::venue_health::record_failure(&ctx.pool, tenant, account, now, "timeout")
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            guards::entry_hold(&ctx, tenant, account, "AAPL").await,
+            Some(guards::Hold::VenueUnreadable(_))
+        ));
+        // A renamed symbol is held before any read.
+        let mut renamed = (*ctx.cfg).clone();
+        if let Some(a) = renamed.alpaca.as_mut() {
+            a.symbol_map.insert("SYN:KITE".into(), "AAPL".into());
+        }
+        let ctx_map = WorkerCtx {
+            cfg: Arc::new(renamed),
+            ..ctx
+        };
+        assert!(matches!(
+            guards::entry_hold(&ctx_map, tenant, account, "SYN:KITE").await,
+            Some(guards::Hold::SymbolMapped { .. })
+        ));
+    }
+
+    /// P3: a non-identity entry in the live symbol map opens a critical break naming it.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_non_identity_live_symbol_opens_a_critical_break(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let venue = live_venue("LIVE-1", "ACTIVE").await;
+        let ctx = with_live_venue(
+            context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await,
+            &venue,
+        );
+        let mut cfg = (*ctx.cfg).clone();
+        if let Some(a) = cfg.alpaca.as_mut() {
+            a.symbol_map.insert("SYN:KITE".into(), "AAPL".into());
+            a.symbol_map.insert("MSFT".into(), "MSFT".into());
+        }
+        let ctx = WorkerCtx {
+            cfg: Arc::new(cfg),
+            ..ctx
+        };
+        open_symbol_map_breaks(&ctx, tenant, account).await;
+        let refs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT details->>'ref', severity FROM desk.reconciliation_break
+              WHERE account_id = $1 AND status = 'open'",
+        )
+        .bind(account.as_uuid())
+        .fetch_all(&owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            refs,
+            vec![(
+                "live_symbol_map:SYN:KITE".to_string(),
+                "critical".to_string()
+            )]
+        );
+    }
+
+    /// P3: a live lease with too little left is renewed before a send; a lease another writer took
+    /// is fenced, never renewed.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_send_renews_a_short_lease_and_a_fenced_writer_stops(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let ctx = context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await;
+        let epoch = storage::lease::acquire(&ctx.pool, tenant, account, Environment::Live, "w")
+            .await
+            .unwrap();
+        ctx.epochs.lock().await.insert(account, epoch);
+        sqlx::query("UPDATE desk.account_writer_lease SET lease_expires_at = now() + interval '2 seconds' WHERE account_id = $1")
+            .bind(account.as_uuid())
+            .execute(&owner)
+            .await
+            .unwrap();
+        let before = obs::get(obs::Counter::LeaseRenewedBeforeSend);
+        assert!(
+            guards::ensure_runway(&ctx, tenant, account, Environment::Live, epoch, true)
+                .await
+                .unwrap()
+        );
+        assert!(obs::get(obs::Counter::LeaseRenewedBeforeSend) > before);
+        // Another writer takes the account: this epoch is fenced.
+        storage::lease::acquire(&ctx.pool, tenant, account, Environment::Live, "other")
+            .await
+            .ok();
+        sqlx::query(
+            "UPDATE desk.account SET writer_epoch = writer_epoch + 1 WHERE account_id = $1",
+        )
+        .bind(account.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        let fenced = guards::ensure_runway(&ctx, tenant, account, Environment::Live, epoch, true).await;
+        assert!(fenced.as_ref().err().is_some_and(is_fenced), "{fenced:?}");
+    }
+
+    /// LS2-1: a venue error that echoes the request headers never reaches `venue_health`, the
+    /// judged venue text or the log reason with the live key id or secret in it.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_venue_error_echoing_the_keys_is_scrubbed_before_it_is_stored(owner: sqlx::PgPool) {
+        use wiremock::matchers::{method, path};
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, live) = (seed.ids.tenant, seed.ids.live_account);
+        unlock_live(&owner, &seed).await;
+        let venue = wiremock::MockServer::start().await;
+        let echo = "forbidden: APCA-API-KEY-ID: live-k APCA-API-SECRET-KEY: live-s \
+                    key live-k secret live-s";
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v2/account"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string(echo))
+            .mount(&venue)
+            .await;
+        let ctx = with_live_venue(
+            context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await,
+            &venue,
+        );
+        let (judged, _) = read_live_venue(&ctx.pool, &ctx.cfg, tenant, live)
+            .await
+            .unwrap();
+        let health = storage::venue_health::state(&ctx.pool, tenant, live)
+            .await
+            .unwrap()
+            .expect("a failed read is recorded");
+        let stored = health.last_error.expect("the reason");
+        assert!(stored.contains("account read"), "{stored}");
+        assert!(stored.chars().count() <= 200 + "account read: ".len());
+        for text in [format!("{judged:?}"), stored] {
+            assert!(
+                !text.contains("live-k") && !text.contains("live-s"),
+                "key material in {text}"
+            );
+        }
+    }
+
+    /// LS2-3: the bound live account is held (taken) and swept without any work while live access
+    /// is unlocked, and the first sweep of a fresh lease runs at once.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn an_idle_unlocked_live_account_is_held_and_swept_at_once(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, live) = (seed.ids.tenant, seed.ids.live_account);
+        unlock_live(&owner, &seed).await;
+        let venue = live_venue("LIVE-1", "ACTIVE").await;
+        let ctx = with_live_venue(
+            context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await,
+            &venue,
+        );
+        let mut schedule = Schedule::default();
+        assert_eq!(leases(&owner).await, 0);
+        poll_feed(&ctx, &mut schedule).await.unwrap();
+        assert!(
+            schedule.leases.contains_key(&live),
+            "an unlocked live account with no work is taken"
+        );
+        assert_eq!(leases(&owner).await, 1);
+        // A held account is swept on the first look, not one interval later: age the last good
+        // read and look once.
+        let old = SystemClock.now() - chrono::Duration::hours(1);
+        storage::venue_health::record_ok(&ctx.pool, tenant, live, old)
+            .await
+            .unwrap();
+        schedule.reconciled.clear();
+        reconcile_if_due(&ctx, &mut schedule, tenant, live)
+            .await
+            .unwrap();
+        let ok = storage::venue_health::state(&ctx.pool, tenant, live)
+            .await
+            .unwrap()
+            .and_then(|h| h.last_ok_at)
+            .expect("read");
+        assert!(ok > old + chrono::Duration::minutes(30), "swept at once");
+    }
+
+    /// LS2-7: a lease whose remainder cannot be read after renewal refuses an entry's send and
+    /// never an exit's.
+    #[test]
+    fn an_unreadable_remainder_refuses_only_entries() {
+        let unreadable = || Err(StorageError::Conflict("db down".into()));
+        assert!(!guards::runway_after_renewal(unreadable(), true).unwrap());
+        assert!(guards::runway_after_renewal(unreadable(), false).unwrap());
+        let ok = || Ok(Duration::from_secs(30));
+        assert!(guards::runway_after_renewal(ok(), true).unwrap());
+        assert!(guards::runway_after_renewal(ok(), false).unwrap());
+        let short = || Ok(Duration::from_secs(1));
+        assert!(!guards::runway_after_renewal(short(), false).unwrap());
+        assert!(guards::runway_after_renewal(Err(StorageError::Fenced), false).is_err());
+    }
+
+    /// P3: the release build ignores the stub variables (not even parsed); a worker config of this
+    /// crate never carries the database password in its `Debug`.
+    #[test]
+    fn stub_variables_are_ignored_unless_enabled_and_debug_redacts_the_database_url() {
+        // Even an invalid value is not parsed while the feature is off.
+        std::env::set_var("DESK_ALPACA_LIVE_BASE_URL", "https://evil.example");
+        assert!(stub_endpoints(false).unwrap().is_none());
+        if cfg!(feature = "testkit") {
+            assert!(
+                stub_endpoints(true).is_err(),
+                "a non-loopback host fails the start"
+            );
+        }
+        std::env::remove_var("DESK_ALPACA_LIVE_BASE_URL");
+        let cfg = WorkerConfig {
+            database_url: "postgres://desk_worker:hunter2@db/desk".into(),
+            worker_id: "w".into(),
+            gateway: GatewayKind::Simulator,
+            sim_state_dir: PathBuf::new(),
+            fixtures_dir: PathBuf::new(),
+            strategies_dir: PathBuf::new(),
+            alpaca: Some(AlpacaConfig {
+                base_url: LIVE_API.into(),
+                stream_url: LIVE_STREAM.into(),
+                key_id: "KEYID-SECRET".into(),
+                secret: "SECRET-VALUE".into(),
+                allow_non_paper_host_for_tests: false,
+                symbol_map: Default::default(),
+            }),
+            reconcile_interval: Duration::from_secs(30),
+            sim_faults: sim::SimFaults::default(),
+            decision_deadline: Duration::from_secs(345),
+            live_trading: false,
+        };
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("SECRET-VALUE"), "{shown}");
+        assert!(shown.contains("<redacted>"));
     }
 
     /// An unsent paper entry of the seeded paper account (inserted as the superuser), routed to

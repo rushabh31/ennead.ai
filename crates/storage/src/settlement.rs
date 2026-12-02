@@ -573,6 +573,31 @@ fn market_body(mut body: Value, market: bool) -> Value {
     body
 }
 
+/// The calibration a Market run was scored from (its `calibration_use` row): label and digest, for
+/// the receipt (design 11.6). None for a run scored without a stored calibration, so the receipt
+/// of a fixture run, and its digest, are unchanged.
+async fn calibration_fact(tx: &mut Tx<'_>, run: RunId) -> Result<Option<Value>, StorageError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT c.label, c.digest
+           FROM desk.calibration_use u
+           JOIN desk.calibration c
+             ON c.tenant_id = u.tenant_id AND c.calibration_id = u.calibration_id
+          WHERE u.tenant_id = desk.current_tenant() AND u.run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|(label, digest)| json!({ "label": label, "digest": digest })))
+}
+
+/// Adds the optional `calibration` fact; omitted when there is none.
+fn with_calibration(mut body: Value, fact: &Option<Value>) -> Value {
+    if let (Some(f), Some(o)) = (fact, body.as_object_mut()) {
+        o.insert("calibration".into(), f.clone());
+    }
+    body
+}
+
 /// Evidence a Market run saw at its start: the vendor-news refs of its `run.created` snapshot.
 async fn market_evidence(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<String>, StorageError> {
     let refs: Option<Value> = sqlx::query_scalar(
@@ -990,7 +1015,11 @@ pub async fn settle_receipt(
         },
         reconciled_at: (status == "final").then_some(at),
     };
-    let mut body = market_body(project_receipt(&inputs), fx.is_none());
+    let calibration = calibration_fact(tx, run_id).await?;
+    let mut body = with_calibration(
+        market_body(project_receipt(&inputs), fx.is_none()),
+        &calibration,
+    );
     if previous
         .as_ref()
         .is_some_and(|p| substance(p) == substance(&body))
@@ -1007,7 +1036,10 @@ pub async fn settle_receipt(
             "previous_net_contribution": p["net_contribution"],
             "net_contribution": body["net_contribution"],
         }));
-        body = market_body(project_receipt(&inputs), fx.is_none());
+        body = with_calibration(
+            market_body(project_receipt(&inputs), fx.is_none()),
+            &calibration,
+        );
     }
     let event = trace::append(
         tx,

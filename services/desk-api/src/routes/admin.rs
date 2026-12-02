@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use domain::digest::sha256_hex;
 use domain::enums::GatewayKind;
 use domain::fixture::SessionFixture;
-use domain::ids::AccountId;
+use domain::ids::{AccountId, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use storage::reconcile::{BreakDto, BreakFilter, DisposeInput, Disposition, ReconcileReportDto};
@@ -109,6 +109,70 @@ async fn market_feed(
     Some((name, at, healthy))
 }
 
+/// Longest `venue_break.detail` served (an operator sentence, not a log).
+const VENUE_BREAK_DETAIL_MAX: usize = 200;
+
+/// Whether an open break is a venue break of the live book: a critical `venue_unreadable`,
+/// `unprotected_position` or `live_baseline_drift`, or the critical `external_activity` break the
+/// worker opens for a live venue it cannot accept (reference `live_venue:...`).
+fn is_venue_break(b: &BreakDto) -> bool {
+    b.severity == "critical"
+        && match b.kind.as_str() {
+            "venue_unreadable" | "unprotected_position" | "live_baseline_drift" => true,
+            "external_activity" => b
+                .details
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.starts_with("live_venue:")),
+            _ => false,
+        }
+}
+
+/// The short operator reason of a venue break: its stored `problem` or `reason`, else the kind.
+fn venue_break_detail(b: &BreakDto) -> String {
+    let text = ["problem", "reason"]
+        .iter()
+        .find_map(|k| b.details.get(*k).and_then(Value::as_str))
+        .unwrap_or(b.kind.as_str());
+    text.chars().take(VENUE_BREAK_DETAIL_MAX).collect()
+}
+
+/// Adds what only the live account's own rows can say to the health `live` block: the writer
+/// lease (`worker_healthy`, `worker_lease_expires_at`), the newest open venue break and whether
+/// the account holds exposure. A field whose read fails is left out: unknown is never reported
+/// healthy.
+async fn live_operator_facts(
+    state: &AppState,
+    tenant: TenantId,
+    account: AccountId,
+    block: &mut Value,
+) {
+    let Ok(mut t) = tx::scoped_read(&state.pool, tenant).await else {
+        return;
+    };
+    // Wall clock: the lease is written against the database's clock, never the sim clock.
+    let wall = Utc::now();
+    if let Ok(expires) = storage::lease::live_expiry(&mut t, account).await {
+        block["worker_healthy"] = json!(expires.is_some_and(|at| at > wall));
+        block["worker_lease_expires_at"] = json!(expires);
+    }
+    if let Ok(open) = reconcile::list_breaks(&mut t, account, BreakFilter::Open).await {
+        let newest = open
+            .iter()
+            .filter(|b| is_venue_break(b))
+            .max_by_key(|b| b.created_at);
+        block["venue_break"] = match newest {
+            Some(b) => json!({"kind": b.kind, "opened_at": b.created_at,
+                              "detail": venue_break_detail(b)}),
+            None => Value::Null,
+        };
+    }
+    if let Ok(exposure) = storage::live_access::live_exposure(&mut t, account).await {
+        block["live_exposure"] = json!(exposure);
+    }
+    let _ = t.commit().await;
+}
+
 /// getHealthReport
 async fn get_health_report(
     State(state): State<AppState>,
@@ -147,26 +211,35 @@ async fn get_health_report(
             .ok();
     let live_egress = live_trading && live_view.as_ref().is_some_and(|view| view.live_ready);
     let live_block = match &live_view {
-        Some(view) => storage::live_access::live_mode(
-            &state.pool,
-            principal.tenant,
-            view.account_id,
-            live_trading,
-        )
-        .await
-        .ok()
-        .map(|mode| {
-            // Only what the server can state today: the worker, venue-break and build facts are
-            // left out, and a reader treats a missing field as unknown.
-            json!({
-                "mode": mode.as_str(),
-                "operator_enabled": live_trading,
-                "live_ready": view.live_ready,
-                "blocked_reason": view.blocked_reason,
-                "authority_expires_at": view.authority_expires_at,
-                "revoked_at": view.revoked_at,
-            })
-        }),
+        Some(view) => {
+            let mode = storage::live_access::live_mode(
+                &state.pool,
+                principal.tenant,
+                view.account_id,
+                live_trading,
+            )
+            .await
+            .ok();
+            match mode {
+                Some(mode) => {
+                    let mut block = json!({
+                        "mode": mode.as_str(),
+                        "operator_enabled": live_trading,
+                        "live_ready": view.live_ready,
+                        "blocked_reason": view.blocked_reason,
+                        "authority_expires_at": view.authority_expires_at,
+                        "revoked_at": view.revoked_at,
+                        // The compiled build, never guessed: `testkit` may route the live arm to
+                        // a loopback stub, a release build never can (decision D1).
+                        "build": brokers::host_policy::build_kind(),
+                    });
+                    live_operator_facts(&state, principal.tenant, view.account_id, &mut block)
+                        .await;
+                    Some(block)
+                }
+                None => None,
+            }
+        }
         None => None,
     };
     let fixtures = fixtures(&state).await;

@@ -2,6 +2,7 @@
 //! filled quantity on both channels; one that lacks the cumulative quantity is schema drift, never
 //! keyed some other way (the other channel would then book it a second time). Nothing here
 //! contacts a real Alpaca host.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::{BrokerAdapter, BrokerEvent};

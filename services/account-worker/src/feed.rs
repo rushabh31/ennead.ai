@@ -65,6 +65,19 @@ impl Feed {
                     self.open = None;
                 }
                 Some(Some(event)) => {
+                    crate::obs::inc(crate::obs::Counter::StreamEvent);
+                    // M5: the stream's own age, per event and on a disconnect.
+                    if let Err(error) = storage::reconcile::record_stream_event(
+                        &ctx.pool,
+                        target.tenant,
+                        target.account,
+                        ctx.cfg.gateway,
+                        storage::reconcile::TRADE_UPDATES_STREAM,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "stream event not stamped");
+                    }
                     // A failed event is recovered by the next sweep; the stream goes on.
                     if let Err(error) = apply(ctx, target, event).await {
                         if crate::is_fenced(&error) {

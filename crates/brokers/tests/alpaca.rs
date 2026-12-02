@@ -1,3 +1,4 @@
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::alpaca::{probe_account, AlpacaAccountProbe, AlpacaConfig, AlpacaPaperAdapter};

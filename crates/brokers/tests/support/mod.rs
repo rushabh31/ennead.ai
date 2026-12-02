@@ -1,5 +1,6 @@
 //! Offline venue mocks. Everything binds 127.0.0.1:0.
 #![allow(dead_code)]
+#[cfg(feature = "testkit")]
 pub mod alpaca;
 pub mod mcp;
 

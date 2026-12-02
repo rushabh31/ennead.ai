@@ -188,6 +188,54 @@ async fn venue_run(
     Ok(())
 }
 
+/// R4-B: reads, by client order id, each acknowledged live stop the open-order listing did not
+/// show. The listing itself was complete (an order it could not read fails the whole reading).
+/// A stop is `Gone` when the venue has no such order or it ended without filling (canceled,
+/// expired, rejected); a read that fails leaves the stop out, so it is never written off.
+async fn stop_checks(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    account: AccountId,
+    open_orders: &[String],
+) -> storage::reconcile::VenueChecks {
+    use storage::reconcile::{StopRead, VenueChecks};
+    let missing =
+        match storage::reconcile::missing_stops(&ctx.pool, tenant, account, open_orders).await {
+            Ok(missing) => missing,
+            Err(error) => {
+                tracing::warn!(%error, %account, "stops missing from the listing not read");
+                return VenueChecks::default();
+            }
+        };
+    let mut stops = std::collections::BTreeMap::new();
+    for client in missing {
+        let lookup = OrderLookup::ByClientId(client.clone());
+        match ctx.adapter.get_order(&lookup).await {
+            Ok(None) => {
+                stops.insert(client, StopRead::Gone);
+            }
+            Ok(Some(order)) => {
+                let ended = matches!(order.status.as_str(), "canceled" | "expired" | "rejected");
+                stops.insert(
+                    client,
+                    if ended {
+                        StopRead::Gone
+                    } else {
+                        StopRead::Working
+                    },
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, %account, "stop not point-read; it is not written off");
+            }
+        }
+    }
+    VenueChecks {
+        listing_complete: true,
+        stops,
+    }
+}
+
 /// R2-7: reads the shared broker account's cash, positions and open orders and compares them with
 /// the books. Returns the broker's cash. A venue that cannot be read, or a comparison that could
 /// not be made, is an error (an unreadable listing also opens a schema-drift break): the sweep
@@ -259,13 +307,16 @@ pub(crate) async fn compare_shared(
         .as_ref()
         .map(|alpaca| alpaca.symbol_map.clone())
         .unwrap_or_default();
-    let compared = storage::reconcile::compare_shared_venue_mapped(
+    // R4-B: a live stop the listing lacks is point-read before reconcile may write it off.
+    let checks = stop_checks(ctx, tenant, account, &reading.open_orders).await;
+    let compared = storage::reconcile::compare_shared_venue_checked(
         &ctx.pool,
         tenant,
         account,
         &reading,
         &order_symbols,
         &sent_under,
+        &checks,
     )
     .await;
     match compared {

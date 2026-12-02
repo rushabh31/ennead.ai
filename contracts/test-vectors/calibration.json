@@ -1,0 +1,172 @@
+{
+  "_doc": "Golden values for the market calibration statistics (docs/superpowers/specs/2026-12-01-market-calibration-design.md section 4.6). Hand-derived; asserted by crates/calibration/tests/{stats,run}.rs. Do not re-derive in a test.",
+  "method_version": "calib@1",
+  "cluster_mean": {
+    "series": [
+      [
+        "2026-01-02",
+        "1"
+      ],
+      [
+        "2026-01-02",
+        "3"
+      ],
+      [
+        "2026-01-05",
+        "2"
+      ],
+      [
+        "2026-01-06",
+        "-1"
+      ],
+      [
+        "2026-01-06",
+        "0"
+      ],
+      [
+        "2026-01-07",
+        "4"
+      ]
+    ],
+    "mean": "1.5",
+    "trades": 6,
+    "sessions": 4,
+    "se": "0.9329364235",
+    "se_tolerance": "0.0000000001",
+    "derivation": "S_g = 4, 2, -1, 4 and n_g = 2, 1, 2, 1; r_g = S_g - 1.5 n_g = 1, 0.5, -4, 2.5; sum(r_g^2) = 23.5; se = sqrt(4/3 * 23.5) / 6",
+    "sum_r2": "23.5"
+  },
+  "bonferroni_z": {
+    "alpha": "0.10",
+    "tolerance": "0.00000001",
+    "cases": [
+      {
+        "family_size": 1,
+        "z": "1.2815515655"
+      },
+      {
+        "family_size": 2,
+        "z": "1.6448536270"
+      },
+      {
+        "family_size": 10,
+        "z": "2.3263478740"
+      }
+    ]
+  },
+  "pair_seed": {
+    "algorithm": "u64 from the first 8 bytes (big-endian) of sha256(\"{seed}|{symbol}|{strategy_version_id}\")",
+    "cases": [
+      {
+        "seed": 42,
+        "symbol": "SPY",
+        "strategy_version_id": "event-continuation@6",
+        "pair_seed": 5857333153820305075
+      },
+      {
+        "seed": 42,
+        "symbol": "AAPL",
+        "strategy_version_id": "trend-following@1",
+        "pair_seed": 1624820849598653635
+      },
+      {
+        "seed": 7,
+        "symbol": "SPY",
+        "strategy_version_id": "event-continuation@6",
+        "pair_seed": 3809475111546095220
+      }
+    ]
+  },
+  "stop_floor": {
+    "manifest": "strategies/market/trend-following/manifest.json",
+    "reserved_capital": "2000.00",
+    "cost": {
+      "half_spread_bp": "3",
+      "stop_slippage_bp": "5",
+      "fee_per_execution": "0.10"
+    },
+    "value": "23.588",
+    "derivation": "2000 * (105.94 + 2*3 + 5) / 10000 + 2 * 0.10"
+  },
+  "rounding": {
+    "ev_net": "half-even, 2 dp",
+    "lower_bound": "toward negative infinity, 2 dp",
+    "es95": "up (toward positive infinity), 2 dp",
+    "stress_ratio": "up, 4 dp",
+    "cases": [
+      {
+        "field": "ev_net",
+        "input": "1.005",
+        "expected": "1.00"
+      },
+      {
+        "field": "ev_net",
+        "input": "1.015",
+        "expected": "1.02"
+      },
+      {
+        "field": "ev_net",
+        "input": "-1.005",
+        "expected": "-1.00"
+      },
+      {
+        "field": "lower_bound",
+        "input": "0.019",
+        "expected": "0.01"
+      },
+      {
+        "field": "lower_bound",
+        "input": "-0.001",
+        "expected": "-0.01"
+      },
+      {
+        "field": "lower_bound",
+        "input": "3.20",
+        "expected": "3.20"
+      },
+      {
+        "field": "es95",
+        "input": "23.5881",
+        "expected": "23.59"
+      },
+      {
+        "field": "es95",
+        "input": "23.58",
+        "expected": "23.58"
+      },
+      {
+        "field": "stress_ratio",
+        "input": "2.00001",
+        "expected": "2.0001"
+      },
+      {
+        "field": "stress_ratio",
+        "input": "2",
+        "expected": "2"
+      }
+    ]
+  },
+  "bootstrap": {
+    "alpha": "0.10",
+    "resamples": 4000,
+    "k": 400,
+    "constant_series_lcb": "2"
+  },
+  "assess_rounding": {
+    "_doc": "run::assess on a constant B series (se 0, bootstrap equal): rounding of ev_net (half-even), lower_bound (down), es95 (up) and stress_ratio (up, 4 dp), each chosen so that nearest rounding would differ.",
+    "manifest": "strategies/market/trend-following/manifest.json",
+    "stop_slippage_bp": "5.015",
+    "stop_floor": "23.591",
+    "b_trade": "3.019",
+    "a_loss": "-100",
+    "ev_net": "3.02",
+    "lower_bound": "3.01",
+    "es95": "23.60",
+    "stress_ratio": "4.2390",
+    "nearest_would_be": {
+      "lower_bound": "3.02",
+      "es95": "23.59",
+      "stress_ratio": "4.2389"
+    }
+  }
+}

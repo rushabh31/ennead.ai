@@ -616,6 +616,7 @@ async fn unlock_live(w: &World) -> chrono::DateTime<chrono::Utc> {
     let reading = BrokerReading {
         broker_account_ref: "PA-LIVE-0001".into(),
         cash: dec("5000.00"),
+        positions: Vec::new(),
     };
     live_access::unlock(&api, tenant, user, "GO LIVE", reading, true, now)
         .await

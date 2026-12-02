@@ -1,5 +1,6 @@
 /** Mock `desk()` strip: five account stats and "New research run" (v8 addendum #4 keeps stats → `.grow` → button). */
 import { useStore } from '../../state/store';
+import { useLiveHealth } from '../admin/data';
 import { moneyStr, smoney } from '../../ui/format';
 import { Btn, Empty, Notice } from '../../ui/primitives';
 import { isNeg, startRun } from './data';
@@ -22,6 +23,7 @@ export function Strip() {
   // R-H 9: the book named here is the store's (`mode`), the one `summary` was read for. The Paper / Live switch
   // (theme/book) can be a frame ahead of the store, and a label taken from it would put "Live equity" over paper figures.
   const { summary, errors, liveAccess, mode: env } = useStore();
+  const liveHealth = useLiveHealth(env === 'live');
   if (!summary)
     return (
       <section className="card strip" aria-label="Account at a glance">
@@ -61,7 +63,7 @@ export function Strip() {
         </Stat>
       ) : null}
       <span className="grow" />
-      <Btn label="New research run" action="newRun" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready)} />
+      <Btn label="New research run" action="newRun" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready, liveHealth?.live?.mode === 'exits_only')} />
     </section>
   );
 }

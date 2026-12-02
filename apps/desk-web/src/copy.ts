@@ -39,6 +39,16 @@ export const copy = {
     liveVenueNotReady: 'Live venue not ready: new entries blocked; stops and exits still route.',
     liveExitsOnly:
       'Live trading is off. The desk is only closing your open live position: stops and exits route, no new entries.',
+    liveUnprotected:
+      'A live position is not fully protected by its stop. New entries are blocked; the desk is placing the stop again and exits still route.',
+    liveBaselineDrift:
+      'The live account no longer matches what it held when you unlocked. New entries are blocked; stops and exits still route.',
+    liveForeignHolding:
+      'The live account holds a position the desk did not open. The desk does not manage it; new entries are not blocked by this notice.',
+    liveExposureFlagOff:
+      'Live trading is off at the operator while the live account still holds exposure. Only stops and exits route.',
+    goLiveBaseline: 'Account at GO LIVE',
+    liveRunLocked: 'Live trading is off. The desk is only closing your open live position, so new live runs are locked.',
     liveTestBuild: 'Test build: live venue is a local stub.',
     liveEgressOff: 'Live egress is disabled. This halts every order, stops and exits included.',
     goLiveExitsOnly: 'Live trading is switched off at the operator. The desk is only closing your open live position, so unlocking stays locked until the operator turns it back on.',

@@ -11,8 +11,11 @@ pub mod tx;
 // Area modules. Note: inside this crate the `ledger` crate is `::ledger`.
 pub mod admission; // B2
 pub mod agent_exit; // team in the trade
+pub mod alerts; // live-readiness W0 (frozen), P2
 pub mod attention; // Ennead_8 A3
 pub mod booking; // B1
+pub mod calibration; // market calibration C1 (stub by P0)
+pub mod calibration_monitor; // market calibration G (stub by P0)
 pub mod clock; // B1
 pub mod connections; // D
 pub mod decisions; // B2
@@ -23,6 +26,7 @@ pub mod lease; // B1
 pub mod ledger; // G
 pub mod limits; // MND-2 (fix wave)
 pub mod live_access; // BE-LIVE
+pub mod live_baseline; // live-readiness W0 (frozen), P2
 pub mod mandates; // D
 pub mod market_data; // BE-MARKET
 pub mod market_proposal; // BE-MARKET4
@@ -43,12 +47,14 @@ pub mod research_read; // BE-ROOM
 pub mod run_evidence; // Ennead_8 A3
 pub mod runs_read; // D
 pub mod runs_room; // BE-ROOM
+pub mod scan; // LS2
 pub mod scoring; // BE-MARKET
 pub mod settlement; // G
 pub mod strategy_approval; // FIX-APPROVE
 pub mod summary; // G
 pub mod team_questions; // team questions
 pub mod usage; // G
+pub mod venue_health; // live-readiness W0 (frozen), P2
 pub mod workspace; // D
 
 pub use error::StorageError;

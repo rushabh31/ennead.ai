@@ -90,5 +90,42 @@
     "$comment": "PUT /v1/accounts/{accountId}/guards: in the live book these guards cannot be switched off (422 VALIDATION, nothing changes; DB CHECK account_guard_live_locked).",
     "locked_live": ["daily_loss", "stale_data", "uncovered", "authority_expiry"],
     "locked_paper": []
+  },
+  "readiness": {
+    "$comment": "Live readiness guards (docs/superpowers/plans/2026-12-01-live-readiness-plan.md W0; design docs/superpowers/specs/live/00-live-design.md 'Guard behaviour'). Not part of live_ready or live_gate (unchanged): each is checked at admission, at send (account-worker dispatch) or at unlock, on a live account only. An entry refusal is LIVE_DISABLED (local:live_disabled at dispatch) with the message below; an exit (stop, target, time stop, cancel, flatten) is never refused by these guards. lease_short is not a refusal: the send waits for the next renew, entries and exits alike. operator_disabled is the gate's existing refusal domain::live::LiveRefusal::OperatorDisabled of an entry while the operator flag is off, with or without live exposure, unchanged; exits_only_entry (domain::live::LiveRefusal::ExitsOnlyEntry) is the refusal of a buy sent under an exit's label in exits-only mode, not an entry row. foreign_holding is a warning and refuses nothing. baseline_unreadable is the 409 CONFLICT of POST /v1/live-access/unlock when the positions read fails. Failing closed: an unreadable input takes the refusing value. Severities are those the writer gives the break (domain::live::break_kind). Alpaca live has never been exercised against the real service.",
+    "break_kinds": {
+      "venue_unreadable": "critical",
+      "unprotected_position": "critical",
+      "live_baseline_drift": "critical",
+      "foreign_holding": "warning",
+      "live_exposure_flag_off": "warning"
+    },
+    "messages": {
+      "venue_closed": "Live entries are refused while the market is closed. Stops and exits still route.",
+      "venue_unreadable": "Live entries are paused: the live broker could not be read. Stops and exits still route.",
+      "unprotected_position": "Live entries are paused: a live position has no protective stop at the broker. Stops and exits still route.",
+      "live_baseline_drift": "Live entries are paused: the live broker account no longer matches what it held at GO LIVE. Stops and exits still route.",
+      "symbol_not_identity": "Live entries are refused for a symbol that maps to a different broker symbol.",
+      "baseline_unreadable": "The live broker account positions could not be read."
+    },
+    "columns": ["guard", "action", "expect"],
+    "cases": [
+      ["venue_closed", "entry", "venue_closed"],
+      ["venue_closed", "exit", null],
+      ["venue_unreadable", "entry", "venue_unreadable"],
+      ["venue_unreadable", "exit", null],
+      ["unprotected_position", "entry", "unprotected_position"],
+      ["unprotected_position", "exit", null],
+      ["live_baseline_drift", "entry", "live_baseline_drift"],
+      ["live_baseline_drift", "exit", null],
+      ["foreign_holding", "entry", null],
+      ["foreign_holding", "exit", null],
+      ["live_exposure_flag_off", "entry", "operator_disabled"],
+      ["live_exposure_flag_off", "exit", null],
+      ["symbol_not_identity", "entry", "symbol_not_identity"],
+      ["symbol_not_identity", "exit", null],
+      ["lease_short", "entry", "wait"],
+      ["lease_short", "exit", "wait"]
+    ]
   }
 }

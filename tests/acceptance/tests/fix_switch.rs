@@ -2,15 +2,13 @@
 //! product alone. The API runs as
 //! under the paper-broker overlay (`DESK_ALPACA_CHECK=worker`); the account worker trades against
 //! the offline Alpaca mock. No statement here writes routing with SQL.
-#[path = "../../../crates/brokers/tests/support/mod.rs"]
-mod mock;
 
 mod common;
 
 use account_worker::WorkerConfig;
 use common::*;
 use domain::enums::GatewayKind;
-use mock::alpaca::MockAlpaca;
+use brokers::testkit::alpaca::MockAlpaca;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -157,6 +155,8 @@ async fn flatten(desk: &Desk) {
 async fn alpaca_paper_is_switched_on_and_traded_and_then_stays() {
     let desk = desk().await;
     let venue = MockAlpaca::start().await;
+    // The venue's cash follows its fills, as a real one's does, so the cash comparison sees them.
+    venue.venue.lock().unwrap().track_cash = true;
     save_draft(&desk).await;
 
     let (status, body) = switch(&desk, "alpaca").await;

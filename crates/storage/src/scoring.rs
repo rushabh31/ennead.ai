@@ -2,11 +2,12 @@
 //!
 //! `strategy::score_pair` needs a calibrated expectancy (`ev_net`, its lower bound, tail risk
 //! `es95`) and a model-support flag. Fixture sessions carry those numbers in their pair rows
-//! (`FixtureScoring`). Real symbols have no calibration: the Market default is `NoCalibration`,
-//! under which every pair is skipped with `NO_MODEL_SUPPORT` and the run abstains, visibly. No
-//! score is ever invented, and fixture numbers are never copied onto real symbols. Tests may
-//! supply their own clearly labelled calibration through `ScoringSource`; production never loads
-//! one from files or configuration.
+//! (`FixtureScoring`). Real symbols are scored from the tenant's stored calibrations: the Market
+//! default is `StoredOrNone`, which makes the run load them (`calibration::load_for_run`, per run,
+//! inside the run's transaction). With none usable the fallback is exactly `NoCalibration`: every
+//! pair is skipped with `NO_MODEL_SUPPORT` and the run abstains, visibly. No score is ever
+//! invented, and fixture numbers are never copied onto real symbols. Tests may supply their own
+//! clearly labelled calibration through `ScoringSource`.
 use domain::enums::RejectionCode;
 use domain::fixture::SessionFixture;
 use rust_decimal::Decimal;
@@ -29,6 +30,31 @@ pub trait ScoringSource: Send + Sync {
     /// Shown in the transcript ("no calibration", "fixture pair rows", ...).
     fn label(&self) -> &str;
     fn calibration(&self, instrument_id: &str, strategy_version: &str) -> Option<Calibration>;
+    /// True: the Market run loads the tenant's stored calibrations and scores from them; this
+    /// source then only supplies the fallback (no calibration). Defaulted, so every existing
+    /// implementation keeps compiling (market calibration 7.1).
+    fn defers_to_stored(&self) -> bool {
+        false
+    }
+}
+
+/// Production default: stored calibrations when the tenant has usable ones, otherwise exactly
+/// `NoCalibration`. `market_runs::start_in_tx` acts on `defers_to_stored`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StoredOrNone;
+
+impl ScoringSource for StoredOrNone {
+    fn label(&self) -> &str {
+        "no calibration"
+    }
+
+    fn calibration(&self, _: &str, _: &str) -> Option<Calibration> {
+        None
+    }
+
+    fn defers_to_stored(&self) -> bool {
+        true
+    }
 }
 
 /// The Market default: no calibrated model exists for real symbols.

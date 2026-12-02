@@ -13,6 +13,7 @@ import { isTerminal } from '../../room/model';
 import { toast } from '../../shell/toast';
 import { useLoad } from '../../state/hooks';
 import { useStore } from '../../state/store';
+import { useLiveHealth } from '../admin/data';
 import { money, smoney } from '../../ui/format';
 import { Btn, Icon, LinkTo, agentColor } from '../../ui/primitives';
 import { openFlatten } from '../book/FlattenDialog';
@@ -71,6 +72,7 @@ export function AutoPanel({ fallback }: { fallback: ReactNode }) {
   // R-H 9: the book is the store's (the one these runs and mandates were read for), not the switch, which can be a
   // frame ahead: a live mandate must never get the paper book's authority button, even for one frame.
   const env = store.mode;
+  const liveHealth = useLiveHealth(env === 'live');
   const ui = useUi();
   const runId = selectRunId(runs, ui);
   const run = runs?.find((r) => r.run_id === runId);
@@ -182,7 +184,7 @@ export function AutoPanel({ fallback }: { fallback: ReactNode }) {
       <div className="actions">
         {fin ? (
           <>
-            <Btn label="Start a new run" action="newRun" style_="primary" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready)} />
+            <Btn label="Start a new run" action="newRun" style_="primary" onClick={() => startRun(env === 'live', !!liveAccess?.live_ready, liveHealth?.live?.mode === 'exits_only')} />
             {run.status === 'Closed' ? (
               <Btn label="See the receipt" action="receipt" arg={run.display_id} onClick={() => showReceipt(run.run_id, undefined, { displayId: run.display_id, status: 'Closed' })} />
             ) : null}

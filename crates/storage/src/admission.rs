@@ -511,6 +511,12 @@ async fn accept_in_tx(
             crate::limits::UNMARKED_MESSAGE.to_string(),
         )));
     }
+    // Market calibration 7.3: the calibration the run was scored from must still be usable now.
+    // Revoked, suspended or expired between the decision and T1 refuses the entry (paper:
+    // PolicyRejected, live: LiveDisabled). This narrows what T1 admits and widens nothing.
+    if run.is_market() {
+        crate::calibration::check_pinned(tx, d.run_id, d.environment, gate.now).await?;
+    }
     if live {
         // R3-6: only an approved, reviewed strategy version opens live risk.
         crate::live_access::check_strategy(tx, &d.proposal.strategy_version).await?;

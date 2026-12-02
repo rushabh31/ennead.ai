@@ -72,6 +72,11 @@ pub fn live_trading_from(value: Option<&str>) -> bool {
 impl ApiConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let mode = var("DESK_MODE").unwrap_or_else(|| "paper".into());
+        // Decision D1: a testkit build validates the live stub variables at startup (loopback IP
+        // literals only); a bad one fails the start with no fallback to the real host. A release
+        // build never reads them.
+        brokers::host_policy::live_endpoints_from_env()
+            .map_err(|e| anyhow::anyhow!("live stub endpoints: {e}"))?;
         Ok(Self {
             listen: var("DESK_LISTEN")
                 .unwrap_or_else(|| "127.0.0.1:8080".into())

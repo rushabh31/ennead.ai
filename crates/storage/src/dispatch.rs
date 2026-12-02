@@ -1346,9 +1346,17 @@ pub async fn record_outcome(
     .await
 }
 
+/// The `native_status` code stored for a venue refusal. The two live-arm refusals have explicit
+/// codes (never the Display text, which carries the venue's message): `positions.rs` matches
+/// `native_status LIKE '%wash_trade%'`.
+pub const WASH_TRADE_CODE: &str = "wash_trade";
+pub const INSUFFICIENT_QTY_CODE: &str = "insufficient_qty";
+
 fn error_code(error: &BrokerError) -> String {
     match error {
         BrokerError::Rejected { code, .. } => code.clone(),
+        BrokerError::WashTrade { .. } => WASH_TRADE_CODE.to_owned(),
+        BrokerError::InsufficientQty { .. } => INSUFFICIENT_QTY_CODE.to_owned(),
         other => other.to_string(),
     }
 }
@@ -2243,5 +2251,25 @@ mod tests {
             check(Some((dec!(0), dec!(100.05))), true),
             Some("local:stale_market_data")
         );
+    }
+
+    /// LS2-9: the two live-arm refusals have explicit codes, never the Display text (which
+    /// carries the venue's message); `positions.rs` still matches `%wash_trade%`.
+    #[test]
+    fn wash_trade_and_insufficient_qty_store_explicit_codes() {
+        let wash = BrokerError::WashTrade {
+            message: "potential wash trade detected, symbol AAPL".into(),
+        };
+        let qty = BrokerError::InsufficientQty {
+            message: "insufficient qty available for order".into(),
+        };
+        assert_eq!(error_code(&wash), "wash_trade");
+        assert_eq!(error_code(&qty), "insufficient_qty");
+        assert!(error_code(&wash).contains("wash_trade"));
+        let rejected = BrokerError::Rejected {
+            code: "halted".into(),
+            message: "m".into(),
+        };
+        assert_eq!(error_code(&rejected), "halted");
     }
 }

@@ -1,14 +1,12 @@
 //! Spec gate C: the account worker consumes the paper broker's trade-update stream and journals
 //! executions of orders the desk never sent. Runs against the offline Alpaca mock; the periodic
 //! sweep is set to one hour, so only the stream (and its reconnect backfill) can deliver anything.
-#[path = "../../../crates/brokers/tests/support/mod.rs"]
-mod mock;
 #[path = "../../../crates/storage/tests/b1/support.rs"]
 mod support;
 
 use account_worker::WorkerConfig;
 use domain::enums::GatewayKind;
-use mock::alpaca::{update, MockAlpaca};
+use brokers::testkit::alpaca::{update, MockAlpaca};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::PgPool;

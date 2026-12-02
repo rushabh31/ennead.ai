@@ -6,6 +6,7 @@ use brokers::conformance::{run, Report, ScenarioDriver};
 use brokers::simulator::SimulatorAdapter;
 use brokers::{BrokerAdapter, OrderLookup, SimFaults};
 use std::sync::Arc;
+#[cfg(feature = "testkit")]
 use support::alpaca::{AlpacaDriver, MockAlpaca};
 use support::mcp::{McpDriver, MockMcp};
 
@@ -134,10 +135,37 @@ async fn simulator_conforms() {
     );
 }
 
+#[cfg(feature = "testkit")]
 #[tokio::test]
 async fn alpaca_paper_conforms() {
     let mock = MockAlpaca::start().await;
     let adapter = mock.adapter();
+    let report = run(&adapter, &mut AlpacaDriver(&mock)).await;
+    check(
+        report,
+        &[
+            "endpoint_discovery",
+            "account_reads",
+            "submit_and_lookup",
+            "partial_fills",
+            "cancel_fill_race",
+            "unknown_write",
+            "reconnect",
+            "throttling",
+            "tenant_isolation",
+            "unsupported_operations",
+            "expired_auth",
+        ],
+    );
+}
+
+/// The live arm (against the loopback mock, never the real service) passes the same scenarios as
+/// the paper arm.
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn alpaca_live_conforms() {
+    let mock = MockAlpaca::start().await;
+    let adapter = mock.live_adapter();
     let report = run(&adapter, &mut AlpacaDriver(&mock)).await;
     check(
         report,

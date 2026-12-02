@@ -4,6 +4,7 @@ use axum::Router;
 
 pub mod admin;
 pub mod agent_exit;
+pub mod calibrations; // market calibration E (stub by P0)
 pub mod connections;
 pub mod economics;
 pub mod guards;
@@ -47,4 +48,5 @@ pub fn routes() -> Router<AppState> {
         .merge(internal_usage::routes())
         .merge(team_questions::routes())
         .merge(agent_exit::routes())
+        .merge(calibrations::routes())
 }

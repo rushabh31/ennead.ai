@@ -11,8 +11,8 @@ use axum::extract::State;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use brokers::alpaca::{
-    read_live_account, read_live_account_configuration, AlpacaCredentials, AlpacaLiveConfig,
-    AlpacaVenue,
+    read_live_account, read_live_account_configuration, read_live_positions, AlpacaCredentials,
+    AlpacaLiveConfig, AlpacaVenue,
 };
 use domain::error::{ApiError, ErrorCode};
 use domain::live::{ExpiryChoice, LiveAuthority, LiveLimits, LiveRefusal, UNLOCK_PHRASE};
@@ -175,8 +175,11 @@ struct UnlockBody {
 }
 
 /// The live key files: both variables must be set; nothing at a default path is used.
-#[cfg(not(test))]
 fn live_key_files() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(feature = "testkit")]
+    if let Some(files) = TEST_LIVE.with_borrow(|t| t.as_ref().map(|(files, _)| files.clone())) {
+        return Some(files);
+    }
     let file = |name: &str| {
         std::env::var_os(name)
             .filter(|v| !v.is_empty())
@@ -188,34 +191,52 @@ fn live_key_files() -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(feature = "testkit")]
 thread_local! {
-    /// Tests: (key files, loopback mock base url).
+    /// Testkit builds only: (key files, loopback mock base url) for one test thread, so tests in
+    /// one process can each run their own stub. Absent from a release build.
     pub(crate) static TEST_LIVE: std::cell::RefCell<Option<((PathBuf, PathBuf), String)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-fn live_key_files() -> Option<(PathBuf, PathBuf)> {
-    TEST_LIVE.with_borrow(|t| t.as_ref().map(|(files, _)| files.clone()))
-}
-
-/// The live host; in a test build a loopback mock may stand in.
-fn live_config(credentials: AlpacaCredentials) -> AlpacaLiveConfig {
+/// The live host. A release build can only name the fixed live host. A testkit build may route to
+/// a loopback stub (decision D1): the per-thread test stub, else the three stub variables, which
+/// are validated here (loopback IP literals only). A bad variable refuses; there is no fallback to
+/// the real host.
+fn live_config(credentials: AlpacaCredentials) -> Result<AlpacaLiveConfig, String> {
     let cfg = AlpacaLiveConfig::new(credentials, Default::default());
-    #[cfg(test)]
-    let cfg = match TEST_LIVE.with_borrow(|t| t.as_ref().map(|(_, base)| base.clone())) {
-        Some(base) => AlpacaLiveConfig {
-            base_url: base,
-            allow_loopback_for_tests: true,
-            ..cfg
-        },
-        None => cfg,
-    };
-    cfg
+    #[cfg(feature = "testkit")]
+    {
+        if let Some(base) = TEST_LIVE.with_borrow(|t| t.as_ref().map(|(_, base)| base.clone())) {
+            // The sealed host policy of the testkit build accepts only loopback IP literals.
+            return Ok(AlpacaLiveConfig {
+                base_url: base,
+                stream_url: "ws://127.0.0.1:1".to_owned(),
+                ..cfg
+            });
+        }
+        match brokers::host_policy::live_endpoints_from_env() {
+            Ok(Some(endpoints)) => Ok(cfg.with_endpoints(&endpoints)),
+            Ok(None) => Ok(cfg),
+            Err(_) => Err("the live stub endpoints are invalid.".to_owned()),
+        }
+    }
+    #[cfg(not(feature = "testkit"))]
+    Ok(cfg)
 }
 
-/// Reads the live broker account: its id and cash. Any failure refuses the unlock.
+/// Removes every secret value from a venue error before it can reach a client, and bounds its
+/// length. A venue (or a stub) may echo request headers in an error body.
+fn scrub(message: &str, secrets: &[&str]) -> String {
+    let mut out = message.to_owned();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        out = out.replace(secret, "[redacted]");
+    }
+    out.chars().take(200).collect()
+}
+
+/// Reads the live broker account: its id, cash and every position (the GO LIVE baseline). Any
+/// failure refuses the unlock, and no error carries key material.
 async fn read_broker() -> Result<BrokerReading, ApiError> {
     let unreadable = |why: &str| {
         ApiError::new(
@@ -232,11 +253,18 @@ async fn read_broker() -> Result<BrokerReading, ApiError> {
     let (key_id, secret) = live_key_files()
         .and_then(|(id, secret)| Some((read(id)?, read(secret)?)))
         .ok_or_else(|| unreadable("install the Alpaca live key files."))?;
-    let cfg = live_config(AlpacaCredentials::new(AlpacaVenue::Live, key_id, secret));
+    let secrets = [key_id.as_str(), secret.as_str()];
+    let clean = |e: &dyn std::fmt::Display| unreadable(&scrub(&e.to_string(), &secrets));
+    let cfg = live_config(AlpacaCredentials::new(
+        AlpacaVenue::Live,
+        key_id.clone(),
+        secret.clone(),
+    ))
+    .map_err(|why| unreadable(&why))?;
     let account = tokio::time::timeout(Duration::from_secs(10), read_live_account(&cfg))
         .await
         .map_err(|_| unreadable("Alpaca live did not answer in time."))?
-        .map_err(|e| unreadable(&e.to_string()))?;
+        .map_err(|e| clean(&e))?;
     if account.currency != "USD" {
         return Err(unreadable("the account is not in USD."));
     }
@@ -255,13 +283,26 @@ async fn read_broker() -> Result<BrokerReading, ApiError> {
     )
     .await
     .map_err(|_| unreadable("Alpaca live did not answer in time."))?
-    .map_err(|e| unreadable(&e.to_string()))?;
+    .map_err(|e| clean(&e))?;
     if !configuration.no_shorting {
         return Err(ApiError::new(ErrorCode::Conflict, SHORTING_MESSAGE));
     }
+    // The baseline: every position the venue reports, whatever the desk trades. A positions read
+    // that fails (or does not answer) refuses the unlock; an empty baseline is never assumed.
+    let positions = tokio::time::timeout(Duration::from_secs(10), read_live_positions(&cfg))
+        .await
+        .map_err(|_| unreadable("Alpaca live did not answer in time."))?
+        .map_err(|e| clean(&e))?;
     Ok(BrokerReading {
         broker_account_ref: account.account_id,
         cash: account.cash,
+        positions: positions
+            .into_iter()
+            .map(|p| storage::live_baseline::BaselinePosition {
+                symbol: p.symbol,
+                qty: p.qty,
+            })
+            .collect(),
     })
 }
 
@@ -542,14 +583,34 @@ mod platform_live_access_tests {
     /// A loopback stand-in for the Alpaca live host: an active USD account and the given
     /// `/v2/account/configurations` reply.
     async fn live_host(configurations: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        live_host_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!([])),
+            configurations,
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "LIVE-ACCT-0001", "status": "ACTIVE", "currency": "USD", "cash": "5000.00"
+            })),
+        )
+        .await
+    }
+
+    /// The same host with the `/v2/positions`, `/v2/account/configurations` and `/v2/account`
+    /// replies given.
+    async fn live_host_with(
+        positions: wiremock::ResponseTemplate,
+        configurations: wiremock::ResponseTemplate,
+        account: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, MockServer};
         let server = MockServer::start().await;
         Mock::given(method("GET"))
+            .and(path("/v2/positions"))
+            .respond_with(positions)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .and(path("/v2/account"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "LIVE-ACCT-0001", "status": "ACTIVE", "currency": "USD", "cash": "5000.00"
-            })))
+            .respond_with(account)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -560,14 +621,20 @@ mod platform_live_access_tests {
         server
     }
 
-    /// R1-11: GO LIVE is refused unless the Alpaca live account has `no_shorting` on; a false,
-    /// missing or unreadable configuration refuses (fail closed).
-    #[sqlx::test(migrator = "storage::MIGRATOR")]
-    async fn platform_unlock_needs_shorting_off_at_the_live_broker(pool: PgPool) {
-        use wiremock::ResponseTemplate;
-        let app = TestApp::with_state(pool, |state| {
+    /// Steps 1-4 done (connection, a closed paper trade, limits, authority) and key files on
+    /// disk; `flag` is the operator flag of the API process.
+    async fn ready(
+        pool: PgPool,
+        flag: bool,
+    ) -> (
+        TestApp,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let app = TestApp::with_state(pool, move |state| {
             state.cfg = std::sync::Arc::new(crate::ApiConfig {
-                live_trading: true,
+                live_trading: flag,
                 ..crate::testkit::test_config("test-service-token")
             });
         })
@@ -617,6 +684,15 @@ mod platform_live_access_tests {
         std::fs::write(&id, "AKLIVETEST").unwrap();
         std::fs::write(&secret, "live-secret-test").unwrap();
 
+        (app, keys, id, secret)
+    }
+
+    /// R1-11: GO LIVE is refused unless the Alpaca live account has `no_shorting` on; a false,
+    /// missing or unreadable configuration refuses (fail closed).
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_unlock_needs_shorting_off_at_the_live_broker(pool: PgPool) {
+        use wiremock::ResponseTemplate;
+        let (app, _keys, id, secret) = ready(pool, true).await;
         let refused = [
             ResponseTemplate::new(200).set_body_json(json!({"no_shorting": false})),
             ResponseTemplate::new(200).set_body_json(json!({"dtbp_check": "entry"})),
@@ -682,5 +758,142 @@ mod platform_live_access_tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "no venue read at all: {again}");
+    }
+
+    /// The unlock reads the venue's positions for the baseline; a positions read that fails
+    /// refuses the unlock (fail closed), whatever the account and configuration say.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_unlock_is_refused_when_positions_cannot_be_read(pool: PgPool) {
+        use wiremock::ResponseTemplate;
+        let (app, _keys, id, secret) = ready(pool, true).await;
+        let host = live_host_with(
+            ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})),
+            ResponseTemplate::new(200).set_body_json(json!({"no_shorting": true})),
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "LIVE-ACCT-0001", "status": "ACTIVE", "currency": "USD", "cash": "5000.00"
+            })),
+        )
+        .await;
+        super::TEST_LIVE.with_borrow_mut(|t| *t = Some(((id, secret), host.uri())));
+        let (status, out) = app
+            .post(
+                "/v1/live-access/unlock",
+                json!({"confirm": "GO LIVE"}),
+                &[("idempotency-key", "unlock-positions-0001")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{out}");
+        let (_, view) = app.get("/v1/live-access").await;
+        assert_eq!(view["unlocked"], false);
+        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
+    }
+
+    /// No unlock or broker error carries key material, even when the venue echoes the request's
+    /// auth headers in its error body.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_unlock_errors_never_carry_the_key(pool: PgPool) {
+        use wiremock::ResponseTemplate;
+        let (app, _keys, id, secret) = ready(pool, true).await;
+        let echo = || {
+            ResponseTemplate::new(500).set_body_json(json!({
+                "message": "bad request headers: APCA-API-KEY-ID: AKLIVETEST \
+                            APCA-API-SECRET-KEY: live-secret-test"
+            }))
+        };
+        let ok_cfg = || ResponseTemplate::new(200).set_body_json(json!({"no_shorting": true}));
+        let ok_account = || {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "LIVE-ACCT-0001", "status": "ACTIVE", "currency": "USD", "cash": "5000.00"
+            }))
+        };
+        let ok_positions = || ResponseTemplate::new(200).set_body_json(json!([]));
+        let cases = [
+            (ok_positions(), ok_cfg(), echo()),
+            (ok_positions(), echo(), ok_account()),
+            (echo(), ok_cfg(), ok_account()),
+        ];
+        for (i, (positions, cfg, account)) in cases.into_iter().enumerate() {
+            let host = live_host_with(positions, cfg, account).await;
+            super::TEST_LIVE.with_borrow_mut(|t| {
+                *t = Some(((id.clone(), secret.clone()), host.uri()));
+            });
+            let key = format!("unlock-echo-000{i}");
+            let (status, out) = app
+                .post(
+                    "/v1/live-access/unlock",
+                    json!({"confirm": "GO LIVE"}),
+                    &[("idempotency-key", key.as_str())],
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "case {i}: {out}");
+            let text = out.to_string();
+            for forbidden in ["AKLIVETEST", "live-secret-test"] {
+                assert!(
+                    !text.contains(forbidden),
+                    "case {i} leaked {forbidden}: {text}"
+                );
+            }
+        }
+        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
+        assert_eq!(
+            super::scrub(
+                "echo AKLIVETEST and live-secret-test",
+                &["AKLIVETEST", "live-secret-test"]
+            ),
+            "echo [redacted] and [redacted]"
+        );
+    }
+
+    /// With the operator flag off GO LIVE is 403 before any venue read; Robinhood live is refused.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_unlock_flag_off_reads_no_venue_and_robinhood_is_refused(pool: PgPool) {
+        use wiremock::ResponseTemplate;
+        let (app, _keys, id, secret) = ready(pool, false).await;
+        let host =
+            live_host(ResponseTemplate::new(200).set_body_json(json!({"no_shorting": true}))).await;
+        super::TEST_LIVE.with_borrow_mut(|t| *t = Some(((id, secret), host.uri())));
+        let (status, out) = app
+            .post(
+                "/v1/live-access/unlock",
+                json!({"confirm": "GO LIVE"}),
+                &[("idempotency-key", "unlock-flagoff-0001")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(out["code"], "LIVE_DISABLED", "{out}");
+        assert!(
+            host.received_requests().await.unwrap().is_empty(),
+            "the flag is checked before any venue read"
+        );
+        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
+    }
+
+    /// Robinhood live stays refused: choosing it never reads a venue and never unlocks.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_unlock_refuses_robinhood_live(pool: PgPool) {
+        use wiremock::ResponseTemplate;
+        let (app, _keys, id, secret) = ready(pool, true).await;
+        let (status, out) = put(
+            &app,
+            "/v1/live-access/broker",
+            json!({"broker": "Robinhood MCP", "alias": "RH", "ref": "vault:rh-live"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let host =
+            live_host(ResponseTemplate::new(200).set_body_json(json!({"no_shorting": true}))).await;
+        super::TEST_LIVE.with_borrow_mut(|t| *t = Some(((id, secret), host.uri())));
+        let (status, out) = app
+            .post(
+                "/v1/live-access/unlock",
+                json!({"confirm": "GO LIVE"}),
+                &[("idempotency-key", "unlock-rh-0001")],
+            )
+            .await;
+        assert_ne!(status, StatusCode::OK, "{out}");
+        assert!(host.received_requests().await.unwrap().is_empty());
+        let (_, view) = app.get("/v1/live-access").await;
+        assert_eq!(view["unlocked"], false);
+        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
     }
 }

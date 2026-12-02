@@ -35,6 +35,7 @@
 //!   code `wash_trade`); partial executions arrive one by one at their own prices.
 //! - A trade update's `price`/`qty` may be the order's cumulative average and quantity: the
 //!   execution's own are derived from the change in `filled_qty` and `filled_avg_price`.
+pub use crate::host_policy::{HostPolicy, LiveEndpoints};
 use crate::{
     capabilities_for, AccountSnapshot, BrokerAdapter, BrokerError, BrokerEvent,
     BrokerFeeCorrection, BrokerFill, BrokerOrder, BrokerPosition, CancelRequest, Capabilities,
@@ -67,8 +68,12 @@ use url::Url;
 /// rejection, never an expired session and never retried.
 pub const WASH_TRADE: &str = "wash_trade";
 
-const PAPER_HOST: &str = "paper-api.alpaca.markets";
-const LIVE_HOST: &str = "api.alpaca.markets";
+/// The rejection code of a live buy refused because the desk symbol is mapped to another venue
+/// ticker (nothing was sent).
+pub const LIVE_SYMBOL_NOT_IDENTITY: &str = "live_symbol_not_identity";
+
+pub(crate) const PAPER_HOST: &str = "paper-api.alpaca.markets";
+pub(crate) const LIVE_HOST: &str = "api.alpaca.markets";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -202,8 +207,6 @@ pub struct AlpacaLiveConfig {
     pub symbol_map: BTreeMap<String, String>,
     pub base_url: String,
     pub stream_url: String,
-    /// Tests only: a loopback mock in place of the live host. The paper host stays refused.
-    pub allow_loopback_for_tests: bool,
 }
 
 impl AlpacaLiveConfig {
@@ -214,8 +217,22 @@ impl AlpacaLiveConfig {
             symbol_map,
             base_url: AlpacaVenue::Live.base_url().into(),
             stream_url: AlpacaVenue::Live.stream_url().into(),
-            allow_loopback_for_tests: false,
         }
+    }
+
+    /// Routes the live arm to the loopback stub a testkit build read from the environment
+    /// ([`crate::host_policy::live_endpoints_from_env`], which yields endpoints only with both the
+    /// base and stream URLs set to loopback IP literals). A release build can never obtain a
+    /// [`LiveEndpoints`], so this changes nothing there. The hosts are checked again by the
+    /// sealed [`HostPolicy`] when the adapter is built.
+    pub fn with_endpoints(mut self, endpoints: &LiveEndpoints) -> Self {
+        if let Some(base) = endpoints.base_url() {
+            self.base_url = base.to_owned();
+        }
+        if let Some(stream) = endpoints.stream_url() {
+            self.stream_url = stream.to_owned();
+        }
+        self
     }
 }
 
@@ -252,9 +269,12 @@ impl AlpacaPaperAdapter {
                 "paper Alpaca credentials cannot be used live".into(),
             ));
         }
-        let test = cfg.allow_loopback_for_tests;
-        let base = checked_live_url(&cfg.base_url, "https", "http", test)?;
-        checked_live_url(&cfg.stream_url, "wss", "ws", test)?;
+        // Sealed (decision D1): a release build can reach only the live host, a testkit build
+        // only a loopback stub. The choice is the build's, never a runtime field.
+        let policy = HostPolicy::for_build();
+        let test = policy.allows_loopback();
+        let base = policy.check_live_url(&cfg.base_url, "https", "http")?;
+        policy.check_live_url(&cfg.stream_url, "wss", "ws")?;
         let inner = AlpacaConfig {
             base_url: cfg.base_url,
             stream_url: cfg.stream_url,
@@ -332,36 +352,6 @@ impl AlpacaPaperAdapter {
             }),
         })
     }
-}
-
-fn host_of(url: &Url) -> Option<String> {
-    url.host_str()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-}
-
-/// The live host only, over TLS and without a port; in tests a loopback address instead. The
-/// paper host is refused in every case.
-fn checked_live_url(raw: &str, tls: &str, plain: &str, test: bool) -> Result<Url, BrokerError> {
-    let refuse = |why: &str| BrokerError::Scope(format!("refusing Alpaca live url {raw:?}: {why}"));
-    let url = Url::parse(raw).map_err(|_| refuse("not a url"))?;
-    let host = host_of(&url).ok_or_else(|| refuse("no host"))?;
-    if host == PAPER_HOST || host.ends_with(&format!(".{PAPER_HOST}")) {
-        return Err(refuse("the paper host is never live"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(refuse("credentials in the url"));
-    }
-    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    if test && loopback && (url.scheme() == tls || url.scheme() == plain) {
-        return Ok(url);
-    }
-    if url.scheme() != tls {
-        return Err(refuse("TLS is required"));
-    }
-    if host != LIVE_HOST || url.port().is_some() {
-        return Err(refuse("only the live host is allowed"));
-    }
-    Ok(url)
 }
 
 fn checked_url(raw: &str, tls: &str, plain: &str, test: bool) -> Result<Url, BrokerError> {
@@ -552,6 +542,44 @@ pub async fn read_live_account_configuration(
         .await
 }
 
+/// One position of the live account exactly as the venue reports it (`GET /v2/positions`): the
+/// venue symbol, never renamed through the symbol map, and the quantity as a Decimal (fractional
+/// and short positions included; a short reads negative). Feeds the GO LIVE baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlpacaLivePosition {
+    pub symbol: String,
+    pub qty: Decimal,
+}
+
+/// A single read-only `GET /v2/positions` at the live host, with live credentials. The symbols are
+/// the venue's own (never renamed through the symbol map) and the quantities are not required to
+/// be whole shares, so that nothing in the account is hidden from the GO LIVE baseline. A body
+/// that does not read is an error (the unlock is then refused), never an empty list.
+pub async fn read_live_positions(
+    cfg: &AlpacaLiveConfig,
+) -> Result<Vec<AlpacaLivePosition>, BrokerError> {
+    let adapter = AlpacaPaperAdapter::new_live(cfg.clone())?;
+    adapter.client.read(&["v2", "positions"], &[]).await
+}
+
+/// The venue clock (`GET /v2/clock`). Times are the venue's, in UTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VenueClock {
+    pub timestamp: DateTime<Utc>,
+    pub is_open: bool,
+    pub next_open: DateTime<Utc>,
+    pub next_close: DateTime<Utc>,
+}
+
+/// A single read-only `GET /v2/clock` at the live host, with live credentials (the venue answers
+/// with an Eastern offset; the times are read as the instants they are). A live entry is refused
+/// unless this reads `is_open: true`; an unreadable clock refuses (fail closed); exits never wait
+/// for it.
+pub async fn read_clock(cfg: &AlpacaLiveConfig) -> Result<VenueClock, BrokerError> {
+    let adapter = AlpacaPaperAdapter::new_live(cfg.clone())?;
+    adapter.client.read(&["v2", "clock"], &[]).await
+}
+
 #[derive(Deserialize)]
 struct Account {
     cash: Decimal,
@@ -701,6 +729,36 @@ pub(crate) fn forbidden(code: String, message: String) -> BrokerError {
     }
 }
 
+/// The live arm names two refusals that the desk must tell apart (design "Gap 2"): a sell refused
+/// for want of available shares (`InsufficientQty`, which pages the operator: it means a stop or
+/// target holds the shares) and a potential wash trade (`WashTrade`). Paper keeps its plain
+/// `Rejected` codes, so its behaviour is unchanged.
+fn named_for(venue: AlpacaVenue, outcome: CommandOutcome) -> CommandOutcome {
+    if venue != AlpacaVenue::Live {
+        return outcome;
+    }
+    match outcome {
+        CommandOutcome::Rejected {
+            error: BrokerError::Rejected { code, message },
+            response_digest,
+        } => {
+            let error = if code == WASH_TRADE {
+                BrokerError::WashTrade { message }
+            } else if message.to_ascii_lowercase().contains("insufficient qty") {
+                tracing::error!(%message, "alpaca live refused an order for insufficient quantity");
+                BrokerError::InsufficientQty { message }
+            } else {
+                BrokerError::Rejected { code, message }
+            };
+            CommandOutcome::Rejected {
+                error,
+                response_digest,
+            }
+        }
+        other => other,
+    }
+}
+
 fn nothing_sent(error: BrokerError) -> CommandOutcome {
     CommandOutcome::Rejected {
         error,
@@ -750,6 +808,12 @@ fn price(value: Option<&str>) -> Result<Option<Decimal>, BrokerError> {
 }
 
 /// Whether a quantity is a positive whole number of shares.
+/// An order whose quantity and filled quantity are whole shares (the desk sends nothing else).
+fn whole_order(order: &Order) -> bool {
+    whole(order.qty.as_deref().unwrap_or_default())
+        && shares(order.filled_qty.as_deref().unwrap_or("0")).is_ok()
+}
+
 fn whole(value: &str) -> bool {
     shares(value).is_ok_and(|q| q > 0)
 }
@@ -1423,6 +1487,13 @@ impl Client {
     /// `Ok(None)` for messages that carry no order event.
     async fn stream_event(&self, message: &Value) -> Result<Option<BrokerEvent>, BrokerError> {
         if message["stream"] != "trade_updates" {
+            // Control frames of the stream are expected; anything else is logged, never acted on.
+            if !matches!(
+                message["stream"].as_str(),
+                Some("authorization" | "listening")
+            ) {
+                tracing::warn!(stream = %message["stream"], "unknown alpaca stream message ignored");
+            }
             return Ok(None);
         }
         let data = &message["data"];
@@ -1554,7 +1625,16 @@ impl Client {
                     qty: shares(replacement.qty.as_deref().unwrap_or_default())?,
                 }
             }
-            _ => return Ok(None),
+            // Events Alpaca documents that need no action here: the order is followed by the
+            // events above, or the lookups settle it.
+            "pending_new" | "accepted" | "pending_cancel" | "pending_replace" | "stopped"
+            | "calculated" | "suspended" | "done_for_day" | "held" | "trade_correct"
+            | "trade_cancel" => return Ok(None),
+            other => {
+                tracing::warn!(event = other, order = %order.id,
+                    "unknown alpaca trade update event ignored");
+                return Ok(None);
+            }
         }))
     }
 }
@@ -1783,7 +1863,8 @@ impl BrokerAdapter for AlpacaPaperAdapter {
 
     /// Every open order, in pages of 500 (oldest first, each page after the last one's
     /// submission time, overlapping by a microsecond and deduplicated by id). An order that is
-    /// not whole shares is another trader's and is left out.
+    /// not whole shares is another trader's and is left out; one that is whole shares but cannot
+    /// be read (schema drift) fails the listing.
     async fn list_open_orders(&self) -> Result<Vec<BrokerOrder>, BrokerError> {
         let limit = OPEN_ORDERS_PAGE.to_string();
         let mut seen = HashSet::new();
@@ -1808,13 +1889,15 @@ impl BrokerAdapter for AlpacaPaperAdapter {
                     continue;
                 }
                 fresh += 1;
-                match self.client.normalize(order).await {
-                    Ok(order) => out.push(order),
-                    Err(BrokerError::SchemaDrift(why)) => {
-                        tracing::warn!(%why, "open order that is not whole shares left out");
-                    }
-                    Err(error) => return Err(error),
+                // Another trader's order (fractional or notional) is not the desk's: left out.
+                // Any other order that cannot be read (a replacement chain too long, a price
+                // that does not parse) is a FAILED listing, never an absent order: reconcile
+                // would take its absence for a stop the venue lost (R4-B).
+                if !whole_order(&order) {
+                    tracing::warn!(order = %order.id, "open order that is not whole shares left out");
+                    continue;
                 }
+                out.push(self.client.normalize(order).await?);
             }
             let Some(newest) = newest.filter(|_| full && fresh > 0) else {
                 return Ok(out);
@@ -1858,6 +1941,19 @@ impl BrokerAdapter for AlpacaPaperAdapter {
             Ok(symbols) => symbols,
             Err(error) => return nothing_sent(error),
         };
+        // Live, identity only for a buy (plan P1, owner decision 4): a desk symbol that the map
+        // sends to another ticker would buy the wrong stock with real money. Sells, cancels and
+        // reads keep translating, so existing exposure can always be closed.
+        if self.client.venue == AlpacaVenue::Live && r.side == Side::Buy && symbol != desk {
+            tracing::error!(desk = %desk, venue = %symbol,
+                "alpaca live refused a buy whose venue symbol differs from the desk symbol");
+            return nothing_sent(BrokerError::Rejected {
+                code: LIVE_SYMBOL_NOT_IDENTITY.into(),
+                message: format!(
+                    "{desk} is mapped to {symbol}; a live buy is only sent under its own ticker"
+                ),
+            });
+        }
         self.client
             .remember_intent(&r.client_order_id, &symbol, &desk);
         let mut body = json!({
@@ -1930,7 +2026,7 @@ impl BrokerAdapter for AlpacaPaperAdapter {
                     native_status: "pending_cancel".into(),
                     response_digest: reply.digest(),
                 },
-                Err(outcome) => outcome,
+                Err(outcome) => named_for(self.client.venue, outcome),
             },
             Err(failure) => failure.outcome(),
         }
@@ -2061,7 +2157,7 @@ impl AlpacaPaperAdapter {
     fn order_outcome(&self, sent: Result<Reply, Failure>, client_order_id: &str) -> CommandOutcome {
         let reply = match sent.map(Reply::write_result) {
             Ok(Ok(reply)) => reply,
-            Ok(Err(outcome)) => return outcome,
+            Ok(Err(outcome)) => return named_for(self.client.venue, outcome),
             Err(failure) => return failure.outcome(),
         };
         let digest = reply.digest();

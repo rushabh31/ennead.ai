@@ -7,7 +7,15 @@ publish = false
 [features]
 default = []
 # Enables the test-only alpaca-stub binary. Never part of the release build.
-stub = ["brokers/testkit"]
+# The bin cannot use dev-dependencies, so its dependencies are optional and enabled only here
+# (live-readiness W0, decision D2).
+stub = ["dep:brokers", "brokers/testkit", "dep:tokio", "dep:serde_json", "dep:wiremock"]
+
+[dependencies]
+brokers = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+wiremock = { workspace = true, optional = true }
 
 [[bin]]
 name = "alpaca-stub"
@@ -25,7 +33,7 @@ brokers = { workspace = true, features = ["testkit"] }
 ledger = { workspace = true }
 sim = { workspace = true }
 storage = { workspace = true }
-account-worker = { workspace = true }
+account-worker = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }

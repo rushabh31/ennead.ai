@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from 'react';
 import { apiX, type EquityRange, type Schemas } from '../../api/client';
 import type { AccountSummaryX, CandidateX, CrewState, RoomSnapshot } from '../../api/types';
+import { copy } from '../../copy';
 import { setUi, useUi } from '../../room/uiState';
 import { go } from '../../routes';
 import { closeDialog } from '../../shell/dialog';
@@ -95,7 +96,12 @@ export function openRun(runId: string): void {
 }
 
 /** Prototype `newRun` action: the live book needs live access first. */
-export function startRun(live: boolean, ready: boolean): void {
+export function startRun(live: boolean, ready: boolean, exitsOnly = false): void {
+  if (live && exitsOnly) {
+    closeDialog();
+    toast(copy.shell.liveRunLocked);
+    return;
+  }
   if (live && !ready) {
     closeDialog();
     toast('Live trading is locked. Finish live access setup first.');

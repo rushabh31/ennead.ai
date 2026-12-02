@@ -233,6 +233,16 @@ export const DEVIATIONS: readonly Deviation[] = [
     reason: 'R3-6: only an approved strategy version may trade in the live book; the approval is recorded by a person.',
   },
   {
+    id: 'strategies-calibrations-section',
+    kind: 'behaviour',
+    routes: ['strategies'],
+    book: 'both',
+    where: 'Strategy card dialog: an added section "Calibrations" after the Live approval form (status, evidence figures, typed APPROVE CALIBRATION <label>, revoke)',
+    ref: 'Compare in evaluation lab',
+    app: 'Calibrations',
+    reason: 'Market runs score from stored calibrations; the owner reviews, approves and revokes them here. The reference predates calibration.',
+  },
+  {
     id: 'room-market-no-controls',
     kind: 'behaviour',
     routes: ['room'],

@@ -490,6 +490,7 @@ async fn live_pending(app: &TestApp) -> String {
         BrokerReading {
             broker_account_ref: "LIVE-1".into(),
             cash: dec!(5000),
+            positions: Vec::new(),
         },
         true,
         now,

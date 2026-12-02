@@ -6,6 +6,23 @@ import { consumeSetupToken } from './shell/setup';
 import { getTheme, initTheme } from './theme/theme';
 import './styles/ennead10.css';
 
+declare const __DESK_BUILD__: { sha: string; at: string; mock: boolean };
+
+/** Tell which bundle is being served: a head meta (no visible chrome) and a console line. */
+function stampBuild() {
+  const build = typeof __DESK_BUILD__ === 'undefined' ? { sha: 'unknown', at: 'unknown', mock: false } : __DESK_BUILD__;
+  console.info('[desk] build', build);
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="desk-build"]');
+  if (!meta) {
+    meta = document.createElement('meta');
+    meta.name = 'desk-build';
+    document.head.appendChild(meta);
+  }
+  meta.content = `${build.sha}@${build.at}`;
+}
+
+stampBuild();
+
 async function start() {
   initTheme();
   if (import.meta.env.VITE_MOCK === '1') {

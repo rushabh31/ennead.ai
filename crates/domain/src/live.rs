@@ -490,10 +490,55 @@ pub fn live_gate(
     }
 }
 
+/// Live-readiness reconciliation break kinds (live-readiness plan W0, migration 0031; design
+/// `docs/superpowers/specs/live/00-live-design.md`). Constants only: nothing here changes
+/// [`live_ready`], [`live_gate`], [`LiveMode`] or [`exits_only_allows`]. Each break blocks new
+/// live entries where its writer checks it; stops and exits still route.
+pub mod break_kind {
+    /// The live venue could not be read N times in a row (`desk.venue_health`). Critical.
+    pub const VENUE_UNREADABLE: &str = "venue_unreadable";
+    /// Live shares without a protective stop at the venue past the two-readings grace. Critical.
+    pub const UNPROTECTED_POSITION: &str = "unprotected_position";
+    /// The live venue account no longer matches its GO LIVE baseline (`desk.live_baseline`).
+    /// Critical.
+    pub const LIVE_BASELINE_DRIFT: &str = "live_baseline_drift";
+    /// A live holding outside the desk's instruments. Warning.
+    pub const FOREIGN_HOLDING: &str = "foreign_holding";
+    /// The operator flag is off while the live account holds exposure (exits-only). Warning.
+    pub const LIVE_EXPOSURE_FLAG_OFF: &str = "live_exposure_flag_off";
+
+    pub const CRITICAL: &str = "critical";
+    pub const WARNING: &str = "warning";
+
+    /// Every live-readiness kind with the severity its writer gives the break, in the order of
+    /// `contracts/test-vectors/live-access.json#readiness.break_kinds`.
+    pub const ALL: [(&str, &str); 5] = [
+        (VENUE_UNREADABLE, CRITICAL),
+        (UNPROTECTED_POSITION, CRITICAL),
+        (LIVE_BASELINE_DRIFT, CRITICAL),
+        (FOREIGN_HOLDING, WARNING),
+        (LIVE_EXPOSURE_FLAG_OFF, WARNING),
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    /// The constants are the golden kinds and severities of the test vector.
+    #[test]
+    fn break_kinds_match_the_readiness_vector() {
+        let raw = include_str!("../../../contracts/test-vectors/live-access.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("live-access.json parses");
+        let kinds = doc["readiness"]["break_kinds"]
+            .as_object()
+            .expect("readiness.break_kinds");
+        assert_eq!(kinds.len(), break_kind::ALL.len());
+        for (kind, severity) in break_kind::ALL {
+            assert_eq!(kinds[kind].as_str(), Some(severity), "{kind}");
+        }
+    }
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()

@@ -1,6 +1,7 @@
 //! FIX-EXEC1: the Alpaca adapter against a mock that behaves like the documented API (replace
 //! makes a new order id, cancel 204 is a request, fractional activities, 403 variants, 429).
 //! Nothing here contacts a real Alpaca host.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::alpaca::{AlpacaConfig, AlpacaPaperAdapter};

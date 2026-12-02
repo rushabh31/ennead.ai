@@ -532,6 +532,8 @@ test.describe('[deviations] round 1', () => {
     await page.getByRole('button', { name: 'Strategy card' }).first().click();
     await expectWording(dialog(page), 'strategies-live-approval-form', target);
     if (target === 'ref') await expect(dialog(page).getByText('Live approval')).toHaveCount(0);
+    await expectWording(dialog(page), 'strategies-calibrations-section', target);
+    if (target === 'ref') await expect(dialog(page).getByText('Calibrations')).toHaveCount(0);
   });
 
   test('[deviations] live book: the armed strip, the recorded-session notice, the review subtitle, the banner after a revoke', async ({ page, target }) => {

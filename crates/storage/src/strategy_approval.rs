@@ -135,12 +135,20 @@ const SELECT_VIEW: &str = "
              ORDER BY x.seq DESC LIMIT 1) a ON true
       LEFT JOIN desk.app_user u ON u.tenant_id = a.tenant_id AND u.user_id = a.actor_user_id";
 
+/// Whether live entries of a version pass the strategy check (all other live conditions still
+/// apply): approved by its manifest or by a person of this tenant, and a version that serves the
+/// `market` run source. A fixture-only version is never live whatever its review state, as
+/// `live_access::check_strategy` has it (LS2-8).
+pub fn eligible(manifest_approved: bool, approved_here: bool, run_sources: &[String]) -> bool {
+    (manifest_approved || approved_here) && run_sources.iter().any(|s| s == "market")
+}
+
 fn view_of(row: &PgRow) -> Result<StrategyApprovalView, StorageError> {
     let status: String = row.try_get("status")?;
     let reviewer: Option<String> = row.try_get("reviewer")?;
     let digest: String = row.try_get("content_digest")?;
     let sources: serde_json::Value = row.try_get("run_sources")?;
-    let run_sources = sources
+    let run_sources: Vec<String> = sources
         .as_array()
         .map(|a| {
             a.iter()
@@ -175,7 +183,7 @@ fn view_of(row: &PgRow) -> Result<StrategyApprovalView, StorageError> {
         name: row.try_get("name")?,
         version: row.try_get("version")?,
         semver: row.try_get("semver")?,
-        live_eligible: manifest_approved || approved_here,
+        live_eligible: eligible(manifest_approved, approved_here, &run_sources),
         manifest_approved,
         status,
         reviewer,
@@ -487,4 +495,21 @@ pub async fn withdraw(
         .boxed()
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eligible;
+
+    #[test]
+    fn a_fixture_only_version_is_never_live_eligible() {
+        let fixture = vec!["fixture".to_string()];
+        let market = vec!["fixture".to_string(), "market".to_string()];
+        assert!(!eligible(true, true, &fixture));
+        assert!(!eligible(false, true, &fixture));
+        assert!(!eligible(true, false, &[]));
+        assert!(eligible(true, false, &market));
+        assert!(eligible(false, true, &market));
+        assert!(!eligible(false, false, &market));
+    }
 }

@@ -8,6 +8,12 @@ publish.workspace = true
 name = "deskctl"
 path = "src/main.rs"
 
+[features]
+default = []
+# Test-only (decision D1): a testkit deskctl whose serve/worker may reach a loopback Alpaca live
+# stub. Never in a release image (scripts/check-release-features.sh).
+testkit = ["desk-api/testkit", "account-worker/testkit"]
+
 [dependencies]
 desk-api = { workspace = true }
 account-worker = { workspace = true }

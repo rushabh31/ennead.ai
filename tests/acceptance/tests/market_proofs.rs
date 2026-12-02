@@ -9,8 +9,6 @@
 //! regular session opened 30 minutes ago and its bars are session minutes. The test takes up to
 //! about two minutes, because the trailing exit needs a later bar close than the scale-out.
 //! Nothing here talks to a real Alpaca host.
-#[path = "../../../crates/brokers/tests/support/mod.rs"]
-mod mock;
 #[path = "../../../crates/storage/tests/b1/support.rs"]
 mod support;
 
@@ -20,7 +18,7 @@ use domain::enums::{Environment, GatewayKind};
 use market::session::TradingSession;
 use market::source::{MarketBar, MarketQuote};
 use market::Universe;
-use mock::alpaca::MockAlpaca;
+use brokers::testkit::alpaca::MockAlpaca;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
@@ -754,19 +752,8 @@ async fn market_live_proof(owner: PgPool) {
     .await
     .unwrap();
     let live_cfg = with_aapl(&live_venue);
-    let live_read = brokers::alpaca::AlpacaLiveConfig {
-        base_url: live_cfg.base_url.clone(),
-        stream_url: live_cfg.stream_url.clone(),
-        allow_loopback_for_tests: true,
-        ..brokers::alpaca::AlpacaLiveConfig::new(
-            brokers::alpaca::AlpacaCredentials::new(
-                brokers::alpaca::AlpacaVenue::Live,
-                live_cfg.key_id.clone(),
-                live_cfg.secret.clone(),
-            ),
-            live_cfg.symbol_map.clone(),
-        )
-    };
+    // The sealed host policy: the testkit mock's own live arm (loopback only).
+    let live_read = live_venue.live_config_with_map(live_cfg.symbol_map.clone());
     let account = brokers::alpaca::read_live_account(&live_read)
         .await
         .unwrap();
@@ -782,6 +769,7 @@ async fn market_live_proof(owner: PgPool) {
         BrokerReading {
             broker_account_ref: account.account_id.clone(),
             cash: account.cash,
+            positions: Vec::new(),
         },
         true,
         now,

@@ -122,6 +122,16 @@ cd services/research-worker && DESK_API_URL=http://127.0.0.1:8080 \
 cd apps/desk-web && pnpm install --frozen-lockfile && pnpm dev
 ```
 
+### See the current UI
+
+- **No backend, whole Ennead_10 story:** `cd apps/desk-web && VITE_MOCK=1 pnpm dev`, then open the printed `http://127.0.0.1:5173/`. All data is mocked.
+- **A fresh desk opens in *Review every proposal*.** To see the autonomous Desk panel ("The crew is researching ..."), open Mandates, edit the mandate and switch authority to *Automatic execution*.
+- **Stale processes.** A leftover `deskctl serve` still holding port 8080 can answer in place of the new API, and its service token will not match the new research worker (every research call then fails with `401 UNAUTHENTICATED` and no run progresses). `scripts/dev-up.sh` now refuses to start while 8080 or 5173 is held and names the process; `scripts/dev-up.sh --kill-stale` stops a leftover `deskctl serve` or `vite` (and nothing else), and `scripts/dev-up.sh --mock` starts the mocked UI only. It also stops with a clear message when the research worker is refused with a token mismatch. You can check by hand with `lsof -nP -iTCP:8080 -sTCP:LISTEN`. Do not kill processes you do not recognise.
+- **`DESK_WEB_DIR` serves whatever is in that folder.** Nothing rebuilds `apps/desk-web/dist` for you, so run `pnpm build` in `apps/desk-web` first. `pnpm dev` always serves current source.
+- **Which build am I looking at?** Every bundle logs `[desk] build {sha, at, mock}` in the browser console and carries `<meta name="desk-build" content="<sha>@<built-at>">` in the page head.
+
+This is paper trading only. Alpaca live routing is gated and has never been exercised against the real service.
+
 If you prefer containers, run `cargo run -p deskctl --locked -- init`, then `docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait`.
 
 ## Documentation

@@ -1,4 +1,5 @@
 //! The venue date of a fee activity, read from the activity id.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::{BrokerAdapter, BrokerFeeCorrection};

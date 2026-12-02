@@ -213,6 +213,19 @@ pub enum BrokerError {
     SchemaDrift(String),
     #[error("scope violation: {0}")]
     Scope(String),
+    /// The venue refused an order for want of available quantity (Alpaca 403 "insufficient qty
+    /// available", e.g. shares held by a resting stop). A rejection: nothing was placed. Frozen by
+    /// live-readiness W0; produced by the live arm from P1 on (design Gap 2).
+    #[error("insufficient_qty: {message}")]
+    InsufficientQty { message: String },
+    /// The venue refused an order as a potential wash trade against the account's own working
+    /// order. A rejection: nothing was placed. Frozen by W0; produced from P1 on.
+    ///
+    /// The text of both variants starts with the code storage matches on (`wash_trade`,
+    /// `insufficient_qty`): `dispatch::error_code` stores `to_string()` for any variant other
+    /// than `Rejected`, and `positions.rs` matches `native_status LIKE '%wash_trade%'`.
+    #[error("wash_trade: {message}")]
+    WashTrade { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

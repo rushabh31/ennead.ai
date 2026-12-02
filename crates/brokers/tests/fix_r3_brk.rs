@@ -1,5 +1,6 @@
 //! Round 3 broker fixes (FIX-BROKERS): the mock now behaves like the real Alpaca paper run of
 //! 2026-12-01. All against local mocks; nothing here touches a real host.
+#![cfg(feature = "testkit")]
 mod support;
 
 use brokers::alpaca::{AlpacaConfig, AlpacaPaperAdapter, WASH_TRADE};
@@ -557,4 +558,71 @@ async fn an_undecodable_stream_frame_reconnects_instead_of_being_skipped() {
         next_event(&mut stream).await,
         BrokerEvent::Reconnected
     ));
+}
+
+// ---- R4-B: an open order that cannot be read fails the listing ----
+
+/// A stop `s` replaced `links` times: the open order at the end of the chain points back to a root
+/// no cache of a fresh adapter knows.
+fn long_chain(mock: &MockAlpaca, links: usize) {
+    let mut v = mock.venue.lock().unwrap();
+    let mut previous = v.orders[0].clone();
+    v.orders[0]["status"] = serde_json::json!("replaced");
+    let first = v.orders.len();
+    for n in 0..links {
+        let id = format!("00000000-0000-4000-9000-{n:012}");
+        let mut next = previous.clone();
+        next["id"] = serde_json::json!(id);
+        next["client_order_id"] = serde_json::json!(format!("venue-generated-{n}"));
+        next["replaces"] = previous["id"].clone();
+        next["replaced_by"] = serde_json::Value::Null;
+        next["status"] = serde_json::json!("new");
+        let last = v.orders.len();
+        if last > first {
+            v.orders[last - 1]["status"] = serde_json::json!("replaced");
+            v.orders[last - 1]["replaced_by"] = serde_json::json!(id);
+        } else {
+            v.orders[0]["replaced_by"] = serde_json::json!(id);
+        }
+        v.orders.push(next.clone());
+        previous = next;
+    }
+}
+
+#[tokio::test]
+async fn an_open_order_with_an_unreadable_replacement_chain_fails_the_listing() {
+    let mock = MockAlpaca::start().await;
+    mock.venue.lock().unwrap().allow_oversell = true;
+    mock.adapter().submit(&stop("s", 16), DEADLINE).await;
+    // Fifty-five replacements: longer than the adapter follows, and a fresh adapter (a restarted
+    // worker) has no cached root for the open order at the end.
+    long_chain(&mock, 55);
+    let fresh = mock.adapter();
+    match fresh.list_open_orders().await {
+        Err(BrokerError::SchemaDrift(why)) => assert!(why.contains("chain"), "{why}"),
+        other => panic!("a drifted order must fail the reading, not be left out: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_short_replacement_chain_still_lists_under_its_root_and_foreign_fractions_are_left_out() {
+    let mock = MockAlpaca::start().await;
+    mock.venue.lock().unwrap().allow_oversell = true;
+    mock.adapter().submit(&stop("s", 16), DEADLINE).await;
+    long_chain(&mock, 3);
+    {
+        // Another app's fractional order on the shared account.
+        let mut v = mock.venue.lock().unwrap();
+        let mut foreign = v.orders[0].clone();
+        foreign["id"] = serde_json::json!("00000000-0000-4000-a000-000000000001");
+        foreign["client_order_id"] = serde_json::json!("someone-else");
+        foreign["qty"] = serde_json::json!("0.5");
+        foreign["status"] = serde_json::json!("new");
+        foreign["replaced_by"] = serde_json::Value::Null;
+        foreign["replaces"] = serde_json::Value::Null;
+        v.orders.push(foreign);
+    }
+    let open = mock.adapter().list_open_orders().await.unwrap();
+    let roots: Vec<&str> = open.iter().map(|o| o.client_order_id.as_str()).collect();
+    assert_eq!(roots, ["s"]);
 }

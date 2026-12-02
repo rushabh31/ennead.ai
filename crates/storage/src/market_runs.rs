@@ -4,17 +4,19 @@
 //! The snapshot is built from what was ingested and known at `now` (closed bars since the open,
 //! the latest quote, fresh de-duplicated vendor news). Each market-only strategy version is
 //! checked for eligibility (`strategy::market_run_eligibility_for`) and scored through a
-//! `ScoringSource`. With the production default (`NoCalibration`) every pair is
-//! `NO_MODEL_SUPPORT` and the run abstains, visibly in its transcript: no score is invented.
+//! `ScoringSource`. The production default (`StoredOrNone`) loads the tenant's stored, usable
+//! calibrations for the symbol (`calibration::load_for_run`) and scores from them, pinning each
+//! in the snapshot; with none, every pair is `NO_MODEL_SUPPORT` and the run abstains, visibly in
+//! its transcript: no score is invented. A test may inject its own `ScoringSource`.
 //!
-//! A pair that qualifies (only possible with a calibration a test injects) gets a real proposal,
+//! A pair that qualifies (from a stored calibration or one a test injects) gets a real proposal,
 //! built by the server from the run's own snapshot (`market_proposal`): entry limit from the
 //! latest ask, exits resolved from the strategy's `relative_exit`, the same sizing and gates as a
 //! fixture run, then the same decision path (`decisions::submit_server_proposal`), including the
 //! live gate on a live account. Nothing here loosens a gate: a live entry that the live gate
 //! refuses is a rejected decision (`LIVE_DISABLED`) and the run abstains.
 use crate::market_proposal::{self, MarketTerms, Selected};
-use crate::scoring::{all_unsupported, score_pairs, MarketFacts, ScoringSource};
+use crate::scoring::{all_unsupported, score_pairs, MarketFacts, ScoringSource, StoredOrNone};
 use crate::trace::{self, NewEvent};
 use crate::tx::{self, Tx};
 use crate::{decisions, market_data as md, research, StorageError};
@@ -290,53 +292,37 @@ fn request_hash(input: &StartMarketRunInput) -> String {
     }))
 }
 
-async fn start_in_tx(
+/// Everything a Market run's start decides before it writes: shared by `start_in_tx` and the
+/// read-only `would_qualify`, so the scan evaluates exactly what a start would.
+struct Evaluation {
+    mandate: research::MandateState,
+    account: domain::ids::AccountId,
+    connection: domain::ids::ConnectionId,
+    open: market::session::TradingSession,
+    quote: market::source::MarketQuote,
+    bars: Vec<market::Bar>,
+    events: Vec<NewsEvent>,
+    outcomes: Vec<PairOutcome>,
+    selected: Option<Selected>,
+    qualified: bool,
+    code: String,
+    reason: String,
+    /// The label of the source that scored (stored calibrations or the fallback).
+    label: String,
+    /// The stored calibrations that scored this run, when any were loaded.
+    stored: Option<crate::calibration::StoredCalibration>,
+}
+
+async fn evaluate(
     tx: &mut Tx<'_>,
-    tenant: TenantId,
-    input: &StartMarketRunInput,
+    mandate_id: MandateId,
+    symbol: &str,
     manifests: &[StrategyManifest],
     scoring: &dyn ScoringSource,
     now: DateTime<Utc>,
-    live_trading: bool,
-) -> Result<MarketRunStart, StorageError> {
-    if input.idempotency_key.len() < 8 || input.idempotency_key.len() > 200 {
-        return Err(refused(
-            ErrorCode::Validation,
-            "Idempotency-Key must be 8-200 characters.",
-        ));
-    }
-    let hash = request_hash(input);
-    if let Some(prior) = existing(tx, &input.idempotency_key, &hash).await? {
-        return Ok(prior);
-    }
-    // A requote (`requote:<run id>`, see `requote_market_run`) happens once per original run.
-    if input.trigger.starts_with(REQUOTE_PREFIX) {
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM desk.workflow_run
-              WHERE tenant_id = desk.current_tenant() AND trigger = $1)",
-        )
-        .bind(&input.trigger)
-        .fetch_one(&mut **tx)
-        .await?;
-        if taken {
-            return Err(refused(
-                ErrorCode::Conflict,
-                "This Market run was already requoted.",
-            ));
-        }
-    }
-    if matches!(input.trigger.as_str(), "replay" | "evaluation") {
-        return Err(refused(
-            ErrorCode::PolicyRejected,
-            "Replays and evaluations run on fixture sessions and the simulator only.",
-        ));
-    }
-    // A live account is not refused here: its proposal goes through the live gate
-    // (`live_access::check_entry` with `RunSource::Market`) where the decision is created, and
-    // again in T1 and at send time. Every failed condition is `LIVE_DISABLED`.
-    let mandate = research::mandate_state(tx, input.mandate_id, None, None).await?;
+) -> Result<Evaluation, StorageError> {
+    let mandate = research::mandate_state(tx, mandate_id, None, None).await?;
     let account = mandate.account_id;
-    let symbol = input.symbol.as_str();
     // A Market run trades a real symbol: never on the fixture simulator. (A live account routes to
     // Alpaca live or nowhere; the live gate decides whether anything may be sent.)
     match crate::connections::gateway_for_account(tx, account, mandate.environment).await {
@@ -426,7 +412,7 @@ async fn start_in_tx(
     );
     // A version id whose stored reference row has another digest than its file is two
     // different strategies under one name: never traded (R3-12).
-    let stored: Vec<(String, String)> = sqlx::query_as(
+    let stored_digests: Vec<(String, String)> = sqlx::query_as(
         "SELECT strategy_version_id, content_digest FROM desk.strategy_version
           WHERE strategy_version_id = ANY($1)",
     )
@@ -434,7 +420,7 @@ async fn start_in_tx(
     .fetch_all(&mut **tx)
     .await?;
     let diverged = |m: &StrategyManifest| {
-        stored
+        stored_digests
             .iter()
             .any(|(id, digest)| *id == m.strategy_version_id && *digest != m.content_digest)
     };
@@ -472,6 +458,24 @@ async fn start_in_tx(
             }),
         }
     }
+    // Stored calibrations (market calibration 7.3): loaded per run inside the run's transaction.
+    // With none usable the fallback source scores exactly as before.
+    let stored = if scoring.defers_to_stored() {
+        crate::calibration::load_for_run(
+            tx,
+            mandate.environment,
+            symbol,
+            &scorable,
+            mandate.planned_loss,
+            mandate.stress_limit,
+            now,
+        )
+        .await?
+    } else {
+        None
+    };
+    let scoring: &dyn ScoringSource = stored.as_ref().map_or(scoring, |s| s);
+    let label = scoring.label().to_string();
     let scores = score_pairs(scoring, &facts, &scorable);
     outcomes.extend(scores.iter().map(|s| PairOutcome {
         strategy_version: s.input.strategy_version.clone(),
@@ -512,7 +516,7 @@ async fn start_in_tx(
             "NO_MODEL_SUPPORT".to_string(),
             format!(
                 "No calibrated model supports any strategy for {symbol} (scoring source: {}).",
-                scoring.label()
+                label
             ),
         )
     } else {
@@ -526,6 +530,85 @@ async fn start_in_tx(
         )
     };
 
+    Ok(Evaluation {
+        mandate,
+        account,
+        connection,
+        open,
+        quote,
+        bars,
+        events,
+        outcomes,
+        selected,
+        qualified,
+        code,
+        reason,
+        label,
+        stored,
+    })
+}
+
+async fn start_in_tx(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    input: &StartMarketRunInput,
+    manifests: &[StrategyManifest],
+    scoring: &dyn ScoringSource,
+    now: DateTime<Utc>,
+    live_trading: bool,
+) -> Result<MarketRunStart, StorageError> {
+    if input.idempotency_key.len() < 8 || input.idempotency_key.len() > 200 {
+        return Err(refused(
+            ErrorCode::Validation,
+            "Idempotency-Key must be 8-200 characters.",
+        ));
+    }
+    let hash = request_hash(input);
+    if let Some(prior) = existing(tx, &input.idempotency_key, &hash).await? {
+        return Ok(prior);
+    }
+    // A requote (`requote:<run id>`, see `requote_market_run`) happens once per original run.
+    if input.trigger.starts_with(REQUOTE_PREFIX) {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM desk.workflow_run
+              WHERE tenant_id = desk.current_tenant() AND trigger = $1)",
+        )
+        .bind(&input.trigger)
+        .fetch_one(&mut **tx)
+        .await?;
+        if taken {
+            return Err(refused(
+                ErrorCode::Conflict,
+                "This Market run was already requoted.",
+            ));
+        }
+    }
+    if matches!(input.trigger.as_str(), "replay" | "evaluation") {
+        return Err(refused(
+            ErrorCode::PolicyRejected,
+            "Replays and evaluations run on fixture sessions and the simulator only.",
+        ));
+    }
+    // A live account is not refused here: its proposal goes through the live gate
+    // (`live_access::check_entry` with `RunSource::Market`) where the decision is created, and
+    // again in T1 and at send time. Every failed condition is `LIVE_DISABLED`.
+    let symbol = input.symbol.as_str();
+    let Evaluation {
+        mandate,
+        account,
+        connection,
+        open,
+        quote,
+        bars,
+        events,
+        outcomes,
+        selected,
+        qualified,
+        code,
+        reason,
+        label,
+        stored,
+    } = evaluate(tx, input.mandate_id, symbol, manifests, scoring, now).await?;
     // Snapshot of what the run saw.
     let versions: Vec<(String, String)> = manifests
         .iter()
@@ -571,9 +654,14 @@ async fn start_in_tx(
         })).collect::<Vec<_>>(),
         "evidence_refs": news_refs,
         "strategy_versions": versions,
-        "scoring_source": scoring.label(),
+        "scoring_source": label,
         "terms": terms,
     });
+    // The pinned calibrations are inside the snapshot digest, so receipts and replays show the
+    // numbers used. No stored source loaded: no key, so every existing snapshot keeps its bytes.
+    if let Some(s) = &stored {
+        manifest["calibrations"] = json!(s.pinned());
+    }
     let digest = canonical_digest(&manifest);
     manifest["digest"] = json!(digest);
 
@@ -640,6 +728,17 @@ async fn start_in_tx(
     .bind(!qualified)
     .execute(&mut **tx)
     .await?;
+
+    // The calibration the selected pair was scored from, for the monitor and the paper record.
+    if let (Some(s), Some(sel)) = (&stored, &selected) {
+        if let Some(p) = s
+            .pinned()
+            .iter()
+            .find(|p| p.strategy_version == sel.strategy_version)
+        {
+            crate::calibration::record_use(tx, run_id, p, symbol, mandate.environment, now).await?;
+        }
+    }
 
     // The transcript: created, the News analyst's vendor-reported findings, the abstention.
     let ev = |event_type: EventType,
@@ -728,7 +827,7 @@ async fn start_in_tx(
         let reason = if role == RoleKey::NewsAnalyst {
             news_refusal.clone()
         } else {
-            Some(market_role_reason(role, scoring.label()))
+            Some(market_role_reason(role, &label))
         };
         let Some(reason) = reason else { continue };
         let mut line = ev(
@@ -768,7 +867,7 @@ async fn start_in_tx(
                 status: "Researching".into(),
                 reason_code: None,
                 reason: None,
-                scoring_source: scoring.label().to_string(),
+                scoring_source: label.clone(),
                 snapshot_id: market_proposal::snapshot_id(run_id),
                 environment: mandate.environment,
                 decision_id: None,
@@ -790,7 +889,7 @@ async fn start_in_tx(
         reason.clone(),
     );
     abstained.payload = json!({"reason_code": code, "message": reason, "pairs": outcomes,
-                               "scoring_source": scoring.label()});
+                               "scoring_source": label});
     trace::append(tx, tenant, abstained).await?;
     // The abstention's receipt, as for a fixture run that abstains (R4-6).
     crate::settlement::settle_receipt(tx, tenant, run_id).await?;
@@ -800,7 +899,7 @@ async fn start_in_tx(
         status: "Abstained".into(),
         reason_code: Some(code),
         reason: Some(reason),
-        scoring_source: scoring.label().to_string(),
+        scoring_source: label.clone(),
         snapshot_id: format!("market:{run_id}"),
         environment: mandate.environment,
         decision_id: None,
@@ -1233,4 +1332,28 @@ pub async fn research_context(
         "run_source": "market",
         "market_symbol": symbol,
     })))
+}
+
+/// Read-only: would a Market run of (mandate, symbol) at `now` select a pair? Runs the same
+/// eligibility, signal, calibration load and scoring as `start_in_tx` (one shared `evaluate`),
+/// writes nothing. A refusal a start would raise (closed session, stale data, symbol not allowed)
+/// is "no", not an error; storage faults still are errors.
+pub async fn would_qualify(
+    pool: &PgPool,
+    tenant: TenantId,
+    mandate: MandateId,
+    symbol: &str,
+    strategies_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<bool, StorageError> {
+    let manifests = strategy::load_manifests_for(strategies_dir, RunSource::Market)
+        .map_err(|e| refused(ErrorCode::Validation, e.to_string()))?;
+    let mut t = tx::scoped_snapshot(pool, tenant).await?;
+    let evaluated = evaluate(&mut t, mandate, symbol, &manifests, &StoredOrNone, now).await;
+    // A READ ONLY snapshot: the database refuses any write; nothing to commit, it rolls back on drop.
+    match evaluated {
+        Ok(e) => Ok(e.qualified),
+        Err(StorageError::Api(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }

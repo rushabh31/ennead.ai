@@ -262,6 +262,7 @@ impl Desk {
         let reading = BrokerReading {
             broker_account_ref: "LIVE-1".into(),
             cash: dec!(5000),
+            positions: Vec::new(),
         };
         live_access::unlock(api, tenant, user, "GO LIVE", reading, true, now())
             .await
