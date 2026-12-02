@@ -85,7 +85,7 @@ Set on `migrate`, `api`, `account-worker` and `research`: `DESK_DB_HOST=postgres
 deskctl init
 
 # 2. build the images from this checkout (omit the overlay file to use released images)
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
 
 # 3. verify
 deskctl doctor

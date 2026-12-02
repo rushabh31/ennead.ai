@@ -124,7 +124,7 @@ The Compose topology (`deploy/compose.yaml`) runs `postgres`, a one-shot `migrat
 
 ```bash
 cargo run -p deskctl --locked -- init
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
 ```
 
 `deskctl init` generates random secret files under `deploy/secrets`, writes `deploy/.env` with the image references from `deploy/release.lock`, and prints a one-use setup URL of the form `http://127.0.0.1:8080/setup?token=...`. It never overwrites an existing installation and, in this release, supports only `--mode paper` bound to `127.0.0.1`. The `compose.build.yaml` overlay builds the images locally from `Dockerfile.desk` and `Dockerfile.research`. See [Deployment](/docs/operations/deployment).

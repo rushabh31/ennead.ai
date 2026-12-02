@@ -1,0 +1,164 @@
+---
+title: Run with Alpaca paper trading
+description: Copy each block in order, from top to bottom. At the end the desk trades your Alpaca paper account (fake money) with real market data.
+---
+
+Paper trading uses Alpaca's paper account: real market prices, fake money. Nothing here can send a real-money order.
+
+Run every block from the root of the repository, in one terminal, in order. Blocks 5 and 6 share shell variables, so keep the same terminal open from block 5 onwards.
+
+## What you need
+
+- **Docker Desktop** (or Docker Engine) with Compose v2. Check: `docker compose version`.
+- **Rust stable** (install from rustup.rs). Check: `cargo --version`.
+- **Python 3** (preinstalled on macOS). Check: `python3 --version`.
+- An **Alpaca paper** API key: sign in at alpaca.markets, switch to the **Paper** account, and generate an API key. Keep the key id and secret at hand.
+
+Orders fill only while the US market is open (9:30 to 16:00 New York time, weekdays).
+
+## 1. Get the code
+
+```bash
+git clone https://github.com/rushabh31/ennead.ai.git
+cd ennead.ai
+```
+
+## 2. Create the installation (first time only)
+
+```bash
+cargo run -p deskctl --locked -- init
+```
+
+It writes `deploy/.env` and random passwords under `deploy/secrets/`. If it says `refusing to overwrite an existing installation`, you already did this: go on.
+
+## 3. Save your Alpaca paper key
+
+Each command asks for one value and stores it in a file. Nothing is printed.
+
+```bash
+read -r -p "Alpaca PAPER key id: " K && printf '%s' "$K" > deploy/secrets/alpaca_key_id && unset K
+read -r -s -p "Alpaca PAPER secret: " S && echo && printf '%s' "$S" > deploy/secrets/alpaca_secret && unset S
+chmod 644 deploy/secrets/alpaca_key_id deploy/secrets/alpaca_secret
+```
+
+The folder `deploy/secrets` is private to you (mode 0700) and ignored by git.
+
+## 4. Settings for paper trading
+
+```bash
+cat >> deploy/.env <<'EOF'
+# Alpaca paper: real market data with the same paper key
+DESK_MARKET_DATA=paper
+ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
+ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_secret
+# The demo session's symbol SYN:KITE trades as this real ticker
+DESK_ALPACA_SYMBOL_MAP='{"SYN:KITE":"TBIL"}'
+EOF
+```
+
+## 5. Build and start the desk
+
+The first build takes several minutes.
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
+```
+
+Until block 7, the log of `account-worker` repeats `the Alpaca paper worker cannot start: account ... routes to simulator`. That is expected.
+
+## 6. Point the desk at your Alpaca paper account
+
+```bash
+until docker compose -f deploy/compose.yaml exec -T api deskctl health --local >/dev/null 2>&1; do sleep 2; done
+TOKEN=$(docker compose -f deploy/compose.yaml exec -T api deskctl session-token)
+ALPACA_ID=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/connections \
+  | python3 -c 'import sys,json; print(next(c["connection_id"] for c in json.load(sys.stdin)["items"] if c["broker"]=="alpaca" and c["environment"]=="paper"))')
+curl -s -o /dev/null -w "saved Alpaca paper setup: HTTP %{http_code}\n" -X PUT \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"environment":"Paper","alias":"Paper account","ref":"vault:broker/alpaca","endpoint":"https://paper-api.alpaca.markets"}' \
+  "http://127.0.0.1:8080/v1/connections/$ALPACA_ID"
+```
+
+You should see `saved Alpaca paper setup: HTTP 200`.
+
+## 7. Switch trading from the simulator to Alpaca paper
+
+```bash
+for i in 1 2 3 4 5 6; do
+  cargo run -q -p deskctl --locked -- connection switch --to alpaca --reason "paper trading" && break
+  echo "waiting for the worker to read the paper account, retrying in 10 s"; sleep 10
+done
+```
+
+## 8. Choose the stocks the desk may trade with real prices
+
+```bash
+cargo run -q -p deskctl --locked -- market universe set --connection "$ALPACA_ID" AAPL MSFT SPY
+```
+
+Use any US stock tickers you like (up to 100).
+
+## 9. Check that everything is healthy
+
+```bash
+until cargo run -q -p deskctl --locked -- doctor | grep -q "gateway .*alpaca_paper"; do sleep 5; done
+cargo run -q -p deskctl --locked -- doctor
+```
+
+Every line should say `ok`, with `gateway ... alpaca_paper` and `market feed ... market`.
+
+## 10. Open the app
+
+```bash
+echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+Open the printed link and create your sign-in. The link works once; afterwards sign in at `http://127.0.0.1:8080`.
+
+The desk now routes every order to your Alpaca paper account. You can follow orders and fills in Alpaca's paper dashboard too.
+
+## 11. Calibrate the strategies on real history (for Market runs)
+
+The crew only trades a Market strategy that has a calibration: a replay of the strategy over past sessions that shows a positive edge after costs. This downloads about five months of minute bars for your stocks (read-only) and takes a few minutes:
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl calibrate
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl calibrate list
+```
+
+A calibration with support is a **draft**: paper runs may use it. Pairs without support are listed with the reason. Many strategies will show no support; that is the point: the desk declines to trade them.
+
+In the app, **Strategy library** shows each strategy's calibrations. Start Market runs from the **Desk**; each closed paper trade counts toward the 10 that live approval needs.
+
+## Everyday commands
+
+```bash
+# status and logs
+cargo run -q -p deskctl --locked -- doctor
+docker compose -f deploy/compose.yaml ps
+docker compose -f deploy/compose.yaml logs -f account-worker
+
+# stop (your data is kept)
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down
+
+# start again (the switch to Alpaca is remembered)
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
+```
+
+**Start over from an empty desk** (deletes every run and trade record, then repeat from block 5):
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -v
+```
+
+## If something goes wrong
+
+| You see | Do this |
+|---|---|
+| `service "migrate" didn't complete ... exit 1` and `migration N was previously applied but has been modified` | The database was made by an older build. Start over (the block above), then block 5. |
+| Block 7: `Save the Alpaca paper setup before switching to it.` | Block 6 did not print `HTTP 200`. Run block 6 again. |
+| Block 7 keeps waiting | `docker compose -f deploy/compose.yaml logs account-worker`: a key error means block 3 has a typo. Fix it, then repeat block 5. |
+| `doctor` shows `market feed` not ok | Block 4's data key lines are missing, or the market is closed. |
+| Orders never fill | The US market is closed, or the ticker's price is far from the order's limit. |
+
+Next: [Run with Alpaca live trading](/docs/getting-started/live-trading) (real money).
