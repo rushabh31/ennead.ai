@@ -132,7 +132,25 @@ cd apps/desk-web && pnpm install --frozen-lockfile && pnpm dev
 
 This is paper trading only. Alpaca live routing is gated and has never been exercised against the real service.
 
-If you prefer containers, run `cargo run -p deskctl --locked -- init`, then `docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait`.
+## Quick start with Docker Compose
+
+You need Docker with Compose v2 and Rust stable (for `deskctl`). This runs Postgres, migrations, the API with the UI built in, the account worker on the simulator, and the research crew with the offline fixture model.
+
+```bash
+cargo run -p deskctl --locked -- init     # secrets in deploy/secrets, deploy/.env; prints a one-use setup URL
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait   # build images locally and start
+```
+
+Open the setup URL that `init` printed (`http://127.0.0.1:8080/setup?token=...`).
+
+```bash
+cargo run -p deskctl --locked -- doctor                          # health report
+docker compose -f deploy/compose.yaml ps                         # container status
+docker compose -f deploy/compose.yaml logs -f api account-worker # follow logs
+docker compose -f deploy/compose.yaml down                       # stop; data volumes are kept
+```
+
+`init` never overwrites an existing installation. Live trading stays off. Full guide: [Quickstart, Path B](apps/docs/content/docs/getting-started/quickstart.mdx) and [Deployment](apps/docs/content/docs/operations/deployment.mdx).
 
 ## Documentation
 

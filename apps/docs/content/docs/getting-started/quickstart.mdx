@@ -142,6 +142,16 @@ cargo run -p deskctl --locked -- replay fixtures/earnings-session --seed 42
 
 In the UI, the seeded workspace shows run `R-1042`. On the host path, check the API with `cargo run -p deskctl --locked -- health --local`.
 
+To watch or stop the Compose stack:
+
+```bash
+docker compose -f deploy/compose.yaml ps                         # container status
+docker compose -f deploy/compose.yaml logs -f api account-worker # follow logs
+docker compose -f deploy/compose.yaml down                       # stop; data volumes are kept
+```
+
+`down -v` also deletes the volumes (the database and the worker state); use it only to start over.
+
 ## What is deliberately off
 
 - **Live trading.** Gated by `DESK_LIVE_TRADING=enabled` plus the live-access unlock; unset here. Alpaca live has never been exercised against the real service. See [Live trading](/docs/live-trading).
