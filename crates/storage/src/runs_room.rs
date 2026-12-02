@@ -67,6 +67,9 @@ pub struct RoomExtras {
     /// The crew's (unamended) stop trigger and stress exit price.
     pub crew_stop: Option<Decimal>,
     pub crew_stress_exit: Option<Decimal>,
+    /// The run's mandate revision limits: (planned loss, gap stress). Printed by the automatic
+    /// approval row; absent, that row names no figures.
+    pub mandate_limits: Option<(Decimal, Decimal)>,
 }
 
 /// The session facts the projection reads: from a fixture session for a fixture run
@@ -1332,8 +1335,18 @@ fn transcript(input: &RoomInput) -> Vec<TranscriptRowDto> {
                 bar,
                 RoleKey::PortfolioPlanner.index(),
                 "Decision",
-                "Authorized under mandate".into(),
-                "This mandate allows automatic execution. Limits were rechecked at commit.".into(),
+                "Cleared to trade".into(),
+                match (input.proposal, input.extras.mandate_limits) {
+                    (Some(p), Some((planned_limit, stress_limit))) => format!(
+                        "Every limit you set was rechecked: {} planned loss against {}, {} gap case against {}. No approval is needed under this mandate.",
+                        usd(p.planned_loss),
+                        usd(planned_limit),
+                        usd(p.stress_loss),
+                        usd(stress_limit)
+                    ),
+                    _ => "Every limit you set was rechecked. No approval is needed under this mandate."
+                        .into(),
+                },
             )),
             (EventType::FlattenPlanned, None) if is_human(e) && !flatten_bars.contains(&bar) => {
                 flatten_bars.push(bar);

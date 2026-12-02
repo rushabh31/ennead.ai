@@ -74,6 +74,12 @@ Ennead is a multi-agent research desk that runs locally, end to end.
 
 Every step appends to an ordered trace, so any decision can be reconstructed afterwards. Two seed-42 replays of the same fixture produce identical economic events.
 
+## Strategy library
+
+Besides the original range-breakout, trend-following and event-continuation strategies, `strategies/market/` holds seven well-known technical-analysis versions for Market runs: `ema-crossover@1`, `opening-range-breakout@1`, `macd-adx-trend@1`, `rsi-bollinger-reversion@1`, `vwap-reversion@1`, `zscore-reversion@1` and `squeeze-breakout@1`. Each exits on a chandelier trail (highest close since entry minus a multiple of ATR) that is raised at every bar close and never lowered, besides a native stop, a scale-out, Target 2 and a time stop.
+
+All seven are unvalidated drafts: not backtested, not paper tested and untuned. Market runs abstain with `NO_MODEL_SUPPORT` until a calibrated scoring model exists, so none of them trades today. A mandate must pin a version by id to use it, and live use needs a person's approval. None has run against real Alpaca. See [`docs/superpowers/specs/2026-12-01-ta-strategy-library-design.md`](docs/superpowers/specs/2026-12-01-ta-strategy-library-design.md).
+
 ## Safety posture
 
 - **Paper by default.** The built-in Simulator replays deterministic fixtures, so you need no broker account and no model key to run the desk.

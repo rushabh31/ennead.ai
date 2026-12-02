@@ -187,7 +187,8 @@ mod trading_market_internal_tests {
              VALUES ('{tenant}', '{connection}', 'AAPL', 'quote', now(), now(), 'iex',
                      189.30, 189.37, 2, 3);
              UPDATE desk.mandate_version SET strategy_version_ids =
-               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'];
+               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+               policy = jsonb_set(policy, '{{allowed_symbols}}', '[\"AAPL\"]');
              UPDATE desk.broker_connection SET support_status = 'withdrawn'
               WHERE broker = 'simulator';"
         ))

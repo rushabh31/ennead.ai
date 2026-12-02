@@ -23,6 +23,12 @@
         ],
         "createdAt": "2026-12-01T05:14:45.579Z",
         "reason": "lead: generated build output of the web app; the glow shadows come verbatim from the user's chosen reference stylesheet (docs/design/ennead-reference.html, sha256-guarded ennead.css), which must not be edited"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "sora",
+        "createdAt": "2026-12-01T21:02:23.859Z",
+        "reason": "Ennead_10 reference supplied by the user on 2026-12-01 (docs/design/ennead-v10-reference.html) adds Sora for the wordmark and page headings; the app must match the reference exactly"
       }
     ]
   }

@@ -71,7 +71,7 @@ test.describe('[T1][P] phone 390x844', () => {
     await expect(first).toHaveAttribute('id', 'mbrand');
     await expect(first).toHaveClass(/mbrand/);
     expect(await first.evaluate((e) => e.tagName)).toBe('A');
-    await expect(first).toHaveText('Ennead');
+    await expect(first).toHaveText(/^Ennead\s*AI$/);
     await expect(first).toHaveAttribute('href', '#desk');
     await expect(first).toHaveAttribute('aria-label', 'Ennead home');
     await expect(first).toBeVisible();
@@ -380,7 +380,7 @@ test.describe('[T1][P] phone 390x844', () => {
     expect(await noHScroll(page)).toBeLessThanOrEqual(W);
   });
 
-  // ---- P-12 parity with the v8 reference at 390x844 (DOM skeleton + landmark boxes), light and dark
+  // ---- P-12 parity with the reference (Ennead_10, served by the harness) at 390x844 (DOM skeleton + landmark boxes), light and dark
   for (const theme of ['light', 'dark'] as const)
     for (const [route, view] of [['desk', ''], ['room', 'Live'], ['room', 'Story'], ['room', 'Crew'], ['room', 'Evidence'], ['studio', '']] as const) {
       test(`[T1][P-12] parity ${route}${view ? ' ' + view : ''} ${theme}`, async ({ browser }, info) => {

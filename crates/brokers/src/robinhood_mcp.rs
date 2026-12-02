@@ -197,6 +197,7 @@ impl Order {
             filled_qty: shares(&self.filled_quantity)?,
             stop_price: None,
             limit_price: None,
+            symbol: None,
         })
     }
 }
@@ -688,6 +689,7 @@ impl BrokerAdapter for RobinhoodMcpAdapter {
             cash: balance.cash,
             buying_power: balance.buying_power,
             read_at: Utc::now(),
+            no_shorting: None,
         })
     }
 
@@ -702,6 +704,7 @@ impl BrokerAdapter for RobinhoodMcpAdapter {
                 Ok(BrokerPosition {
                     instrument_id: h.symbol.clone(),
                     qty: shares(&h.quantity)?,
+                    venue_symbol: Some(h.symbol.clone()),
                     symbol: h.symbol,
                 })
             })

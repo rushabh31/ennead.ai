@@ -170,6 +170,8 @@ export const routes: Record<OperationId, readonly [Method, string, true?]> = {
   // v2 reads (contract): what needs the person, a run's evidence, a decision's plan options
   getAttention: ['GET', '/v1/accounts/{accountId}/attention'],
   getRunEvidence: ['GET', '/v1/runs/{runId}/evidence'],
+  listRunQuestions: ['GET', '/v1/runs/{runId}/questions'],
+  answerRunQuestion: ['POST', '/v1/runs/{runId}/questions/{questionId}/answer'],
   getPlanOptions: ['GET', '/v1/decisions/{decisionId}/plan-options'],
 };
 

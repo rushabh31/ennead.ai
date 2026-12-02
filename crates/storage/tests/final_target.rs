@@ -131,7 +131,8 @@ async fn desk(owner: PgPool) -> Desk {
     .unwrap();
     sqlx::query(
         "UPDATE desk.mandate_version SET strategy_version_ids =
-           ARRAY['event-continuation@6','range-breakout@3','trend-following@5']",
+           ARRAY['event-continuation@6','range-breakout@3','trend-following@5'],
+           policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\",\"MSFT\"]')",
     )
     .execute(&owner)
     .await
@@ -375,9 +376,15 @@ mod trading_final_target {
         )
         .await
         .unwrap();
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         // event-continuation@6's final target, resolved at this run's anchor like its other levels
         // (+213.87 bp of the 189.30 anchor, rounded to the 0.01 tick).
         let t2 = dec!(193.35); // 189.30 * (1 + 213.87 / 10000) = 193.3486 -> 193.35
@@ -559,9 +566,15 @@ mod trading_final_target {
         .await
         .unwrap();
         assert_eq!(d.policy().await.protective_stop.trigger, stop);
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(venue_stop(&d).await, Some(stop));
         let mut t = tx::scoped_read(&d.api, d.t.ids.tenant).await.unwrap();
         let id: uuid::Uuid = sqlx::query_scalar("SELECT decision_id FROM desk.decision_amendment")

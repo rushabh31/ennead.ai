@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import signal
 import threading
 from dataclasses import replace
@@ -13,6 +14,7 @@ from langgraph.types import Command
 from psycopg_pool import ConnectionPool
 
 from research_worker.api_client import InternalApi
+from research_worker.autonomy import dispatch as team
 from research_worker.checkpoint import open_checkpointer
 from research_worker.checks import run_check
 from research_worker.config import Settings, load_settings
@@ -24,7 +26,22 @@ from research_worker.reconcile import reconcile_tenant
 log = logging.getLogger(__name__)
 
 HEARTBEAT_S = 10.0
-RECONCILE_S = 600.0
+
+
+# How often pending usage is settled. A receipt stays provisional while one of its run's attempts is
+# pending, so this bounds how long a refused or timed-out call delays a final receipt. One cheap
+# internal read per tenant when nothing is pending. `DESK_USAGE_RECONCILE_SECS` (10-3600) overrides.
+def _reconcile_secs() -> float:
+    raw = os.environ.get("DESK_USAGE_RECONCILE_SECS", "").strip()
+    if not raw:
+        return 60.0
+    secs = float(raw)
+    if not 10.0 <= secs <= 3600.0:
+        raise ValueError("DESK_USAGE_RECONCILE_SECS must be 10-3600 seconds")
+    return secs
+
+
+RECONCILE_S = _reconcile_secs()
 # the order in which a thread reaches its interrupts
 STAGE = {"run.resume": 1, "run.watch": 2, "run.review": 3}
 Outcome = Literal["done", "noop", "defer"]
@@ -97,7 +114,7 @@ class Worker:
         self._reconciled_at: float | None = None
 
     def reconcile_if_due(self) -> None:
-        """Settle pending usage on startup and every ten minutes. Failures wait for the next."""
+        """Settle pending usage on startup and every `RECONCILE_S` seconds. Failures wait for the next."""
         now = self.gateway.clock()
         if self._reconciled_at is not None and now - self._reconciled_at < RECONCILE_S:
             return
@@ -123,6 +140,67 @@ class Worker:
         except Exception as e:
             log.warning("heartbeat failed: %s", e, exc_info=True)
 
+    def team_started(self, job: Job) -> bool:
+        """Opt-in (DESK_AUTONOMOUS_TEAM=enabled): a paper full-team fixture run is researched by
+        the autonomous team. False leaves the job to the fixed graph, as before."""
+        if job.kind not in ("run.start", "run.review", "run.answer", "run.watch"):
+            return False
+        saver = getattr(self.graph, "checkpointer", None)
+        if job.kind == "run.answer" and (saver is None or isinstance(saver, bool)):
+            return True  # no team thread can exist: a no-op, never an unknown kind
+        if saver is None or isinstance(saver, bool):
+            return False
+        if job.kind == "run.answer":
+            # team path only: with no team thread this is a no-op, never an unknown kind
+            team.answer_run(
+                self.api,
+                self.gateway,
+                self.settings,
+                saver,
+                job.tenant_id,
+                job.run_id,
+                job.lease_epoch,
+                job.payload,
+            )
+            return True
+        if job.kind == "run.watch":
+            # a run the team researched has a team thread, whatever the flag says now
+            return team.watch_run(
+                self.api,
+                self.gateway,
+                self.settings,
+                saver,
+                job.tenant_id,
+                job.run_id,
+                job.lease_epoch,
+            )
+        if job.kind == "run.review":
+            # a run the team researched has a team thread, whatever the flag says now
+            return team.review_run(
+                self.api,
+                self.gateway,
+                self.settings,
+                saver,
+                job.tenant_id,
+                job.run_id,
+                job.lease_epoch,
+            )
+        if not team.enabled():
+            return False
+        config: RunnableConfig = {"configurable": {"thread_id": str(job.run_id)}}
+        fixed = self.graph.get_state(config)
+        if fixed.values or fixed.next:
+            return False  # the fixed graph already started this run
+        return team.start_run(
+            self.api,
+            self.gateway,
+            self.settings,
+            saver,
+            job.tenant_id,
+            job.run_id,
+            job.lease_epoch,
+        )
+
     def run_once(self) -> bool:
         """Process at most one job. False when none was available."""
         job = self.queue.lease_next()
@@ -132,6 +210,8 @@ class Worker:
         try:
             if job.kind == "model.check":
                 run_check(self.api, self.gateway, self.queue, job)
+                self.queue.complete(job)
+            elif self.team_started(job):
                 self.queue.complete(job)
             elif execute_job(self.graph, job) == "defer":
                 self.queue.fail(job, "waiting for an earlier step of the run", 5.0)

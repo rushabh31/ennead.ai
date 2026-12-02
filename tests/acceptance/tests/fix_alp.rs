@@ -129,6 +129,7 @@ impl Alpaca {
                 reconcile_interval: Duration::from_secs(reconcile_secs),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             },
             shutdown.clone(),
         ));
@@ -165,12 +166,44 @@ impl Alpaca {
             .fill(&self.client, qty, price)
     }
 
-    /// 16 shares filled, reported on the stream, booked and covered by a native stop.
+    /// [`Self::fill`] at the wall-clock instant `at`: the stream message and the FILL activity
+    /// of the execution carry the same time, as one execution does at the venue.
+    fn fill_at(&self, qty: i64, price: &str, at: chrono::DateTime<chrono::Utc>) -> Value {
+        let stamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut venue = self.venue.venue.lock().unwrap();
+        let mut message = venue.fill(&self.client, qty, price);
+        message["data"]["timestamp"] = json!(stamp);
+        let activity = venue.activities.last_mut().expect("the fill's activity");
+        activity["transaction_time"] = json!(stamp);
+        message
+    }
+
+    /// 16 shares filled, reported on the stream and booked. On a real venue a stop cannot rest
+    /// while the entry buy works (a wash trade), so the desk cancels the rest of the entry first
+    /// and the native stop for the held quantity follows once the entry has ended.
     async fn partial(&self) {
         let message = self.fill(16, "50.00");
         self.venue.send(&message);
         self.desk.wait_count(EXECUTIONS, 1, 20).await;
         self.desk.wait_count(PROTECTED, 16, 20).await;
+    }
+
+    /// Waits until the venue holds a cancel of the entry pending (see `hold_cancels`).
+    async fn cancel_pending_at_venue(&self) {
+        for _ in 0..400 {
+            let status = self
+                .venue
+                .venue
+                .lock()
+                .unwrap()
+                .order_by_client_id(&self.client)["status"]
+                .clone();
+            if status == "pending_cancel" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the desk never cancelled the rest of the entry");
     }
 
     /// `(symbol, qty)` of the venue's working sell stops.
@@ -353,15 +386,21 @@ async fn a_partial_fill_resizes_protection_and_reconciles() {
 async fn a_cancel_after_a_partial_books_before_it_releases() {
     let mut a = approved().await;
     a.working(NEVER).await;
-    a.partial().await;
-    // Filled at the venue; no report arrives.
+    // The venue takes its time over cancels: the fill below lands before the cancel does.
+    a.venue.venue.lock().unwrap().hold_cancels = true;
+    let message = a.fill(16, "50.00");
+    a.venue.send(&message);
+    a.desk.wait_count(EXECUTIONS, 1, 20).await;
+    // A stop cannot rest while the entry works: the desk cancels the rest of the entry itself.
+    a.cancel_pending_at_venue().await;
+    // Filled at the venue before the cancel took effect; no report arrives.
     a.fill(10, "50.02");
-
-    let (status, body) = a
-        .desk
-        .post(&format!("/v1/orders/{}/cancel", a.intent), None)
-        .await;
-    assert!(status == 200 || status == 202, "{status} {body}");
+    {
+        let mut venue = a.venue.venue.lock().unwrap();
+        venue.settle_cancel(&a.client);
+        // Later cancels (the stop, at the close-out) settle as usual.
+        venue.hold_cancels = false;
+    }
     a.desk
         .wait_count(
             "SELECT count(*) FROM desk.risk_reservation
@@ -392,6 +431,108 @@ async fn a_cancel_after_a_partial_books_before_it_releases() {
     a.desk.wait_count(PROTECTED, 26, 20).await;
     assert_eq!(a.stops(), [("AAPL".to_string(), "26".to_string())]);
     a.assert_books(26, dec!(1300.20), true).await;
+    a.close_out().await;
+    a.stop_worker().await;
+}
+
+/// The person's own cancel of a part-filled entry (`POST /v1/orders/{id}/cancel`): the remainder
+/// is cancelled at the venue, the filled shares get a native stop for the filled quantity, the
+/// venue refuses nothing as a wash trade and no break stays open.
+///
+/// The fill happens "now" on the wall clock, so the desk's own rule (it cancels the rest of a
+/// part-filled entry once the shares have stayed without a venue stop for 30 s) is not due: the
+/// entry is still working when the person cancels it, and only that cancel ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_cancel_of_a_part_filled_entry_cancels_the_rest_and_protects_the_shares() {
+    const CANCELS: &str =
+        "SELECT count(*) FROM desk.dispatch_attempt WHERE event_type = 'cancel.requested'";
+    let mut a = approved().await;
+    a.working(NEVER).await;
+    let filled_at = chrono::Utc::now();
+    let message = a.fill_at(16, "50.00", filled_at);
+    a.venue.send(&message);
+    a.desk.wait_count(EXECUTIONS, 1, 20).await;
+    assert_eq!(
+        a.desk
+            .count(
+                "SELECT count(*) FROM desk.execution
+                  WHERE venue_time > now() - interval '25 seconds'"
+            )
+            .await,
+        1,
+        "the fill must carry the wall-clock time it was given"
+    );
+    // The supervisor has passed over the position several times by now: the desk leaves the
+    // entry alone (the 30 s rule is not due) and holds the stop back while the entry works.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        a.desk
+            .count(&format!(
+                "{ENTRY} AND state = 'partially_filled' AND filled_qty = 16"
+            ))
+            .await,
+        1,
+        "the desk cancelled the entry by itself"
+    );
+    assert_eq!(a.desk.count(CANCELS).await, 0);
+    {
+        let mut venue = a.venue.venue.lock().unwrap();
+        assert_eq!(
+            venue.order_by_client_id(&a.client)["status"],
+            "partially_filled"
+        );
+    }
+    assert!(a.stops().is_empty(), "{:?}", a.stops());
+
+    let (status, body) = a
+        .desk
+        .post(&format!("/v1/orders/{}/cancel", a.intent), None)
+        .await;
+    assert!(status == 200 || status == 202, "{status} {body}");
+    assert!(
+        filled_at + chrono::Duration::seconds(25) > chrono::Utc::now(),
+        "the scenario took too long: the desk's own 30 s cancel may have been due"
+    );
+    // The remainder is cancelled at the venue; the 16 filled shares stay booked.
+    a.desk
+        .wait_count(
+            &format!("{ENTRY} AND state = 'canceled' AND filled_qty = 16"),
+            1,
+            20,
+        )
+        .await;
+    {
+        let mut venue = a.venue.venue.lock().unwrap();
+        let entry = venue.order_by_client_id(&a.client).clone();
+        assert_eq!(entry["status"], "canceled", "{entry}");
+        assert_eq!(entry["filled_qty"], "16", "{entry}");
+    }
+    // Exactly one cancel went to the venue: the person's.
+    assert_eq!(a.desk.count(CANCELS).await, 1);
+    // The stop for the filled quantity follows once the entry has ended.
+    a.desk.wait_count(PROTECTED, 16, 20).await;
+    assert_eq!(a.stops(), [("AAPL".to_string(), "16".to_string())]);
+    // No sell was offered while the entry worked: the venue refused nothing as a wash trade.
+    assert_eq!(
+        a.desk
+            .count(
+                "SELECT count(*) FROM desk.dispatch_attempt
+                  WHERE outcome = 'rejected' OR COALESCE(native_status, '') LIKE '%wash_trade%'"
+            )
+            .await,
+        0
+    );
+    assert_eq!(
+        a.desk
+            .count(
+                "SELECT count(*) FROM desk.reconciliation_break
+                  WHERE status = 'open' AND severity = 'critical'"
+            )
+            .await,
+        0
+    );
+    // Cash, quantity and ledger agree; the entry's unused reservation is released; no break.
+    a.assert_books(16, dec!(800.00), true).await;
     a.close_out().await;
     a.stop_worker().await;
 }

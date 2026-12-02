@@ -2220,3 +2220,117 @@ GRANT SELECT ON desk.decision_amendment TO desk_worker;
 ALTER TABLE desk.workflow_run DROP CONSTRAINT IF EXISTS workflow_run_fixture_check;
 ALTER TABLE desk.workflow_run ADD CONSTRAINT workflow_run_fixture_check
     CHECK (fixture IN ('earnings-session','wide-spread-session','earnings-session-t2'));
+-- @migration 0025_team_question.sql
+-- 0025: team questions (docs/superpowers/specs/2026-12-01-team-questions.md).
+--
+-- The autonomous team pauses when code decides a person must answer. The worker stores the
+-- question here through /internal/v1 (desk_api writes it for the service), a person answers
+-- through /v1, and the answer resumes the paused research thread via a run.answer job. No answer
+-- by the deadline applies the question's default (reported lazily; the worker resumes the team
+-- from the timeout job). A question only resumes the thread with one of its listed options: it
+-- never unlocks live, changes limits or widens authority. Paper runs only (checked in the API).
+--
+-- Rows are answered exactly once (UPDATE ... WHERE answer IS NULL). desk_api reads, inserts and
+-- updates; desk_worker and desk_research have nothing.
+
+CREATE TABLE IF NOT EXISTS desk.team_question (
+    tenant_id uuid NOT NULL,
+    run_id uuid NOT NULL,
+    question_id text NOT NULL,          -- "q-" + 16 hex, made by the worker
+    kind text NOT NULL CHECK (kind IN ('question','budget','off_top_strategy','override_objection','lesson')),
+    question text NOT NULL,
+    options jsonb NOT NULL CHECK (jsonb_typeof(options) = 'array'
+                                  AND jsonb_array_length(options) BETWEEN 2 AND 6),
+    default_answer text NOT NULL,       -- one of options
+    plan_digest text,
+    asked_at timestamptz NOT NULL DEFAULT now(),
+    deadline_at timestamptz NOT NULL,
+    answer text,                        -- one of options once answered
+    answered_by text CHECK (answered_by IN ('user','timeout')),
+    answered_at timestamptz,
+    CHECK ((answer IS NULL) = (answered_by IS NULL) AND (answer IS NULL) = (answered_at IS NULL)),
+    PRIMARY KEY (tenant_id, run_id, question_id),
+    FOREIGN KEY (tenant_id, run_id) REFERENCES desk.workflow_run (tenant_id, run_id)
+);
+
+ALTER TABLE desk.team_question ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.team_question FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.team_question;
+CREATE POLICY tenant_scope ON desk.team_question
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.team_question FROM PUBLIC;
+REVOKE ALL ON desk.team_question FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT, UPDATE ON desk.team_question TO desk_api;
+
+-- The answer / timeout job kind. desk_api already holds INSERT on desk.research_job (0008).
+ALTER TABLE desk.research_job DROP CONSTRAINT IF EXISTS research_job_kind_check;
+ALTER TABLE desk.research_job ADD CONSTRAINT research_job_kind_check
+    CHECK (kind IN ('run.start','run.resume','run.watch','run.review','model.check','run.answer'));
+-- @migration 0026_agent_exit.sql
+-- The team in the trade (docs/superpowers/specs/2026-12-01-team-in-trade.md): `requestRunExit`
+-- runs in desk-api and queues the supervisor's own exit order. The protection sizing it shares
+-- with the supervisor reads the account worker's venue comparison, so desk_api may read it.
+-- Read only; the table stays RLS-scoped and written by desk_worker alone.
+GRANT SELECT ON desk.venue_comparison TO desk_api;
+-- @migration 0028_append_only_books.sql
+-- Round 3, R-C 6: the books that must be append-only are, in the database and not only in the code.
+-- 0006 granted INSERT, UPDATE on every table to desk_api and desk_worker and revoked UPDATE only on
+-- some. No code path updates a receipt revision, an execution, an approval or an inbox row (checked
+-- over every UPDATE statement of crates/, services/ and db/; the only UPDATEs of these tables are in
+-- tests, which run as the table owner). A correction is a new row.
+--
+-- desk.dispatch_attempt is written in two steps by the worker (`dispatch::finish_attempt` and the
+-- in-flight recovery): it is inserted `in_flight`, then its outcome is recorded. That is all that
+-- may change, so UPDATE stays only on those columns; its identity (account, intent, command,
+-- attempt, writer epoch, client order id, start time) is immutable.
+REVOKE UPDATE ON desk.receipt_revision, desk.execution, desk.approval, desk.inbox
+    FROM desk_api, desk_worker;
+
+REVOKE UPDATE ON desk.dispatch_attempt FROM desk_api, desk_worker;
+GRANT UPDATE (outcome, native_order_id, native_status, response_digest, completed_at)
+    ON desk.dispatch_attempt TO desk_worker;
+-- @migration 0029_market_quote_confirmation.sql
+-- 0029: per-symbol quote confirmation (R-E 4, round 3).
+--
+-- An unchanged quote inserts nothing (market_observation is append-only, ON CONFLICT DO NOTHING on
+-- the venue timestamp), so a quiet IEX symbol aged into `stale_data` while the poller was healthy.
+-- Each successful poll that returns the newest quote now records when it did so here. Freshness is
+-- still computed when read: the base is max(venue_ts, confirmed_at) of the newest quote only,
+-- never later than the reader's now, so a dead poller still lets the data age into stale.
+CREATE TABLE IF NOT EXISTS desk.market_quote_confirmation (
+    tenant_id uuid NOT NULL,
+    connection_id uuid NOT NULL,
+    symbol text NOT NULL CHECK (symbol ~ '^[A-Z]{1,5}([.][A-Z]{1,2})?$'),
+    venue_ts timestamptz NOT NULL,
+    confirmed_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, connection_id, symbol),
+    FOREIGN KEY (tenant_id, connection_id) REFERENCES desk.broker_connection
+);
+
+ALTER TABLE desk.market_quote_confirmation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.market_quote_confirmation FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.market_quote_confirmation;
+CREATE POLICY tenant_scope ON desk.market_quote_confirmation
+    USING (tenant_id = desk.current_tenant()) WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.market_quote_confirmation FROM PUBLIC;
+REVOKE ALL ON desk.market_quote_confirmation FROM desk_api, desk_worker, desk_research;
+GRANT SELECT ON desk.market_quote_confirmation TO desk_api, desk_worker;
+GRANT INSERT, UPDATE ON desk.market_quote_confirmation TO desk_worker;
+-- @migration 0030_usage_attempt_basis_latency.sql
+-- 0030: bounded life of a pending usage attempt, and the observed latency (R-F F10, F13; round 3).
+--
+-- cost_basis: NULL for an attempt priced from the provider's report or the price table.
+--   'upper_bound'            the billing stayed unknown (a timeout, or a route with no price, on a
+--                            provider with no cost lookup), so the reconciler settled the attempt
+--                            as final at its reserved max_cost. Unknown billing is never zero.
+--   'upper_bound_corrected'  a later real figure replaced that upper bound (once).
+-- observed_latency_ms: the wall time of the provider call as the worker measured it. It was
+--   accepted by settleUsageAttempt and dropped.
+ALTER TABLE desk.usage_attempt
+    ADD COLUMN IF NOT EXISTS cost_basis text
+        CHECK (cost_basis IS NULL OR cost_basis IN ('upper_bound','upper_bound_corrected')),
+    ADD COLUMN IF NOT EXISTS observed_latency_ms bigint
+        CHECK (observed_latency_ms IS NULL OR observed_latency_ms >= 0);

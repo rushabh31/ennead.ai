@@ -29,7 +29,7 @@ export function admin(w: World): Record<string, Handler> {
     getHealthReport: () => ({
       schema_version: 1, migrations_applied: true, fixtures: [], mode: 'paper', gateway: { kind: 'simulator', capabilities_ok: true, writer_epoch: 1 },
       time_skew_ms: 0, feed: { kind: 'fixture', healthy: true }, stream_lag_ms: 0, model_routes: [], research_worker: { healthy: true },
-      account_worker: { healthy: true }, egress: { live: w.operatorEnabled && w.liveReady() ? 'enabled' : 'disabled', paper_broker: 'enabled' },
+      account_worker: { healthy: true }, egress: { live: w.operatorEnabled && w.liveReady() && w.accounts.live.egress_enabled ? 'enabled' : 'disabled', paper_broker: 'enabled' },
     }),
     reconcileAccount: (p) => reconcileReport(p.accountId!),
     setAccountEgress: (p, body) => {

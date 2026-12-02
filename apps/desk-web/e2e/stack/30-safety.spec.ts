@@ -36,10 +36,13 @@ import {
   apiSession,
   findDeskItem,
   deskQueueItem,
+  deskQueueShot,
   deskQueueTexts,
+  expectNoDeskItem,
   expectClosedState,
   playButton,
   SERVER_POLL,
+  susd,
 } from './stack';
 
 const pauseAll = (page: import('@playwright/test').Page) => page.getByRole('button', { name: /^(Pause all entries|Resume entries)$/ });
@@ -88,6 +91,9 @@ test('pause and resume all entries: the reason is required, every screen shows i
   await nav(page, 'desk');
   await findDeskItem(page, 'A mandate is paused', 'New entries are paused on “All mandates”');
   await expect(deskQueueItem(page).getByRole('button', { name: 'Resume entries' })).toBeVisible();
+  // the visible queue while paused (how many items the later walk has to pass)
+  note(t, 'desk queue while paused', JSON.stringify((await deskQueueTexts(page)).map((x) => x.slice(0, 120))));
+  await findDeskItem(page, 'A mandate is paused', 'New entries are paused on “All mandates”');
   await reload(page, 'desk');
   await findDeskItem(page, 'A mandate is paused', 'New entries are paused on “All mandates”');
   await nav(page, 'guard');
@@ -103,14 +109,18 @@ test('pause and resume all entries: the reason is required, every screen shows i
   await expect(page.locator('#main .tiles > section.card').first().locator('.pill').first()).toHaveText('Active');
   // the Desk no longer raises it
   await nav(page, 'desk');
-  await expect(deskQueueItem(page).or(page.locator('#main section.card.clear'))).toBeVisible();
-  // the Desk follows within its ~15 s pace when no event announces the resume
-  await expect
-    .poll(async () => (await deskQueueTexts(page)).filter((x) => x.includes('New entries are paused on “All mandates”')).length, {
-      timeout: 20_000,
-      message: 'no queue item for the paused book',
-    })
-    .toBe(0);
+  // the queue column has rendered (its box holds the item or the all-clear card, so `.or()` of the two would match twice)
+  await expect(deskQueueItem(page)).toBeVisible();
+  // the Desk follows within its ~15 s pace when no event announces the resume; a failure lists what the queue showed
+  const PAUSED_BOOK = 'New entries are paused on “All mandates”';
+  const left = await expectNoDeskItem(page, PAUSED_BOOK, 20_000);
+  note(t, 'desk queue after the resume', `${left.length} item(s): ${JSON.stringify(left.map((x) => x.slice(0, 120)))}`);
+  // and what is on screen now: either nothing needs you (no count line), or the item shown is another one
+  const shown = await deskQueueShot(page);
+  if (shown) {
+    expect(shown.count, 'the count line of the item shown').toMatch(/^needs you · \d+ of \d+$/i);
+    await expect(deskQueueItem(page)).not.toContainText(PAUSED_BOOK, { useInnerText: true });
+  } else expect(left, 'no count line is shown, so no item is').toEqual([]);
 
   await expectNewActivity(page, t, before);
 });
@@ -145,7 +155,7 @@ test('cancel a working order from Safety controls, then let the run finish', asy
   const body = await res.json().catch(() => ({}));
   note(t, 'cancel-working answer', `${res.status()} ${JSON.stringify(body)}`);
   expect(res.ok(), `cancelWorkingOrders answered ${res.status()}: ${body?.message}`).toBe(true);
-  await expectToast(page, mark, 'Working order cancelled');
+  await expectToast(page, mark, 'Cancel requested for 1 working order.');
 
   // nothing is left working at the gateway
   await expect
@@ -166,7 +176,14 @@ test('cancel a working order from Safety controls, then let the run finish', asy
   await nav(page, 'room');
   await selectRun(page, run.displayId);
   await expect(playButton(page)).toHaveText(/Stream live|Continue|Replay the trade/);
-  if (!/Replay the trade/.test(await playButton(page).innerText())) {
+  // the cancel is confirmed a moment after it is accepted, and the run then ends by itself: give it that moment before
+  // deciding to resume, or the button can turn into "Replay the trade" between reading it and clicking it (the click
+  // then sends no clock request and the wait for one never ends)
+  const endedByItself = await waitRunStatus(page, run.displayId, TERMINAL, 15_000).then(
+    () => true,
+    () => false,
+  );
+  if (!endedByItself && !/Replay the trade/.test(await playButton(page).innerText())) {
     await resume(page);
     await setSpeed(page, 4);
   }
@@ -207,15 +224,15 @@ test('flatten: the preview shows the server plan, flatten sells the position and
 
   await rowsWith(page, run.displayId).getByRole('button', { name: 'Flatten' }).click();
   await expect(d.getByRole('button', { name: 'Flatten now' })).toBeEnabled();
+  const flattenMark = await toastMark(page);
   const [done] = await Promise.all([response(page, 'POST', /^\/v1\/accounts\/[^/]+\/flatten$/), d.getByRole('button', { name: 'Flatten now' }).click()]);
   const answer = await done.json().catch(() => ({}));
   note(t, 'flatten answer', `${done.status()} ${JSON.stringify(answer)}`);
   expect(done.ok(), `executeFlatten answered ${done.status()}: ${answer?.message}`).toBe(true);
-  // the dialog turns into the run's receipt; the run is still paused, so its receipt may not exist yet
-  await expect(dialogTitle(page)).toHaveText(run.displayId + ' · Closed');
-  await expect(d.locator('#dialogBody .notice, #dialogBody .receipt-tot, #dialogBody .row').first()).toBeVisible({ timeout: 15_000 });
-  note(t, 'receipt dialog right after flatten (clock paused)', (await d.locator('#dialogBody').innerText()).replace(/\s+/g, ' ').slice(0, 300));
-  await closeDialog(page);
+  // the desk only accepted the request: the dialog closes with a toast (as the mock's flattenGo closes it) and the
+  // receipt opens only once the run is Closed, which the paused clock has not reached yet
+  await expect(d).toBeHidden();
+  await expectToast(page, flattenMark, /Flatten requested\..*/);
 
   // the sell fills on the next bar: run the clock
   await nav(page, 'room');
@@ -227,14 +244,44 @@ test('flatten: the preview shows the server plan, flatten sells the position and
   await expect(dialog(page).locator('.receipt-tot')).toBeVisible();
   await expect(dialog(page).locator('table tbody tr').filter({ hasText: 'Sell' }).first()).toBeVisible();
   await closeDialog(page);
-  const receipt = await get(page, `/v1/runs/${run.runId}/receipt`);
-  expect(receipt.open_quantity).toBe(0);
+
+  // The outcome of the flatten, on the server. The sell is routed, filled and booked by the worker after the request
+  // was accepted, so each fact is waited for with its own message rather than read once.
+  const journalRow = async () => (await get(page, `/v1/accounts/${paper}/orders`)).items.find((i: { run_id: string }) => i.run_id === run.runId);
+  await expect
+    .poll(async () => (await journalRow())?.shares_held, { timeout: 30_000, ...SERVER_POLL, message: 'the order journal shows the position flat (0 shares held) after the flatten' })
+    .toBe(0);
+  await expect
+    .poll(async () => (await journalRow())?.status, { timeout: 30_000, ...SERVER_POLL, message: 'the flattened run ends Closed in the order journal' })
+    .toBe('Closed');
+  let receipt: any;
+  await expect
+    .poll(async () => (receipt = await get(page, `/v1/runs/${run.runId}/receipt`)).status, {
+      timeout: 60_000,
+      ...SERVER_POLL,
+      message: 'the receipt of the flattened run turns final (every fee and model charge booked)',
+    })
+    .toBe('final');
+  note(t, 'final receipt after the flatten', JSON.stringify({ revision: receipt.revision, open_quantity: receipt.open_quantity, net: receipt.net_contribution, cash: receipt.broker_cash_change }));
+  expect(receipt.open_quantity, 'the final receipt holds no open quantity').toBe(0);
 
   await nav(page, 'orders');
   await expectClosedState(page, cell(rowsWith(page, run.displayId), 'Order state'), run.runId);
   await expect(cell(rowsWith(page, run.displayId), 'Held')).toHaveText('0');
+  // the receipt can be opened from the archive, and it is the final one: no Provisional pill, the server's figures
   await nav(page, 'receipts');
-  await expectClosedState(page, cell(rowsWith(page, run.displayId), 'Disposition'), run.runId);
+  const archived = rowsWith(page, run.displayId);
+  await expect(archived).toHaveCount(1);
+  await expect(cell(archived, 'Disposition'), 'a final receipt shows no Provisional pill in the archive').toHaveText('Closed', { timeout: 20_000 });
+  await expect(cell(archived, 'Net contribution')).toHaveText(susd(receipt.net_contribution), { timeout: 20_000 });
+  await archived.getByRole('button', { name: 'Open receipt' }).click();
+  await expect(dialogTitle(page)).toHaveText(run.displayId + ' · Closed');
+  const opened = dialog(page);
+  await expect(opened.locator('.receipt-tot')).toContainText(susd(receipt.net_contribution));
+  await expect(opened.locator('.receipt-tot')).toContainText(susd(receipt.broker_cash_change));
+  await expect(opened.locator('.pill.warn', { hasText: 'Provisional' }), 'the opened receipt is final').toHaveCount(0);
+  await expect(opened.locator('table tbody tr').filter({ hasText: 'Sell' }).first()).toBeVisible();
+  await closeDialog(page);
 });
 
 test('automatic guard switches: a flip is saved, survives a reload and is put back', async ({ page }, t) => {

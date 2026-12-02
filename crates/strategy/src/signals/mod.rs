@@ -4,6 +4,7 @@
 //! The desk is long-only cash US equity, so a signal can only ask to enter long, exit or hold.
 //! A signal never sizes or places an order: deterministic sizing and the gates decide that.
 pub mod ensemble;
+pub mod exits;
 pub mod regime;
 pub mod reversion;
 pub mod trend;

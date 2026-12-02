@@ -20,6 +20,7 @@ from research_worker.gateway.base import (
     ProviderError,
     ProviderTimeout,
     Tariff,
+    refusal_billed,
 )
 from research_worker.gateway.usage import MILLION, cost
 
@@ -86,7 +87,7 @@ class SpendRefused(ProviderError):
     """The call was refused before any money moved: it cannot fit its cap or the budget."""
 
     def __init__(self, message: str):
-        super().__init__("spend_refused", message)
+        super().__init__("spend_refused", message, billed=False)
 
 
 class AnthropicTurns:
@@ -168,11 +169,17 @@ class AnthropicTurns:
         try:
             r = self.client.post(f"{self.endpoint}/v1/messages", json=payload, headers=self.headers)
         except httpx.ConnectError as e:
-            raise ProviderError("unreachable", str(e)) from e  # never reached the provider
+            raise ProviderError("unreachable", str(e), billed=False) from e  # never reached it
         except httpx.TransportError as e:
             raise ProviderTimeout(f"transport failure: {e}") from e  # may have been billed
         if 400 <= r.status_code < 500:
-            raise ProviderError(f"http_{r.status_code}", "the provider refused the request")
+            # A 400 can come after generation, so its billing is unknown; 401/403/404/413/429
+            # turn the request away before it runs (`refusal_billed`, as the gateway does).
+            raise ProviderError(
+                f"http_{r.status_code}",
+                "the provider refused the request",
+                billed=refusal_billed(r.status_code),
+            )
         if r.status_code >= 500:
             raise ProviderTimeout(f"provider error {r.status_code}")
         try:

@@ -15,7 +15,11 @@
 # Switching on:
 #  1. Put the Alpaca LIVE order key id and secret in two files (never the paper key: the worker
 #     refuses a live key id equal to the paper one) and name them in deploy/.env, relative to
-#     deploy/:
+#     deploy/. To make that check work in Docker, also name the paper KEY ID file (the id only,
+#     never the paper secret; it is mounted read-only into the live worker for the comparison):
+#       ALPACA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
+#     It is required: compose refuses to start without it, and the worker refuses to start when
+#     the file is unreadable or empty (the comparison must run).
 #       ALPACA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
 #       ALPACA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
 #     Likewise the live market-data key files:
@@ -25,15 +29,25 @@
 #     which fails closed: the API cannot read the broker at GO LIVE and the worker does not start.
 #  2. Set DESK_LIVE_TRADING=enabled in deploy/.env.
 #  3. docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live up -d
-#     The live worker is in the `live` profile: without `--profile live` it is never started, and
-#     without the flag it refuses to start ("the alpaca-live gateway needs DESK_LIVE_TRADING=enabled").
+#     The live worker is in the `live` profile: without `--profile live` it is never started.
+#     Without the flag it starts in exits-only mode (user decision D3): it routes ONLY stops,
+#     exits, cancels and flatten for existing live exposure and never an entry, and with no
+#     exposure it idles and looks again every 30 s (it does not exit, so `restart` does not loop).
 #  4. In the app, Go live: broker, paper proof, limits, authority, then type GO LIVE. The API reads
 #     the live account (id and cash) once at unlock; opening cash comes only from that read.
 #
 # Switching off: revoke in the app (entries stop at once), or unset DESK_LIVE_TRADING and
 # recreate the API and the worker. After revoke or expiry, protective stops, exits, cancels and a
-# flatten of an open live position still route while the flag is on. With the flag off the live
-# worker does not run, so an open live position relies on the stop resting at the broker.
+# flatten of an open live position still route, with the flag on or off (off: exits-only). The
+# flag is therefore not a full kill switch; the hard stop is stopping the live worker
+# (`docker compose ... stop account-worker-live`), after which an open live position relies on the
+# stop resting at the broker.
+#
+# Partly filled entry window: on a real venue a protective stop cannot rest while the entry buy
+# is still working (Alpaca refuses it as a wash trade), so a partly filled entry's shares are
+# unprotected until the entry ends. The stop for the full held quantity goes out right after. When
+# the worker is stopped (SIGTERM) it cancels working live entries first, bounded by the send
+# deadline, so that a stopped worker does not leave a buy working with shares unprotected.
 services:
   api:
     environment:
@@ -74,14 +88,21 @@ services:
       - alpaca_live_secret
       - alpaca_live_data_key_id
       - alpaca_live_data_secret
+      # The paper key id only, for the "live key must not be the paper key" check at start. It
+      # appears at the worker's default paper path /run/secrets/alpaca_key_id.
+      - {source: alpaca_paper_key_id_check, target: alpaca_key_id}
     deploy:
       resources:
         limits: {cpus: "1", memory: 512M}
     depends_on: {migrate: {condition: service_completed_successfully}}
 networks:
-  # Outbound access for the live worker only.
+  # The network the live worker reaches the broker on. It is an ordinary bridge network: nothing
+  # here stops another service attached to it from reaching the internet too, so attach only
+  # the live worker.
   live-broker-egress: {}
 secrets:
+  # Read-only (secrets always are) and key id only: the paper secret is never mounted here.
+  alpaca_paper_key_id_check: {file: "${ALPACA_PAPER_KEY_ID_FILE:?set ALPACA_PAPER_KEY_ID_FILE to the paper key id file (id only)}"}
   alpaca_live_key_id: {file: "${ALPACA_LIVE_KEY_ID_FILE:-/dev/null}"}
   alpaca_live_secret: {file: "${ALPACA_LIVE_SECRET_FILE:-/dev/null}"}
   alpaca_live_data_key_id: {file: "${ALPACA_DATA_LIVE_KEY_ID_FILE:-/dev/null}"}

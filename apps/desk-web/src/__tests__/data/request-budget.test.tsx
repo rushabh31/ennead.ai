@@ -14,7 +14,7 @@
 import { act } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { ApiError, api, resetClient } from '../../api/client';
-import { createMock, installMock } from '../../mocks';
+import { createMock, installMock, type Mock } from '../../mocks';
 import { names } from '../../routes';
 import { pass, startApp, tally, total } from '../helpers/budget';
 
@@ -29,6 +29,60 @@ const moving = (m: ReturnType<typeof createMock>) => {
   // one bar every 6.25 s: the run moves for the whole minute
   (m.world!.find(m.seedRunId) as { speed: number }).speed = 0.2;
 };
+
+/** Boot of one screen: the first five seconds. A fresh Desk measured 12 to 13 here (the whole first minute: 31 to 33). */
+const BOOT_BUDGET = 20;
+/**
+ * Concurrent event streams of a quiet Desk. Measured 0 (nothing running) or 1 (the run on show), also with three
+ * decisions queued: 2 means "never one per queue item". The server refuses a session's 17th (routes/sse.rs).
+ */
+const STREAM_BUDGET = 2;
+/** Run snapshots a quiet Desk reads in a minute. Measured 1, also with three decisions queued: never one per item. */
+const GET_RUN_BUDGET = 2;
+
+const paperMandate = (m: Mock) => m.world!.mandates.find((x: { env: string }) => x.env === 'paper') as { id: string; authority: string; paused: boolean };
+const autoQuiet = (m: Mock) => {
+  paperMandate(m).authority = 'auto_paper';
+  m.finishRun('Declined');
+};
+const autoResearching = (m: Mock) => {
+  autoQuiet(m);
+  const w = m.world!;
+  // the mock world does not pace itself here: the run stays in research for the whole minute
+  w.newRun(w.mandate(paperMandate(m).id), w.find(m.seedRunId)!.fixture);
+};
+/** R-1042 waiting, two more proposals waiting, and the mandate paused: four queue items. */
+const severalItems = (m: Mock) => {
+  const w = m.world!;
+  for (let i = 0; i < 2; i++) {
+    const r = w.newRun(w.mandate(paperMandate(m).id), w.find(m.seedRunId)!.fixture);
+    w.advance(r, 10);
+  }
+  paperMandate(m).paused = true;
+};
+
+/** Counts the event streams the app holds: wraps the mock's EventSource before it is installed. */
+function countStreams(m: Mock) {
+  const Base = m.EventSource as unknown as new (url: string | URL) => { readyState: number; close(): void };
+  let open = 0;
+  let peak = 0;
+  let opened = 0;
+  const live = new Set<object>();
+  class Counted extends Base {
+    constructor(url: string | URL) {
+      super(url);
+      live.add(this);
+      opened++;
+      peak = Math.max(peak, ++open);
+    }
+    close(): void {
+      if (live.delete(this)) open--;
+      super.close();
+    }
+  }
+  (m as { EventSource: unknown }).EventSource = Counted;
+  return { open: () => open, peak: () => peak, opened: () => opened };
+}
 
 describe('request budget', () => {
   it(`every idle screen stays within ${IDLE_BUDGET} requests in its first minute, mount included`, async () => {
@@ -56,6 +110,61 @@ describe('request budget', () => {
     }
     print('RUNNING minute', rows);
   }, 300_000);
+
+  it(`the Desk with an automatic Closed run reads its receipt once and stays within ${IDLE_BUDGET} requests a minute`, async () => {
+    const s = await startApp('desk', (m) => {
+      (m.world!.mandates.find((x: { env: string }) => x.env === 'paper') as { authority: string }).authority = 'auto_paper';
+      m.approveSeed();
+      m.advance(23, m.seedRunId);
+    });
+    await pass(60_000);
+    const counts = tally(s.since());
+    const status = (s.mock.world!.find(s.mock.seedRunId) as { status: string }).status;
+    s.dispose();
+    print('DESK CLOSED minute', [`${total(counts)} ${JSON.stringify(counts)}`]);
+    expect(status).toBe('Closed');
+    expect(counts['GET listReceipts'] ?? 0, JSON.stringify(counts)).toBeGreaterThanOrEqual(1);
+    expect(total(counts), JSON.stringify(counts)).toBeLessThanOrEqual(IDLE_BUDGET);
+  }, 120_000);
+
+  // t1-70 R-01 (real backend): a fresh Desk logged 429s. These pin what the Desk itself costs, so the cause of a 429
+  // there is the suite's shared tenant budget and not the Desk: boot reads, a whole idle minute and open streams.
+  for (const [label, prepare, items] of [
+    ['the AutoPanel (automatic mandate, nothing waiting)', autoQuiet, 0],
+    ['the AutoPanel while an automatic run researches', autoResearching, 0],
+    ['a queue of four items (three decisions and a paused mandate)', severalItems, 4],
+  ] as const)
+    it(`a fresh Desk with ${label} boots within ${BOOT_BUDGET} reads, idles within ${IDLE_BUDGET} a minute and holds at most ${STREAM_BUDGET} streams`, async () => {
+      let streams!: ReturnType<typeof countStreams>;
+      const s = await startApp('desk', (m) => {
+        prepare(m);
+        streams = countStreams(m);
+      });
+      await pass(5_000);
+      const boot = tally(s.since());
+      const queued = Number(/ of (\d+)$/.exec(document.querySelector('.qhead .eyebrow')?.textContent ?? '')?.[1] ?? 0);
+      const panel = !!document.querySelector('.card.clear');
+      await pass(55_000);
+      const minute = tally(s.since());
+      const peak = streams.peak();
+      const open = streams.open();
+      const opened = streams.opened();
+      s.dispose();
+      const left = streams.open();
+      print('DESK ' + label, [`boot: ${total(boot)} ${JSON.stringify(boot)}`, `minute: ${total(minute)} ${JSON.stringify(minute)}`, `streams: peak ${peak}, open ${open}, opened ${opened}`]);
+      // the scenario is the one named: the AutoPanel only when the queue is empty, else the queue with its items
+      expect(panel).toBe(items === 0);
+      expect(queued).toBe(items);
+      expect(total(boot), JSON.stringify(boot)).toBeLessThanOrEqual(BOOT_BUDGET);
+      expect(total(minute), JSON.stringify(minute)).toBeLessThanOrEqual(IDLE_BUDGET);
+      // one snapshot for the run on show, never one per queue item and never one per poll
+      expect(minute['GET getRunSnapshot'] ?? 0, JSON.stringify(minute)).toBeLessThanOrEqual(GET_RUN_BUDGET);
+      // the server refuses a session's 17th concurrent stream (services/desk-api/src/routes/sse.rs MAX_STREAMS_PER_SESSION = 16)
+      expect(peak).toBeLessThanOrEqual(STREAM_BUDGET);
+      // StrictMode's double mount and reconnects do not churn streams over the minute
+      expect(opened).toBeLessThanOrEqual(STREAM_BUDGET);
+      expect(left, 'streams still open after the app unmounted').toBe(0);
+    }, 120_000);
 
   it('a full trade lifecycle in one minute (approve, fills, stop raise, scale-out, exit, close) stays within budget', async () => {
     const rows: string[] = [];

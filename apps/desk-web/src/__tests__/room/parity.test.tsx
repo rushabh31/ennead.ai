@@ -19,6 +19,8 @@ interface State {
   fix?: [RegExp, string][];
   /** differences on the reference side */
   refFix?: [RegExp, string][];
+  /** drive the reference after it loads (v10 streams an unfinished automatic run on its own) */
+  refAfter?: (ref: { act(action: string, arg?: string): Promise<void> }) => Promise<void>;
 }
 
 const BAR_STATUS = (bar: number) => (bar >= 23 ? 'Closed' : bar >= 20 ? 'Exiting' : bar >= 13 ? 'Open' : bar === 12 ? 'Partial fill' : 'Accepted');
@@ -57,6 +59,8 @@ const states: State[] = [
     name: 'automatic execution, position open',
     ref: (r) => Object.assign(r, { id: 'R-1043', status: 'Open', bar: 15, auto: true }),
     app: (m) => m.world!.advance(freshRun(m, 'earnings-session-t2', true), 15),
+    // v10 starts the replay timer at load for an automatic run that is not finished: the reference is paused like the app
+    refAfter: async (ref) => ref.act('tplay'),
   },
   { name: 'awaiting your call', ref: () => {}, app: () => {} },
   { name: 'awaiting your call, dark', theme: 'dark', ref: () => {}, app: () => {} },
@@ -108,6 +112,7 @@ describe('room parity with the reference', () => {
           s.ref(state.runs[0]);
         },
       });
+      await s.refAfter?.(ref);
       const app = normalize($('#main').innerHTML, [...BOTH, ...APP_ONLY, ...(s.fix ?? [])]);
       const want = normalize(ref.main(), [...BOTH, ...REF_ONLY, ...(s.refFix ?? [])]);
       ref.close();

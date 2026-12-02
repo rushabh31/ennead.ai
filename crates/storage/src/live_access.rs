@@ -12,8 +12,8 @@ use domain::enums::{Environment, GateCode};
 use domain::error::{ApiError, ErrorCode};
 use domain::ids::{AccountId, ConnectionId, IntentId, TenantId, UserId};
 use domain::live::{
-    self, ExpiryChoice, LiveAction, LiveAuthority, LiveConnection, LiveFacts, LiveLimits,
-    LiveRefusal, RunSource, UNLOCK_PHRASE,
+    self, ExpiryChoice, LiveAction, LiveAuthority, LiveConnection, LiveFacts, LiveLimits, LiveMode,
+    LiveRefusal, OutgoingCommand, RunSource, UNLOCK_PHRASE,
 };
 use domain::money::fmt2;
 use futures::FutureExt;
@@ -316,6 +316,7 @@ pub async fn facts(
     } else {
         Row0::default()
     };
+    let live_exposure = environment == Environment::Live && live_exposure(tx, account).await?;
     Ok(LiveFacts {
         operator_enabled,
         account_environment: Some(environment),
@@ -327,6 +328,7 @@ pub async fn facts(
         authority_expires_at: row.authority_expires_at,
         unlocked_at: row.unlocked_at,
         revoked_at: row.revoked_at,
+        live_exposure,
     })
 }
 
@@ -360,7 +362,9 @@ pub async fn check_ready(
     live::live_ready(&f, now).map_err(refused)
 }
 
-/// The facts an exit reads: the operator flag and the account row only. An exit never reads the
+/// The facts an exit reads: the operator flag, the account row and its live exposure (which,
+/// with the flag off, decides between [`LiveMode::ExitsOnly`] and [`LiveMode::Off`]: user
+/// decision D3). An exit never reads the
 /// step-1 connection (the shares sit at the venue of the intent's own `alpaca_live` gateway,
 /// whatever step 1 says now: R1-1) nor the paper proof (a failed read of it must not strand a
 /// position: R1-10).
@@ -382,14 +386,17 @@ pub async fn exit_facts(
         ..LiveFacts::default()
     };
     if let Some((env, entry_enabled)) = acct {
-        f.account_environment = Some(env.parse()?);
+        let environment: Environment = env.parse()?;
+        f.account_environment = Some(environment);
         f.account_entry_enabled = entry_enabled;
+        f.live_exposure = environment == Environment::Live && live_exposure(tx, account).await?;
     }
     Ok(f)
 }
 
 /// Refuses an exit, protective order, cancel or flatten on a live account unless the operator
-/// flag is on. Authority expiry, revoke, the step-1 connection and the paper proof do not matter.
+/// flag is on or (user decision D3, [`LiveMode::ExitsOnly`]) the account has live exposure.
+/// Authority expiry, revoke, the step-1 connection and the paper proof do not matter.
 pub async fn check_exit(
     tx: &mut Tx<'_>,
     account: AccountId,
@@ -406,6 +413,10 @@ pub async fn check_exit(
 /// strategy version must pass [`check_strategy`] (V-2, review E): an intent that is missing, or
 /// has no decision or no strategy version, refuses (fail closed), whatever its state. Exits never
 /// read the strategy (`intent` is then only carried along).
+///
+/// Without the outgoing command this cannot bound an exit by the position, so in
+/// [`LiveMode::ExitsOnly`] it refuses everything (fail closed): the worker uses
+/// [`check_send_command`].
 pub async fn check_send_intent(
     pool: &PgPool,
     tenant: TenantId,
@@ -414,6 +425,36 @@ pub async fn check_send_intent(
     operator_enabled: bool,
     now: DateTime<Utc>,
     action: LiveAction,
+) -> Result<(), StorageError> {
+    check_send_command(
+        pool,
+        tenant,
+        account,
+        intent,
+        operator_enabled,
+        now,
+        action,
+        None,
+    )
+    .await
+}
+
+/// [`check_send_intent`] with the command as the venue will see it. In
+/// [`LiveMode::ExitsOnly`] (flag off, live exposure: user decision D3) the command is also
+/// bounded by the position, never by its intent's label ([`live::exits_only_allows`]): a cancel
+/// passes, a buy never does, and a sell may not exceed the shares held net of the account's
+/// other working sells of that instrument. `None` refuses in exits-only (fail closed). In
+/// [`LiveMode::Full`] the command plays no part (behaviour as before).
+#[allow(clippy::too_many_arguments)]
+pub async fn check_send_command(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    intent: IntentId,
+    operator_enabled: bool,
+    now: DateTime<Utc>,
+    action: LiveAction,
+    command: Option<OutgoingCommand>,
 ) -> Result<(), StorageError> {
     let mut tx = tx::scoped_read(pool, tenant).await?;
     let (f, strategy) = match action {
@@ -429,8 +470,18 @@ pub async fn check_send_intent(
             (f, strategy)
         }
     };
+    let exits_only = f.mode() == LiveMode::ExitsOnly;
+    let position = match (exits_only, command) {
+        (true, Some(c)) if !c.cancel => Some(exits_only_position(&mut tx, account, intent).await?),
+        _ => None,
+    };
     tx.commit().await?;
     live::live_gate(&f, action, now).map_err(refused)?;
+    if exits_only {
+        let command = command.ok_or_else(|| refused(LiveRefusal::ExitsOnlyEntry))?;
+        let (held, other_sells) = position.unwrap_or((0, 0));
+        live::exits_only_allows(command, held, other_sells).map_err(refused)?;
+    }
     strategy
 }
 
@@ -514,7 +565,9 @@ pub fn strategy_live_approved(row: Option<(&str, Option<&str>)>) -> bool {
 }
 
 /// Whether the live account holds anything at a venue or on its way to one: an open lot or
-/// episode, an open order intent, or a held reservation.
+/// episode, an open order intent, a held reservation, or a live submission whose outcome is not
+/// known (a dispatch attempt `in_flight`, or `unknown` while its order is not yet resolved to a
+/// final state). This is the exposure of [`LiveMode::ExitsOnly`] (user decision D3).
 pub async fn live_exposure(tx: &mut Tx<'_>, account: AccountId) -> Result<bool, StorageError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM desk.lot
@@ -531,11 +584,102 @@ pub async fn live_exposure(tx: &mut Tx<'_>, account: AccountId) -> Result<bool, 
                                          'submission_unknown'))
              OR EXISTS (SELECT 1 FROM desk.risk_reservation
                          WHERE tenant_id = desk.current_tenant() AND account_id = $1
-                           AND environment = 'live' AND state = 'held')",
+                           AND environment = 'live' AND state = 'held')
+             OR EXISTS (SELECT 1 FROM desk.dispatch_attempt a
+                          JOIN desk.order_intent i
+                            ON i.tenant_id = a.tenant_id AND i.account_id = a.account_id
+                           AND i.environment = a.environment AND i.intent_id = a.intent_id
+                         WHERE a.tenant_id = desk.current_tenant() AND a.account_id = $1
+                           AND a.environment = 'live'
+                           AND (a.outcome = 'in_flight'
+                                OR (a.outcome = 'unknown'
+                                    AND i.state NOT IN ('filled','rejected','expired','canceled'))))",
     )
     .bind(account.as_uuid())
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// The live mode of `account` now: the operator flag of this process and the account's live
+/// exposure, read fresh in its own read transaction (never cached). A paper or missing account
+/// has no live exposure. User decision D3 (2026-12-01).
+pub async fn live_mode(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    operator_enabled: bool,
+) -> Result<LiveMode, StorageError> {
+    let mut tx = tx::scoped_read(pool, tenant).await?;
+    let f = exit_facts(&mut tx, account, operator_enabled).await?;
+    tx.commit().await?;
+    Ok(f.mode())
+}
+
+/// `why` of the cancels an exits-only worker queues for working live entries.
+pub const EXITS_ONLY: &str = "live trading is off: exits only";
+
+/// [`LiveMode::ExitsOnly`]: queues the cancel of every unsent or working live entry of
+/// `account` (as [`withdraw_live_entries`]), so that nothing but exits remains. For the worker,
+/// which cannot write live access. Returns how many.
+pub async fn withdraw_entries_exits_only(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+) -> Result<u64, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move { withdraw_live_entries(tx, tenant, account, EXITS_ONLY).await }.boxed()
+    })
+    .await
+}
+
+/// `why` of the cancels a stopping worker queues for the entries of the accounts it holds.
+pub const WORKER_STOPPING: &str = "worker stopping";
+
+/// A worker that stops (partly filled entry window): queues the cancel of every unsent or working
+/// entry of `account` in `env` (the states of [`withdraw_live_entries`]: an unsent one is
+/// cancelled locally and its reservation released; a working one gets a cancel at the venue),
+/// with the neutral reason [`WORKER_STOPPING`]. Only entries: stops, exits and flatten are never
+/// touched. Paper and live alike; it changes no live gate. Returns how many.
+pub async fn withdraw_entries_worker_stopping(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    env: Environment,
+) -> Result<u64, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move { cancel_entries(tx, tenant, account, env, None, WORKER_STOPPING).await }.boxed()
+    })
+    .await
+}
+
+/// [`LiveMode::ExitsOnly`]: the shares the books hold of `intent`'s instrument on the live
+/// `account`, and the leaves of the account's other working sells of it. A missing intent reads
+/// as nothing held (a sell then refuses).
+async fn exits_only_position(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    intent: IntentId,
+) -> Result<(i64, i64), StorageError> {
+    let sql = format!(
+        "WITH i AS (SELECT instrument_id FROM desk.order_intent
+                     WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                       AND environment = 'live' AND intent_id = $2)
+         SELECT COALESCE((SELECT SUM(e.held_qty) FROM desk.position_episode e, i
+                           WHERE e.tenant_id = desk.current_tenant() AND e.account_id = $1
+                             AND e.environment = 'live' AND e.instrument_id = i.instrument_id
+                             AND e.state <> 'closed'), 0)::bigint,
+                COALESCE((SELECT SUM(o.leaves_qty) FROM desk.order_intent o, i
+                           WHERE o.tenant_id = desk.current_tenant() AND o.account_id = $1
+                             AND o.environment = 'live' AND o.instrument_id = i.instrument_id
+                             AND o.side = 'sell' AND o.state IN {}
+                             AND o.intent_id <> $2), 0)::bigint",
+        crate::positions::LIVE_STATES
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(account.as_uuid())
+        .bind(intent.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?)
 }
 
 /// Live entry states a revoke, re-lock, expiry or unlock withdraws: not yet sent (cancelled
@@ -565,13 +709,27 @@ async fn cancel_live_entries(
     only: Option<&[Uuid]>,
     why: &str,
 ) -> Result<u64, StorageError> {
+    cancel_entries(tx, tenant, account, Environment::Live, only, why).await
+}
+
+/// Queues the cancel of the entries of `account` in `env` that are in a withdrawn state, limited
+/// to the intents in `only` when given.
+async fn cancel_entries(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    env: Environment,
+    only: Option<&[Uuid]>,
+    why: &str,
+) -> Result<u64, StorageError> {
     let states: Vec<String> = WITHDRAWN_ENTRY_STATES
         .iter()
         .map(|s| s.to_string())
         .collect();
     let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "UPDATE desk.order_intent SET state = 'cancel_pending', updated_at = now()
-          WHERE tenant_id = desk.current_tenant() AND account_id = $1 AND environment = 'live'
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1
+            AND environment = $4::desk.environment
             AND kind = 'entry' AND state = ANY($2)
             AND ($3::uuid[] IS NULL OR intent_id = ANY($3))
           RETURNING intent_id, run_id",
@@ -579,12 +737,13 @@ async fn cancel_live_entries(
     .bind(account.as_uuid())
     .bind(&states)
     .bind(only.map(<[Uuid]>::to_vec))
+    .bind(env.as_str())
     .fetch_all(&mut **tx)
     .await?;
     for (intent, run) in &rows {
         sqlx::query(
             "INSERT INTO desk.outbox (tenant_id, account_id, environment, intent_id, event_type)
-             VALUES ($1,$2,'live',$3,'cancel.requested')
+             VALUES ($1,$2,$4::desk.environment,$3,'cancel.requested')
              ON CONFLICT (tenant_id, account_id, environment, intent_id, event_type)
              DO UPDATE SET published_at = NULL, lease_owner = NULL, lease_epoch = NULL,
                            lease_expires_at = NULL, seq = DEFAULT",
@@ -592,6 +751,7 @@ async fn cancel_live_entries(
         .bind(tenant.as_uuid())
         .bind(account.as_uuid())
         .bind(intent)
+        .bind(env.as_str())
         .execute(&mut **tx)
         .await?;
         if let Some(run) = run {
@@ -984,6 +1144,30 @@ async fn relock(
     Ok(())
 }
 
+/// A change of a term kept outside live access that a live account depends on (the live
+/// connection's market universe, R-G 3): re-locks the account that has `connection` as its
+/// live-access connection, and does nothing for any other connection. It only ever locks: it
+/// never unlocks and never widens anything.
+pub async fn relock_for_connection(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    user: UserId,
+    connection: ConnectionId,
+    step: &str,
+) -> Result<(), StorageError> {
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM desk.live_access
+          WHERE tenant_id = desk.current_tenant() AND connection_id = $1",
+    )
+    .bind(connection.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    match account {
+        Some(account) => relock(tx, tenant, AccountId::from_uuid(account), user, step).await,
+        None => Ok(()),
+    }
+}
+
 async fn bump(tx: &mut Tx<'_>, account: AccountId) -> Result<(), StorageError> {
     sqlx::query(
         "UPDATE desk.live_access SET revision = revision + 1, updated_at = now()
@@ -1014,6 +1198,9 @@ impl Idem {
     }
 }
 
+const UNLOCK_SCOPE: &str = "POST /v1/live-access/unlock";
+const REVOKE_SCOPE: &str = "POST /v1/live-access/revoke";
+
 async fn write_idem<F>(
     pool: &PgPool,
     tenant: TenantId,
@@ -1043,14 +1230,20 @@ where
         let (f, idem) = (f.clone(), idem.clone());
         async move {
             human(tx, user).await?;
+            // R-B 3: a stored revoke is only a replay while the account is in fact locked.
+            let mut stored_revoke: Option<serde_json::Value> = None;
             if let Some((scope, i)) = idem.as_ref() {
                 match crate::idempotency::lookup(tx, scope, &i.key, &i.hash).await? {
                     crate::idempotency::Lookup::Miss => {}
                     crate::idempotency::Lookup::Hit { body, .. } => {
-                        return serde_json::from_value(body).map_err(|e| {
-                            domain::error::DomainError::Invalid(format!("stored response: {e}"))
-                                .into()
-                        });
+                        if *scope == REVOKE_SCOPE {
+                            stored_revoke = Some(body);
+                        } else {
+                            return serde_json::from_value(body).map_err(|e| {
+                                domain::error::DomainError::Invalid(format!("stored response: {e}"))
+                                    .into()
+                            });
+                        }
                     }
                     crate::idempotency::Lookup::Conflict => {
                         return Err(StorageError::Api(ApiError::new(
@@ -1062,14 +1255,62 @@ where
             }
             let account = lock(tx, tenant).await?;
             expire_if_due(tx, tenant, account, now).await?;
+            let mut rerun = false;
+            if let Some(body) = stored_revoke {
+                let row = load(tx, account).await?.unwrap_or_default();
+                if row.unlocked_at.is_some() && row.revoked_at.is_none() {
+                    // Unlocked again since: revoke runs (it is idempotent); its key is spent.
+                    rerun = true;
+                } else {
+                    return serde_json::from_value(body).map_err(|e| {
+                        domain::error::DomainError::Invalid(format!("stored response: {e}")).into()
+                    });
+                }
+            }
             f(tx, account).await?;
             let view = view_in_tx(tx, account, operator_enabled, now).await?;
-            if let Some((scope, i)) = idem.as_ref() {
+            if let (false, Some((scope, i))) = (rerun, idem.as_ref()) {
                 let body = serde_json::to_value(&view)
                     .map_err(|e| domain::error::DomainError::Invalid(e.to_string()))?;
                 crate::idempotency::store(tx, tenant, scope, &i.key, &i.hash, 200, &body).await?;
             }
             Ok(view)
+        }
+        .boxed()
+    })
+    .await
+}
+
+/// R-G 6: the replay of a GO LIVE under its `Idempotency-Key`, looked up before any venue read.
+/// `Some(view)` is the account as it is now (never a stale stored view); `None` is a new key.
+/// The same key with another request is `IDEMPOTENCY_CONFLICT`. Nothing is written.
+pub async fn replay_unlock(
+    pool: &PgPool,
+    tenant: TenantId,
+    user: UserId,
+    operator_enabled: bool,
+    now: DateTime<Utc>,
+    idem: Idem,
+) -> Result<Option<LiveAccessView>, StorageError> {
+    if idem.key.len() < 8 || idem.key.len() > 200 {
+        return Err(invalid("Idempotency-Key must be 8 to 200 characters."));
+    }
+    let idem = std::sync::Arc::new(idem);
+    tx::with_retry(pool, tenant, move |tx| {
+        let idem = idem.clone();
+        async move {
+            human(tx, user).await?;
+            match crate::idempotency::lookup(tx, UNLOCK_SCOPE, &idem.key, &idem.hash).await? {
+                crate::idempotency::Lookup::Miss => Ok(None),
+                crate::idempotency::Lookup::Hit { .. } => {
+                    let account = live_account(tx).await?;
+                    Ok(Some(view_in_tx(tx, account, operator_enabled, now).await?))
+                }
+                crate::idempotency::Lookup::Conflict => Err(StorageError::Api(ApiError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "This Idempotency-Key was used with a different request.",
+                ))),
+            }
         }
         .boxed()
     })
@@ -1592,7 +1833,7 @@ pub async fn unlock_checked(
         user,
         operator_enabled,
         now,
-        idem.map(|i| ("POST /v1/live-access/unlock", i)),
+        idem.map(|i| (UNLOCK_SCOPE, i)),
         move |tx, account| {
         let reading = reading.clone();
         async move {
@@ -1684,7 +1925,9 @@ pub async fn unlock_checked(
                     AND NOT EXISTS (SELECT 1 FROM desk.execution e
                                      WHERE e.tenant_id = a.tenant_id AND e.account_id = a.account_id)
                     AND NOT EXISTS (SELECT 1 FROM desk.journal_transaction j
-                                     WHERE j.tenant_id = a.tenant_id AND j.account_id = a.account_id)",
+                                     WHERE j.tenant_id = a.tenant_id AND j.account_id = a.account_id
+                                       AND j.kind IN ('entry_fill', 'exit_fill', 'fee',
+                                                      'external_activity'))",
             )
             .bind(account.as_uuid())
             .bind(reading.cash)
@@ -1759,7 +2002,7 @@ pub async fn revoke_idem(
         user,
         operator_enabled,
         now,
-        idem.map(|i| ("POST /v1/live-access/revoke", i)),
+        idem.map(|i| (REVOKE_SCOPE, i)),
         move |tx, account| {
             let reason = reason.clone();
             async move {

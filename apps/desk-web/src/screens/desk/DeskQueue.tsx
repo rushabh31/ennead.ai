@@ -9,11 +9,11 @@ import { toast } from '../../shell/toast';
 import { useUi } from '../../room/uiState';
 import { useActions } from '../../state/actions';
 import { useStore } from '../../state/store';
-import { useBook } from '../../theme/book';
 import { moneyStr, smoney } from '../../ui/format';
 import { AGlyph, Btn, Empty, Icon, LinkTo, Notice } from '../../ui/primitives';
 import { openFlatten } from '../book/FlattenDialog';
 import { ApprovalItem } from './ApprovalItem';
+import { AutoPanel } from './AutoPanel';
 import { openRun, startRun, useRunSymbol, type Run } from './data';
 import { deskItemTitle, stagedLine, useDeskIndex, useDeskQueue, type DeskItem } from './queue';
 
@@ -121,8 +121,7 @@ export function QueueItemBody({ item, onChanged }: { item: DeskItem; onChanged?:
 
 /** Mock all-clear card: three branches (in play, closed and reconciled, quiet). */
 export function AllClear() {
-  const { runs, orders, summary, liveAccess } = useStore();
-  const { env } = useBook();
+  const { runs, orders, summary, liveAccess, mode: env } = useStore();
   const active: Run | undefined = (runs ?? []).find((r) => ACTIVE.includes(r.status));
   const symbol = useRunSymbol(active?.run_id) ?? '';
   const held = active ? (orders?.items.find((o) => o.run_id === active.run_id)?.shares_held ?? active.shares_held ?? 0) : 0;
@@ -159,7 +158,7 @@ export function AllClear() {
 const FOCUSABLE = 'button:not([disabled]),a[href],input,select,textarea,[tabindex]:not([tabindex="-1"])';
 
 export function Queue() {
-  const { env } = useBook();
+  const { mode: env } = useStore();
   const q = useDeskQueue();
   const { items, guard } = q;
   const ui = useUi();
@@ -231,7 +230,7 @@ export function Queue() {
         <QueueItemBody item={item} key={item.key} onChanged={q.reload} />
       </>
     );
-  } else if (guard === 'clear') main = <AllClear />;
+  } else if (guard === 'clear') main = <AutoPanel fallback={<AllClear />} />;
   else if (guard === 'error') main = <Notice>{q.error}</Notice>;
   else if (guard === 'mismatch') main = <Notice>Something may need you. Refreshing…</Notice>;
   else

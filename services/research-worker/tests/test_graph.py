@@ -308,6 +308,19 @@ def test_abstain_no_eligible_score(desk, api):
     assert_abstained(desk, "NO_ELIGIBLE_SCORE")
 
 
+def test_abstain_when_no_confirmed_release_supports_the_selection(desk, api, monkeypatch):
+    """No confirmed issuer release about the selected instrument is pinned: the worker abstains
+    and submits nothing. It no longer falls back to what the news analyst cited: the server
+    refuses refs outside the pinned confirmed set (422)."""
+    import conftest
+
+    items = [{**e, "category": "commentary"} for e in conftest.evidence_items()]
+    monkeypatch.setattr(conftest, "evidence_items", lambda: items)
+    run(build(api), "run.start")
+    assert_abstained(desk, "NO_ELIGIBLE_SCORE")
+    assert "proposal" not in desk.ops()
+
+
 def test_terms_mismatch_abstains(desk, api):
     desk.errors["proposal"] = (422, "VALIDATION")
     run(build(api), "run.start")

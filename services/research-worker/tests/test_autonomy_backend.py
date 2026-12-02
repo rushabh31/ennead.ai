@@ -229,12 +229,15 @@ def test_fresh_backend_submits_from_the_envelope_alone():
 
 def test_position_is_normalised():
     pos = {"episode_id": "ep-1", "held_qty": "25", "state": "open", "entry_basis": "50.05"}
-    be, _ = backend(position=pos)
-    got = be.position()
+    api = FakeApi()
+    fresh = make_ctx(position=pos)
+    api.get_run_context = lambda tenant_id, run_id: fresh  # type: ignore[method-assign]
+    got = backend(api)[0].position()  # read fresh: the run context at start has no position
     assert got is not None
     assert got["quantity"] == 25
     assert got["episode_id"] == "ep-1"
-    assert backend()[0].position() is None
+    api.get_run_context = lambda tenant_id, run_id: make_ctx()  # type: ignore[method-assign]
+    assert backend(api)[0].position() is None
 
 
 def _ctx_policy(**over: Any) -> dict[str, Any]:

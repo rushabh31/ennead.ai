@@ -13,7 +13,7 @@ pnpm types:check
 ## Layout
 
 - `content/docs/<section>/*.mdx`: pages. Each section's `meta.json` sets page order, title and icon. Icon names must be canonical lucide names (`require('lucide-react').icons`).
-- `app/global.css`: Ennead theme. It maps the DESIGN.md tokens onto Fumadocs' `--color-fd-*` variables (light is the default, dark is under `.dark`). It does not import `apps/desk-web/src/styles/ennead8.css`, which stays frozen.
+- `app/global.css`: Ennead theme. It maps the DESIGN.md tokens onto Fumadocs' `--color-fd-*` variables (light is the default, dark is under `.dark`). It does not import `apps/desk-web/src/styles/ennead10.css`, which stays frozen.
 - `components/brand.tsx`: the nine-agent mark and the `<Agent name="quant">` colour chip for MDX.
 - `components/mdx.tsx`: components available in MDX without imports (Callout, Cards, Tabs, Steps, Files, Accordions, TypeTable, Agent).
 

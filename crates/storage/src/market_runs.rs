@@ -356,6 +356,16 @@ async fn start_in_tx(
             format!("{symbol} is not in the market universe of the account's Alpaca connection."),
         ));
     };
+    // R-E 2: the mandate's own `allowed_symbols` bound a Market run, as they bound the fixture
+    // screen. Fail closed: a symbol the list does not name is refused, so a mandate that still
+    // carries the fixture default list (KITE, ORLN, VLTA, MRDN) trades no real symbol until the
+    // user edits the list.
+    if !mandate.policy.allowed_symbols.iter().any(|s| s == symbol) {
+        return Err(refused(
+            ErrorCode::PolicyRejected,
+            format!("NOT_IN_UNIVERSE: {symbol} is not in the mandate's allowed symbols."),
+        ));
+    }
     let session = md::session_state(tx, account, symbol, now).await?;
     let SessionState::Open { session: open } = session else {
         return Err(refused(

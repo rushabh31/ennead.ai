@@ -5,6 +5,7 @@
  * provenance (rulings §18: the UI shows `synthetic feed` on fixture runs by `run_source`). Market runs serve neutral copy: their News cards are
  * `vendor_reported` headlines (no body), and no string says "issuer" or "confirmed".
  */
+import { Failure } from '../failure';
 import { fmt, usd } from '../money';
 import { EV_LINK, EVID, type EvidRow } from '../reference';
 import { clockAt, MARKET_OFFSET, type Handler, type RunRec, type World } from '../world';
@@ -126,6 +127,12 @@ export function evidence(w: World): Record<string, Handler> {
   }
 
   return {
+    // the autonomous team's questions (contract: listRunQuestions, answerRunQuestion): the fixture crew never asks one
+    listRunQuestions: (p) => (w.findIn(p.runId!, 'paper'), { items: [] }),
+    answerRunQuestion: (p) => {
+      w.findIn(p.runId!, 'paper');
+      throw new Failure(404, 'NOT_FOUND', 'Question not found.');
+    },
     getRunEvidence: (p) => {
       const r = w.findIn(p.runId!, p.environment);
       const off = r.source === 'market' ? MARKET_OFFSET : 0;

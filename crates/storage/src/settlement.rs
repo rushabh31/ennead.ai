@@ -6,7 +6,7 @@ use crate::tx::Tx;
 use crate::{receipts, usage, StorageError};
 use ::ledger::{
     allocate, allocation, model_charge, project_receipt, AllocationKind, ExecutionFact,
-    LotMatchFact, ReceiptInputs, BROKER_FEES, CASH_TRADE_DATE,
+    LotMatchFact, ReceiptInputs, BROKER_FEES, CASH_TRADE_DATE, LLM_EXPENSE,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use domain::enums::{Environment, RoleKey, RunStatus};
@@ -108,6 +108,8 @@ struct Attempt {
     output_tokens: i64,
     model: String,
     profile_revision: i32,
+    /// `usage::UPPER_BOUND` (settled at the reserved worst case) or its corrected form.
+    basis: Option<String>,
 }
 
 async fn load_run(tx: &mut Tx<'_>, tenant: TenantId, run: RunId) -> Result<Run, StorageError> {
@@ -194,7 +196,8 @@ async fn load_attempts(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<Attempt>, Stor
                 COALESCE(a.output_tokens, 0)
                   + CASE WHEN a.reasoning_billing = 'separate'
                          THEN COALESCE(a.reasoning_tokens, 0) ELSE 0 END AS output_tokens,
-                COALESCE(a.resolved_model, a.requested_model) AS model, a.profile_revision
+                COALESCE(a.resolved_model, a.requested_model) AS model, a.profile_revision,
+                a.cost_basis
            FROM desk.usage_attempt a
            JOIN desk.usage_reservation r USING (tenant_id, reservation_id)
           WHERE a.tenant_id = desk.current_tenant() AND a.run_id = $1
@@ -234,10 +237,50 @@ async fn load_attempts(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<Attempt>, Stor
             output_tokens: r.try_get("output_tokens")?,
             model: r.try_get("model")?,
             profile_revision: r.try_get("profile_revision")?,
+            basis: r.try_get("cost_basis")?,
         });
     }
     attempts.sort_by_key(|a| (a.role.index(), a.attempt_no));
     Ok(attempts)
+}
+
+/// Books the charge of an attempt that was settled at its upper bound (`usage::cap_pending`).
+/// Its amount may be corrected once by a later real figure, and the first journal `usage:<id>` is
+/// posted only when the run has finished, so the amount posted here is always the difference
+/// between the charge as it stands and what the ledger already holds for the attempt: the first
+/// journal under `usage:<id>`, a correction under `usage:<id>:adj`. Journals are never updated.
+async fn book_capped_charge(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    run: &Run,
+    run_id: RunId,
+    a: &Attempt,
+    at: DateTime<Utc>,
+) -> Result<(), StorageError> {
+    let first = format!("usage:{}", a.id);
+    let correction = format!("{first}:adj");
+    let (journals, booked): (i64, Decimal) = sqlx::query_as(
+        "SELECT count(DISTINCT j.journal_id), COALESCE(SUM(p.amount), 0)
+           FROM desk.journal_transaction j
+           JOIN desk.posting p USING (tenant_id, journal_id)
+          WHERE j.tenant_id = $1 AND j.source_key IN ($2, $3) AND p.ledger_account = $4",
+    )
+    .bind(tenant.as_uuid())
+    .bind(&first)
+    .bind(&correction)
+    .bind(LLM_EXPENSE)
+    .fetch_one(&mut **tx)
+    .await?;
+    let delta = a.cost.unwrap_or_default() - booked;
+    if delta.is_zero() {
+        return Ok(());
+    }
+    let mut journal = model_charge(a.id, delta, at, run_id);
+    if journals > 0 {
+        journal.source_key = correction;
+    }
+    insert_journal(tx, tenant, run.account, run.environment, &journal).await?;
+    Ok(())
 }
 
 /// Posts the allocations of a resolved trade decision once (policy `allocation-policy@1`).
@@ -699,7 +742,9 @@ pub async fn settle_receipt(
     let attempts = load_attempts(tx, run_id).await?;
 
     for a in &attempts {
-        if let Some(cost) = a.cost.filter(|c| !c.is_zero()) {
+        if a.basis.is_some() {
+            book_capped_charge(tx, tenant, &run, run_id, a, at).await?;
+        } else if let Some(cost) = a.cost.filter(|c| !c.is_zero()) {
             let journal = model_charge(a.id, cost, at, run_id);
             insert_journal(tx, tenant, run.account, run.environment, &journal).await?;
         }
@@ -806,11 +851,17 @@ pub async fn settle_receipt(
                 (None, "failed_unbilled") => (Decimal::ZERO, "failed_unbilled"),
                 (None, f) => (a.estimate, f),
             };
-            json!({
+            let mut row = json!({
                 "role": a.role, "input_tokens": a.input_tokens,
                 "output_tokens": a.output_tokens, "cost": fmt2(cost), "finality": finality,
                 "model": a.model, "profile_revision": a.profile_revision,
-            })
+            });
+            // Only a charge that is the reserved worst case says so: every other row, and so
+            // every fixture receipt, is unchanged.
+            if a.basis.as_deref() == Some(usage::UPPER_BOUND) && a.cost.is_some() {
+                row["cost_basis"] = json!(usage::UPPER_BOUND);
+            }
+            row
         })
         .collect();
 

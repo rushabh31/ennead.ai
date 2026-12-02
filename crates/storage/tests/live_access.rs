@@ -11,9 +11,10 @@ use domain::enums::{Environment, GatewayKind};
 use domain::error::{ApiError, ErrorCode};
 use domain::ids::UserId;
 use domain::live::{
-    session_close_after, ExpiryChoice, LiveAction, LiveAuthority, LiveLimits, LiveRefusal,
-    RunSource,
+    session_close_after, ExpiryChoice, LiveAction, LiveAuthority, LiveLimits, LiveMode,
+    LiveRefusal, OutgoingCommand, RunSource,
 };
+use futures::FutureExt;
 use rust_decimal_macros::dec;
 use sqlx::PgPool;
 use storage::live_access::{
@@ -581,6 +582,57 @@ async fn any_change_after_unlock_relocks(owner: PgPool) {
     }
 }
 
+/// R-G 3: a change to the live connection's market universe is a change of live terms: it
+/// re-locks an unlocked account. A paper connection's change touches nothing.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_universe_change_relocks_only_the_live_connection(owner: PgPool) {
+    let l = live(owner).await;
+    let (tenant, user) = (l.t.ids.tenant, l.user());
+    l.unlocked(LiveAuthority::Review).await;
+    assert!(l.entry_enabled().await);
+    let live_connection: uuid::Uuid = l
+        .scalar("SELECT connection_id FROM desk.live_access WHERE connection_id IS NOT NULL")
+        .await;
+    let paper_connection: uuid::Uuid = l
+        .scalar(
+            "SELECT connection_id FROM desk.broker_connection WHERE environment = 'paper' LIMIT 1",
+        )
+        .await;
+    let relock = |connection: uuid::Uuid| {
+        let api = l.api.clone();
+        async move {
+            tx::with_retry(&api, tenant, move |t| {
+                async move {
+                    live_access::relock_for_connection(
+                        t,
+                        tenant,
+                        user,
+                        domain::ids::ConnectionId::from_uuid(connection),
+                        "market universe",
+                    )
+                    .await
+                }
+                .boxed()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    relock(paper_connection).await;
+    assert!(
+        l.get(true, now()).await.unlocked,
+        "a paper connection touches nothing"
+    );
+    assert!(l.entry_enabled().await);
+    relock(live_connection).await;
+    let v = l.get(true, now()).await;
+    assert!(!v.unlocked && !v.live_ready);
+    assert!(!l.entry_enabled().await);
+    // Locked already: a second change changes nothing and never unlocks.
+    relock(live_connection).await;
+    assert!(!l.get(true, now()).await.unlocked);
+}
+
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn revoke_locks_at_once_and_sells_nothing(owner: PgPool) {
     let l = live(owner).await;
@@ -857,4 +909,421 @@ async fn partial_limits_are_refused_by_the_database(owner: PgPool) {
             .execute(&mut *t)
             .await;
     assert!(partial.is_err(), "one limit without the others");
+}
+
+/// R-B 3: a revoke replayed under its key must still revoke when the account was unlocked again
+/// in between; the stored "revoked" view is only a replay while the account is in fact locked.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_replayed_revoke_still_revokes_an_account_unlocked_since(owner: PgPool) {
+    let l = live(owner).await;
+    l.unlocked(LiveAuthority::Review).await;
+    let idem = || {
+        Some(live_access::Idem::new(
+            "revoke-key-0001",
+            &serde_json::json!({"reason": "too wild"}),
+        ))
+    };
+    let revoke = || {
+        live_access::revoke_idem(
+            &l.api,
+            l.t.ids.tenant,
+            l.user(),
+            "too wild",
+            true,
+            now(),
+            idem(),
+        )
+    };
+    let first = revoke().await.unwrap();
+    assert!(!first.unlocked);
+    // A replay while locked returns the stored view and writes nothing more.
+    const EVENTS: &str = "SELECT count(*) FROM desk.live_access_event WHERE step = 'revoke'";
+    let n: i64 = l.scalar(EVENTS).await;
+    assert!(!revoke().await.unwrap().unlocked);
+    assert_eq!(l.scalar::<i64>(EVENTS).await, n);
+    // GO LIVE again, then the same revoke request arrives late: it must lock.
+    assert!(l.unlock().await.unwrap().unlocked);
+    assert!(l.entry_enabled().await);
+    let again = revoke().await.unwrap();
+    assert!(
+        !again.unlocked,
+        "the replayed revoke ran against the unlocked account"
+    );
+    assert!(!l.entry_enabled().await);
+}
+
+/// R-C 4: a model charge journaled before the first unlock must not block seeding opening cash.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_model_charge_before_go_live_does_not_block_opening_cash(owner: PgPool) {
+    let l = live(owner).await;
+    l.steps_1_to_4(LiveAuthority::Review).await;
+    let (tenant, account) = (l.t.ids.tenant, l.t.ids.live_account);
+    l.sql(&format!(
+        "INSERT INTO desk.journal_transaction (tenant_id, journal_id, account_id, environment,
+           source_key, kind, occurred_at)
+         VALUES ('{tenant}', gen_random_uuid(), '{account}', 'live', 'usage:abstained-1',
+           'model_charge', now())"
+    ))
+    .await;
+    l.unlock().await.unwrap();
+    let cash: rust_decimal::Decimal = l
+        .scalar("SELECT available_usd FROM desk.account WHERE environment = 'live'")
+        .await;
+    assert_eq!(cash, dec!(5000.00));
+}
+
+// ---------------------------------------------------------------------------------------------
+// User decision D3 (2026-12-01): an exits-only supervisor runs with the operator flag off. With
+// DESK_LIVE_TRADING unset, a live account with exposure still routes stops, targets, time stops,
+// cancels and flatten (LiveMode::ExitsOnly), bounded by the position; entries, unlock and GO LIVE
+// stay refused. With no exposure (LiveMode::Off) everything is refused as before.
+
+/// An open live position of `held` shares of `symbol` (as the superuser).
+async fn live_position(l: &Live, symbol: &str, held: i64) {
+    sqlx::query(
+        "INSERT INTO desk.position_episode (tenant_id, episode_id, account_id, environment,
+           mandate_id, run_id, instrument_id, strategy_version_id, exit_policy, held_qty,
+           desired_protective_qty, confirmed_protective_qty, state, opened_at)
+         VALUES ($1, gen_random_uuid(), $2, 'live', $3, gen_random_uuid(), $4,
+           'event-continuation@6', '{}', $5, $5, 0, 'open', now())",
+    )
+    .bind(l.t.ids.tenant.as_uuid())
+    .bind(l.t.ids.live_account.as_uuid())
+    .bind(l.t.ids.mandate.as_uuid())
+    .bind(symbol)
+    .bind(held)
+    .execute(&l.owner)
+    .await
+    .unwrap();
+}
+
+/// A live intent of `kind` (`entry` buys, anything else sells) in `state` (as the superuser).
+async fn live_intent(
+    l: &Live,
+    kind: &str,
+    symbol: &str,
+    qty: i64,
+    state: &str,
+) -> Result<domain::ids::IntentId, sqlx::Error> {
+    let intent = uuid::Uuid::new_v4();
+    let (side, order_type, limit, stop) = match kind {
+        "entry" => ("buy", "limit", Some(dec!(189.40)), None),
+        "protective" => ("sell", "stop", None, Some(dec!(180.00))),
+        _ => ("sell", "market", None, None),
+    };
+    sqlx::query(
+        "INSERT INTO desk.order_intent (tenant_id, account_id, environment, intent_id,
+           client_order_id, kind, side, order_type, decision_digest, strategy_digest,
+           instrument_id, quantity, limit_usd, stop_usd, fee_cap_usd, expires_at, state,
+           leaves_qty, gateway)
+         VALUES ($1, $2, 'live', $3, $4, $5, $6, $7, 'sha256:d', 'sha256:s', $8, $9, $10, $11,
+           1, now() + interval '1 day', $12, $9, 'alpaca_live')",
+    )
+    .bind(l.t.ids.tenant.as_uuid())
+    .bind(l.t.ids.live_account.as_uuid())
+    .bind(intent)
+    .bind(format!("desk-{}", intent.simple()))
+    .bind(kind)
+    .bind(side)
+    .bind(order_type)
+    .bind(symbol)
+    .bind(qty)
+    .bind(limit)
+    .bind(stop)
+    .bind(state)
+    .execute(&l.owner)
+    .await?;
+    Ok(domain::ids::IntentId::from_uuid(intent))
+}
+
+fn sell(qty: i64) -> OutgoingCommand {
+    OutgoingCommand {
+        cancel: false,
+        sell: true,
+        qty,
+    }
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exits_only_mode_follows_the_flag_and_live_exposure(owner: PgPool) {
+    let l = live(owner).await;
+    let worker = role_pool(&l.owner, "desk_worker").await;
+    let (tenant, account) = (l.t.ids.tenant, l.t.ids.live_account);
+    let mode = |flag: bool| {
+        let worker = worker.clone();
+        async move {
+            live_access::live_mode(&worker, tenant, account, flag)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(mode(false).await, LiveMode::Off);
+    assert_eq!(mode(true).await, LiveMode::Full);
+    // A live submission whose outcome is in flight is exposure, though its order reads filled.
+    let filled = live_intent(&l, "exit", "AAPL", 1, "filled").await.unwrap();
+    assert_eq!(mode(false).await, LiveMode::Off);
+    let attempt = format!(
+        "INSERT INTO desk.dispatch_attempt (tenant_id, account_id, environment, intent_id,
+           event_type, attempt_no, worker_id, writer_epoch, client_order_id, outcome)
+         VALUES ('{}', '{}', 'live', '{}', 'order.requested', 1, 'w', 1, 'c', 'in_flight')",
+        tenant.as_uuid(),
+        account.as_uuid(),
+        filled.as_uuid()
+    );
+    l.sql(&attempt).await;
+    assert_eq!(mode(false).await, LiveMode::ExitsOnly);
+    // Unknown while the order is not final: still exposure. Resolved to a final state: not.
+    l.sql("UPDATE desk.dispatch_attempt SET outcome = 'unknown'")
+        .await;
+    l.sql("UPDATE desk.order_intent SET state = 'submission_unknown'")
+        .await;
+    assert_eq!(mode(false).await, LiveMode::ExitsOnly);
+    l.sql("UPDATE desk.order_intent SET state = 'filled'").await;
+    assert_eq!(mode(false).await, LiveMode::Off);
+    // A working live order is exposure.
+    let working = live_intent(&l, "protective", "AAPL", 3, "acknowledged")
+        .await
+        .unwrap();
+    assert_eq!(mode(false).await, LiveMode::ExitsOnly);
+    l.sql(&format!(
+        "UPDATE desk.order_intent SET state = 'canceled' WHERE intent_id = '{}'",
+        working.as_uuid()
+    ))
+    .await;
+    assert_eq!(mode(false).await, LiveMode::Off);
+    // An open live position is exposure.
+    live_position(&l, "AAPL", 10).await;
+    assert_eq!(mode(false).await, LiveMode::ExitsOnly);
+    assert_eq!(mode(true).await, LiveMode::Full);
+    // The paper account never has live exposure.
+    assert_eq!(
+        live_access::live_mode(&worker, tenant, l.t.ids.paper_account, false)
+            .await
+            .unwrap(),
+        LiveMode::Off
+    );
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exits_only_lets_exits_through_with_exposure_only(owner: PgPool) {
+    let l = live(owner).await;
+    let account = l.t.ids.live_account;
+    let exit = |flag: bool| {
+        let api = l.api.clone();
+        let tenant = l.t.ids.tenant;
+        async move {
+            let mut t = tx::scoped_read(&api, tenant).await.unwrap();
+            live_access::check_exit(&mut t, account, flag, now()).await
+        }
+    };
+    // Off: no exposure, flag off, refused as before.
+    let e = api_error(exit(false).await);
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    live_position(&l, "AAPL", 10).await;
+    // ExitsOnly: a locked account (never unlocked), flag off, still routes the exit.
+    exit(false).await.unwrap();
+    exit(true).await.unwrap();
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exits_only_bounds_each_send_by_the_position(owner: PgPool) {
+    let l = live(owner).await;
+    let worker = role_pool(&l.owner, "desk_worker").await;
+    let (tenant, account) = (l.t.ids.tenant, l.t.ids.live_account);
+    let send = |intent, flag: bool, action: LiveAction, cmd: Option<OutgoingCommand>| {
+        let worker = worker.clone();
+        async move {
+            live_access::check_send_command(
+                &worker,
+                tenant,
+                account,
+                intent,
+                flag,
+                now(),
+                action,
+                cmd,
+            )
+            .await
+        }
+    };
+    live_position(&l, "AAPL", 10).await;
+    let exit = live_intent(&l, "exit", "AAPL", 6, "submitting")
+        .await
+        .unwrap();
+    // Up to the shares held: routes with the flag off.
+    send(exit, false, LiveAction::Exit, Some(sell(6)))
+        .await
+        .unwrap();
+    // Without the command the position cannot be checked: refused (fail closed).
+    let e = api_error(send(exit, false, LiveAction::Exit, None).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitsOnlyEntry.message());
+    let e = api_error(
+        live_access::check_send_intent(
+            &worker,
+            tenant,
+            account,
+            exit,
+            false,
+            now(),
+            LiveAction::Exit,
+        )
+        .await,
+    );
+    assert_eq!(refusal(e), LiveRefusal::ExitsOnlyEntry.message());
+    // More than held: it would open a short. Refused whatever its label.
+    let e = api_error(send(exit, false, LiveAction::Exit, Some(sell(11))).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitExceedsPosition.message());
+    // A working stop of all 10 shares: the exit would oversell until the stop shrinks.
+    let stop = live_intent(&l, "protective", "AAPL", 10, "acknowledged")
+        .await
+        .unwrap();
+    let e = api_error(send(exit, false, LiveAction::Exit, Some(sell(6))).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitExceedsPosition.message());
+    // The stop's shrink to the uncovered 4 shares routes (net of the 6 the exit works).
+    send(stop, false, LiveAction::Exit, Some(sell(4)))
+        .await
+        .unwrap();
+    let e = api_error(send(stop, false, LiveAction::Exit, Some(sell(5))).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitExceedsPosition.message());
+    // Another instrument holds nothing.
+    let other = live_intent(&l, "exit", "MSFT", 1, "submitting")
+        .await
+        .unwrap();
+    let e = api_error(send(other, false, LiveAction::Exit, Some(sell(1))).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitExceedsPosition.message());
+    // A buy never goes out in exits-only, even under an exit's label.
+    let buy = OutgoingCommand {
+        cancel: false,
+        sell: false,
+        qty: 1,
+    };
+    let e = api_error(send(exit, false, LiveAction::Exit, Some(buy)).await);
+    assert_eq!(refusal(e), LiveRefusal::ExitsOnlyEntry.message());
+    // A cancel always routes.
+    let cancel = OutgoingCommand {
+        cancel: true,
+        sell: false,
+        qty: 1,
+    };
+    send(other, false, LiveAction::Exit, Some(cancel))
+        .await
+        .unwrap();
+    // An entry is refused in exits-only before any of this.
+    let entry = LiveAction::Entry {
+        run_source: RunSource::Market,
+        automatic: false,
+    };
+    let e = api_error(send(exit, false, entry, Some(sell(1))).await);
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    // Full (flag on): the command plays no part, as before.
+    send(exit, true, LiveAction::Exit, Some(sell(6)))
+        .await
+        .unwrap();
+    send(exit, true, LiveAction::Exit, None).await.unwrap();
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exits_only_never_unlocks_admits_or_widens(owner: PgPool) {
+    let l = live(owner).await;
+    let account = l.t.ids.live_account;
+    l.unlocked(LiveAuthority::Auto).await;
+    live_position(&l, "AAPL", 10).await;
+    // Flag off with exposure: entries, widening and GO LIVE are refused.
+    let e = api_error(l.entry(false, now(), RunSource::Market, false).await);
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    let e = api_error(l.entry(false, now(), RunSource::Market, true).await);
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    let mut t = tx::scoped_read(&l.api, l.t.ids.tenant).await.unwrap();
+    let e = api_error(live_access::check_ready(&mut t, account, false, now()).await);
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    drop(t);
+    let e = api_error(
+        live_access::unlock(
+            &l.api,
+            l.t.ids.tenant,
+            l.user(),
+            "GO LIVE",
+            reading(),
+            false,
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(refusal(e), LiveRefusal::OperatorDisabled.message());
+    let v = l.get(false, now()).await;
+    assert!(!v.live_ready && !v.operator_enabled);
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn the_database_keys_live_entries_on_the_unlock_never_the_flag(owner: PgPool) {
+    // Enforcement point (a): the database cannot see DESK_LIVE_TRADING (0009). A live entry
+    // intent needs an unlocked live access (0017); exit, protective and flatten intents are
+    // never held back, so exits-only needs no schema change.
+    let l = live(owner).await;
+    assert!(!l.entry_enabled().await);
+    live_intent(&l, "exit", "AAPL", 1, "ready").await.unwrap();
+    live_intent(&l, "protective", "AAPL", 1, "ready")
+        .await
+        .unwrap();
+    live_intent(&l, "flatten", "AAPL", 1, "ready")
+        .await
+        .unwrap();
+    let e = live_intent(&l, "entry", "AAPL", 1, "ready")
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("requires an unlocked live access"),
+        "{e}"
+    );
+    // And entry_enabled cannot be turned on without an unlock.
+    let on = sqlx::raw_sql(
+        "UPDATE desk.account SET entry_enabled = true, live_disabled_reason = NULL
+          WHERE environment = 'live'",
+    )
+    .execute(&l.owner)
+    .await;
+    assert!(on.is_err(), "entry_enabled without an unlock");
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exits_only_withdraws_working_live_entries(owner: PgPool) {
+    let l = live(owner).await;
+    let worker = role_pool(&l.owner, "desk_worker").await;
+    let (tenant, account) = (l.t.ids.tenant, l.t.ids.live_account);
+    l.unlocked(LiveAuthority::Review).await;
+    let entry = live_entry::approved_live_entry(
+        &l.owner,
+        tenant,
+        l.user(),
+        l.t.ids.paper_account,
+        l.t.ids.mandate,
+        account,
+        now(),
+    )
+    .await;
+    let exit = live_intent(&l, "exit", "AAPL", 1, "ready").await.unwrap();
+    assert_eq!(
+        live_access::withdraw_entries_exits_only(&worker, tenant, account)
+            .await
+            .unwrap(),
+        1
+    );
+    let state = |id: domain::ids::IntentId| {
+        let owner = l.owner.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT state FROM desk.order_intent WHERE intent_id = $1",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&owner)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(state(entry).await, "cancel_pending");
+    assert_eq!(state(exit).await, "ready", "exits are never touched");
+    let cancels: i64 = l
+        .scalar("SELECT count(*) FROM desk.outbox WHERE event_type = 'cancel.requested'")
+        .await;
+    assert_eq!(cancels, 1);
 }

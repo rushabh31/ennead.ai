@@ -86,7 +86,9 @@ async fn held_step(
     storage::lease::verify(&ctx.pool, tenant, run.account_id, epoch).await?;
     if let Some(from) = tick_from {
         // Refused unless the clock is still at the bar this worker processed last.
-        if storage::clock::advance_if(&ctx.pool, tenant, run_id, from).await? {
+        if storage::clock::advance_if_fenced(&ctx.pool, tenant, run.account_id, epoch, run_id, from)
+            .await?
+        {
             run = storage::clock::run_state(&ctx.pool, tenant, run_id).await?;
         }
     }
@@ -97,7 +99,7 @@ async fn held_step(
     supervisor::run(ctx, tenant, &run).await?;
     let run = storage::clock::run_state(&ctx.pool, tenant, run_id).await?;
     settle::unfilled(ctx, tenant, &run).await?;
-    storage::clock::settle_bar(&ctx.pool, tenant, run_id).await?;
+    storage::clock::settle_bar_fenced(&ctx.pool, tenant, run.account_id, epoch, run_id).await?;
     settle::deadline(ctx, tenant, &run).await?;
 
     let run = storage::clock::run_state(&ctx.pool, tenant, run_id).await?;
@@ -130,8 +132,15 @@ async fn market_step(ctx: &WorkerCtx, tenant: TenantId, run: RunState) -> anyhow
     let result = async {
         let epoch = crate::held_epoch(ctx, account).await?;
         storage::lease::verify(&ctx.pool, tenant, account, epoch).await?;
-        let tick =
-            storage::clock::market_tick(&ctx.pool, tenant, run.run_id, ctx.clock.now()).await?;
+        let tick = storage::clock::market_tick_fenced(
+            &ctx.pool,
+            tenant,
+            account,
+            epoch,
+            run.run_id,
+            ctx.clock.now(),
+        )
+        .await?;
         if tick.terminal {
             return Ok(Step::Done);
         }
@@ -140,8 +149,15 @@ async fn market_step(ctx: &WorkerCtx, tenant: TenantId, run: RunState) -> anyhow
         supervisor::run_close(ctx, tenant, &run, tick.closed_bar).await?;
         let run = storage::clock::run_state(&ctx.pool, tenant, run.run_id).await?;
         settle::unfilled(ctx, tenant, &run).await?;
-        let tick =
-            storage::clock::market_tick(&ctx.pool, tenant, run.run_id, ctx.clock.now()).await?;
+        let tick = storage::clock::market_tick_fenced(
+            &ctx.pool,
+            tenant,
+            account,
+            epoch,
+            run.run_id,
+            ctx.clock.now(),
+        )
+        .await?;
         Ok(if tick.terminal {
             Step::Done
         } else {
@@ -219,6 +235,7 @@ mod tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter: Arc::new(adapter),

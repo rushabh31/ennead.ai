@@ -11,6 +11,8 @@ export interface RunStreamHandlers {
   onConnection: (connected: boolean) => void;
   /** the gap can no longer be filled: reload the snapshot and open a new stream */
   onReset: () => void;
+  /** the server ended the stream (a terminal run silent for a while): a watcher whose subject is not final reads it again */
+  onEnd?: () => void;
 }
 
 export interface RunStream {
@@ -21,6 +23,8 @@ const RETRY_MS = 3000;
 /** a reconnect waits out the server's rate limit (a 429's Retry-After) as every other read does */
 const retryDelay = (): number => Math.max(RETRY_MS, readsCoolUntil() - Date.now());
 const CLOSED = 2;
+/** the server's reconnect hint after an `end` event (a terminal run silent for a while); the same as its `retry:` */
+const END_RETRY_MS = 300_000;
 
 /**
  * `environment` pins the stream to one book: the server answers 404 for a run of the other book, so a stale
@@ -36,6 +40,10 @@ export function openRunStream(
   let closed = false;
   let filling = false;
   let source: EventSource | undefined;
+  /** the server said `end`: its closing of the connection is not a failure, and nothing reconnects before the hint */
+  let ended = false;
+  /** consecutive reopens that never reached `open` (a 429 of the stream cap, a 5xx): each waits twice as long, to 60 s */
+  let failures = 0;
   let reopen: ReturnType<typeof setTimeout> | undefined;
   let refill: ReturnType<typeof setTimeout> | undefined;
   /** events received ahead of a gap, by sequence */
@@ -97,9 +105,12 @@ export function openRunStream(
     source = new EventSource(
       `/v1/runs/${encodeURIComponent(runId)}/events?after=${last}${environment ? `&environment=${environment}` : ''}`,
     );
-    source.onopen = () => handlers.onConnection(true);
+    source.onopen = () => {
+      failures = 0;
+      handlers.onConnection(true);
+    };
     source.onerror = () => {
-      if (closed) return;
+      if (closed || ended) return;
       handlers.onConnection(false);
       if (isUnauthorized()) return close();
       // the browser retries by itself unless it has given up on the stream (any non-200 answer, a 401 included)
@@ -110,9 +121,24 @@ export function openRunStream(
           connect();
           // the JSON read sees the status the EventSource hides: a 401 stops the stream (see `fill`)
           void fill();
-        }, retryDelay());
+        }, Math.min(retryDelay() * 2 ** Math.min(failures++, 5), 60_000));
       }
     };
+    // a terminal run that stayed silent: the server ends the stream and asks the client to stay away. Close the source
+    // (so the browser does not reconnect by itself, and no error is raised), listen again once after the hint: a fee or
+    // invoice booked much later still publishes a receipt revision
+    source.addEventListener('end', () => {
+      if (closed) return;
+      ended = true;
+      source?.close();
+      handlers.onEnd?.();
+      clearTimeout(reopen);
+      reopen = setTimeout(() => {
+        if (closed || isUnauthorized()) return;
+        ended = false;
+        connect();
+      }, END_RETRY_MS);
+    });
     listen<RunEvent>('trace', (event) => {
       if (event.seq <= last) return;
       if (event.seq > last + 1 || filling) {

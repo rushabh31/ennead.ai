@@ -112,6 +112,8 @@ export interface RunRec {
   /** the receipt revision last published (1 until a later revision is) */
   receiptRevision?: number;
   reason: string | null;
+  /** `Run.terminal_reason_code` of a run a policy gate ended (GateCode) */
+  reasonCode?: string;
   fixture: string;
   /** a Market run (wall clock, real quotes for `symbol`); absent = a fixture run */
   source?: 'market';
@@ -406,7 +408,7 @@ export function createWorld(options: WorldOptions = {}) {
         .filter((e) => e.bar <= 10)
         .map((e) => (e.title === 'Plan v1 proposed' && !hasFinalTarget(r) ? { ...e, detail: e.detail.replace(' and the rest at $51.10', '') } : e));
       const ask = r.auto
-        ? [mk(10, 6, 'Decision', 'Authorized under mandate', 'This mandate allows automatic execution. Limits were rechecked at commit.')]
+        ? [mk(10, 6, 'Decision', 'Cleared to trade', `Every limit you set was rechecked: ${usd(effectiveOf(r).plannedLoss)} planned loss against ${usd(mandate(r.mandateId).loss)}, ${usd(effectiveOf(r).stressLoss)} gap case against ${usd(mandate(r.mandateId).stress)}. No approval is needed under this mandate.`)]
         : [mk(10, 6, 'Asked', 'Approval requested', 'Asked you to approve buying 40 KITE at up to $50.05, or decline.')];
       if (!r.auto && r.answer === 'approve') {
         if (r.amendment) ask.push(mk(10, -2, 'Answered', 'You changed the plan', changeText(r)));
@@ -677,7 +679,7 @@ export function createWorld(options: WorldOptions = {}) {
       mandate_revision: r.mandateRevision, mandate_name: r.mandateName, mandate_authority: r.mandateAuthority, status: r.status,
       variant: 'full_team', fixture: r.source === 'market' ? null : r.fixture, created_at: r.createdAt,
       decision_id: r.bar >= 10 && r.status !== 'Abstained' ? r.decisionId : null,
-      reason: r.reason, shares_held: sharesHeld(r), profile_pins: r.pins,
+      reason: r.reason, ...(r.reasonCode ? { terminal_reason_code: r.reasonCode } : {}), shares_held: sharesHeld(r), profile_pins: r.pins,
       ...(r.source === 'market' ? { run_source: 'market', market_symbol: r.symbol } : {}),
     };
   }
@@ -743,11 +745,14 @@ export function createWorld(options: WorldOptions = {}) {
     const unpinned = !market && fixtureSlug === T2_FIXTURE && !versionsOf(m).includes('event-continuation@5');
     const g = wide || unpinned ? null : gate(m, undefined, !!market);
     const reason = wide ? 'Spread of 24 bp exceeds the 15 bp ceiling.' : unpinned ? 'Strategy outside the approved mandate.' : g?.message ?? null;
+    // `Run.terminal_reason_code`: the policy gate that ended the run (the server sends SPREAD_LIMIT for the wide-spread session)
+    const reasonCode = wide ? 'SPREAD_LIMIT' : unpinned ? 'STRATEGY_NOT_APPROVED' : g?.code;
     const r: RunRec = {
       uuid: uuid(m.env === 'live' ? 2001 + n : 1042 + n), id: m.env === 'live' ? 'L-' + (2001 + n) : 'R-' + (1042 + n), env: m.env, mandateId: m.id,
       mandateRevision: m.revision, mandateName: m.name, mandateAuthority: m.authority, status: reason ? 'Abstained' : 'Researching',
       bar: reason ? 6 : 0, auto: m.authority === 'auto_paper', reason, fixture: fixtureSlug, createdAt: now(), decisionId: uuid(++ids),
       pins: pinsNow(), speed: 1, paused: false, elapsed: 0, events: [], rows: [], emitted: new Set(),
+      ...(reasonCode ? { reasonCode } : {}),
       ...(market ? { source: 'market' as const, symbol: market.symbol } : {}),
     };
     runs.unshift(r);

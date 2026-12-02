@@ -149,8 +149,12 @@ test('[golive] Robinhood MCP is refused at the unlock with the server reason; li
   await expect(toast(page)).toHaveText('Saved');
   await page.getByRole('button', { name: 'Save authority' }).click();
   await expect(step(page, 'Choose authority')).toContainText('Review every proposal · expires at the end of this session');
-  // the typed phrase is accepted but the server refuses Robinhood live
+  // deviation golive-exact-phrase (R-H 8): only the exact phrase enables the button. The reference's liveInput (line
+  // 1519) upper-cases and trims, so "go live" would arm there; the app sends what was typed and the server compares it.
   await page.getByLabel('Type GO LIVE to unlock the live book').fill('go live');
+  await expect(page.getByRole('button', { name: 'Unlock live trading' })).toBeDisabled();
+  // the exact phrase is accepted but the server refuses Robinhood live
+  await page.getByLabel('Type GO LIVE to unlock the live book').fill('GO LIVE');
   await page.getByRole('button', { name: 'Unlock live trading' }).click();
   await expect(toast(page)).toHaveText('Robinhood live is not supported.');
   await expect(step(page, 'Unlock')).not.toHaveClass(/done/);

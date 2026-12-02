@@ -24,9 +24,12 @@ pub(crate) async fn unfilled(
     run: &RunState,
 ) -> anyhow::Result<()> {
     if let Some((code, message)) = dead_entry(run) {
-        storage::decisions::abstain(
+        let epoch = crate::held_epoch(ctx, run.account_id).await?;
+        storage::decisions::abstain_fenced(
             &ctx.pool,
             tenant,
+            run.account_id,
+            epoch,
             run.run_id,
             code,
             message,
@@ -59,9 +62,12 @@ pub(crate) async fn deadline(
             .await
             .agent_timeout
     {
-        storage::decisions::abstain(
+        let epoch = crate::held_epoch(ctx, run.account_id).await?;
+        storage::decisions::abstain_fenced(
             &ctx.pool,
             tenant,
+            run.account_id,
+            epoch,
             run.run_id,
             "DEADLINE",
             "Research deadline reached.",
@@ -116,6 +122,7 @@ mod guards_tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter: Arc::new(adapter),
@@ -134,9 +141,13 @@ mod guards_tests {
             .unwrap();
         state.created_recorded_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
         let dir = tempfile::tempdir().unwrap();
-        deadline(&context(w, dir.path()), w.tenant(), &state)
+        let ctx = context(w, dir.path());
+        // The worker holds the account's lease: its abstain is fenced by that epoch (R-D 11).
+        let epoch = storage::lease::acquire(&w.pool, w.tenant(), w.account(), World::ENV, "w1")
             .await
             .unwrap();
+        ctx.epochs.lock().await.insert(w.account(), epoch);
+        deadline(&ctx, w.tenant(), &state).await.unwrap();
         w.text("SELECT status FROM desk.workflow_run").await
     }
 

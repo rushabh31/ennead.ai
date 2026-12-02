@@ -15,8 +15,8 @@ use serde_json::Value;
 use storage::admission::{self, ApproveInput};
 use storage::clock::{self, ClockAction, RunClockDto};
 use storage::decisions::{self, DecisionDto, DispositionDto};
-use storage::plan_options::{self, PlanOptionsDto, PlanOverride};
 use storage::orders::{self, FlattenPlanDto, OrderSummaryDto, PauseResultDto};
+use storage::plan_options::{self, PlanOptionsDto, PlanOverride};
 use storage::tx;
 
 pub fn routes() -> Router<AppState> {
@@ -98,7 +98,9 @@ async fn get_plan_options(
 ) -> ApiResult<Json<PlanOptionsDto>> {
     principal.require("trade:approve")?;
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
-    Ok(Json(plan_options::get(&mut t, id, state.clock.now()).await?))
+    Ok(Json(
+        plan_options::get(&mut t, id, state.clock.now()).await?,
+    ))
 }
 
 /// approveDecision

@@ -194,6 +194,23 @@ fn every_market_manifest_relative_exit_parses_and_resolves_to_the_fixture_geomet
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let rel: RelativeExitPolicy = serde_json::from_value(v["relative_exit"].clone()).unwrap();
         let resolved = resolve_exit_policy(&rel, &fills, dec!(0.01), 1, 12, 390).unwrap();
+        if rel.chandelier.is_some() {
+            // The technical-analysis library has its own geometry (not the fixture's): it
+            // resolves coherently, with the trail protecting from entry (between stop and entry).
+            let p = &resolved;
+            assert!(!p.trailing_exit.after_scale_out, "{}", path.display());
+            assert!(
+                p.protective_stop.trigger < p.trailing_exit.trigger_close_lte
+                    && p.trailing_exit.trigger_close_lte < dec!(50.03)
+                    && dec!(50.03) < p.scale_out.trigger_close_gte
+                    && p.final_target.as_ref().unwrap().trigger_close_gte
+                        > p.scale_out.trigger_close_gte,
+                "{}",
+                path.display()
+            );
+            seen += 1;
+            continue;
+        }
         let mut expected = fixture_exit_policy();
         expected.protective_stop.native_required = v["relative_exit"]["protective_stop"]
             ["native_required"]

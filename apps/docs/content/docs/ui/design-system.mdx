@@ -1,13 +1,13 @@
 ---
 title: "Design system"
-description: "The tokens and component classes of Ennead (colour, agent hues, typography, radii, layout) as shipped in ennead8.css, and the rules for extending them."
+description: "The tokens and component classes of Ennead (colour, agent hues, typography, radii, layout) as shipped in ennead10.css, and the rules for extending them."
 ---
 
-Ennead's design system is not authored in the app. It is the stylesheet of the v8 reference mock, copied verbatim into `apps/desk-web/src/styles/ennead8.css` and imported exactly once from `apps/desk-web/src/main.tsx`. `DESIGN.md` at the repo root documents the system for designers; this page records what the shipped CSS and components contain.
+Ennead's design system is not authored in the app. It is the stylesheet of the v10 reference mock, copied verbatim into `apps/desk-web/src/styles/ennead10.css` and imported exactly once from `apps/desk-web/src/main.tsx`. `DESIGN.md` at the repo root documents the system for designers; this page records what the shipped CSS and components contain.
 
-<Callout type="error" title="ennead8.css is never edited">
+<Callout type="error" title="ennead10.css is never edited">
 
-`ennead8.css` is a byte-for-byte copy of the `<style>` block of `docs/design/ennead-v8-reference.html`. `apps/desk-web/src/__tests__/ennead8-css.test.ts` computes the sha256 of both and fails on any difference. It also pins the sha256 of the reference HTML itself, and fails if any source file imports the retired `ennead.css`, `ennead7.css` or `vector.css`. Anything the stylesheet cannot express is a change to the reference first, never an override in the app. New states reuse existing classes and never change existing elements.
+`ennead10.css` is a byte-for-byte copy of the `<style>` block of `docs/design/ennead-v10-reference.html`. `apps/desk-web/src/__tests__/ennead10-css.test.ts` computes the sha256 of both and fails on any difference. It also pins the sha256 of the reference HTML itself, and fails if any source file imports the retired `ennead.css`, `ennead7.css` or `vector.css`. Anything the stylesheet cannot express is a change to the reference first, never an override in the app. New states reuse existing classes and never change existing elements.
 
 </Callout>
 
@@ -144,5 +144,5 @@ WCAG AA contrast, full keyboard access (a skip link focuses `#main`), a polite l
 ## Extending the system
 
 1. Check whether an existing class already expresses the state. Almost always one does.
-2. If the v8 reference needs a new visual, change the reference first (a user decision), then refresh `ennead8.css` and the pinned sha256 in `__tests__/ennead8-css.test.ts`.
+2. If the v10 reference needs a new visual, change the reference first (a user decision), then refresh `ennead10.css` and the pinned sha256 in `__tests__/ennead10-css.test.ts`.
 3. If the real product legitimately differs from the mock in copy or structure, add a row to `apps/desk-web/e2e/deviations.ts`, run `node tests/ui-parity/gen-deviations.mjs`, and let the parity run assert it. See [Architecture](/docs/ui/architecture).

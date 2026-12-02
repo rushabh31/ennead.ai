@@ -31,22 +31,25 @@ test.describe('[trading][desk] decision queue', () => {
     await expect.poll(() => page.evaluate(() => location.hash)).toBe('#room');
   });
 
-  test('after declining the only proposal nothing needs you; "Start a research run" opens the dialog', async ({ page }) => {
+  // Ennead_10: an empty queue shows the autonomous panel (reference line 1275 `else main=autoPanel(r)`), whose
+  // headline for a declined run is "No trade was placed on KITE." and whose first action is "Start a new run" (1285, 1292)
+  test('after declining the only proposal the panel says no trade was placed; "Start a new run" opens the dialog', async ({ page }) => {
     await open(page, 'room');
     await declineBtn(page).click();
     await go(page, 'desk');
-    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText('Nothing needs you right now.');
-    await queue(page).getByRole('button', { name: 'Start a research run' }).click();
+    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText('No trade was placed on KITE.');
+    await queue(page).getByRole('button', { name: 'Start a new run' }).click();
     await expect(dialog(page).getByRole('heading', { name: 'Start a research run' })).toBeVisible();
   });
 
-  test('in play: nothing needs you and "Watch the trade" opens the room', async ({ page }) => {
+  // Ennead_10 reference line 1286: "The crew holds N KITE and is managing it. <P&L> so far."; 1292: "Watch it live"
+  test('in play: the panel says what the crew holds and "Watch it live" opens the room', async ({ page }) => {
     await open(page, 'room');
     await approveBtn(page).click();
     await pauseAtStatus(page, 'Open');
     await go(page, 'desk');
-    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText('Nothing needs you right now.');
-    await queue(page).getByRole('button', { name: 'Watch the trade' }).click();
+    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText(/^The crew holds 40 KITE and is managing it\. [+−]\$\d+\.\d\d so far\.$/);
+    await queue(page).getByRole('button', { name: 'Watch it live' }).click();
     await expect.poll(() => page.evaluate(() => location.hash)).toBe('#room');
   });
 
@@ -297,7 +300,7 @@ test.describe('[trading][desk] radar, crew feed and mandates', () => {
     await page.keyboard.press('Escape');
     await radar.getByRole('link', { name: 'View all' }).click();
     await expect.poll(() => page.evaluate(() => location.hash)).toBe('#opportunities');
-    await expect(page).toHaveTitle('Opportunities · Ennead');
+    await expect(page).toHaveTitle('Opportunities · Ennead AI');
   });
 
   test('"What the crew is watching" shows the run, the nine roles and the next triggers', async ({ page }) => {

@@ -114,7 +114,7 @@ test.describe('[trading][room] who ran on which model', () => {
     await card.locator('summary').click();
     await card.getByRole('button', { name: 'Change model' }).first().click();
     await expect.poll(() => page.evaluate(() => location.hash)).toBe('#models');
-    await expect(page).toHaveTitle('Model routing · Ennead');
+    await expect(page).toHaveTitle('Model routing · Ennead AI');
   });
 
   test('the table keyboard: summary toggles with Enter', async ({ page }) => {

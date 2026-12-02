@@ -25,7 +25,12 @@ from research_worker.config import load_settings
 from research_worker.context import CriticalFieldsDoNotFit, build_context, digest
 from research_worker.gateway.base import Abstain, ModelRequest, estimate_tokens
 from research_worker.gateway.fixture import load_session
-from research_worker.gateway.registry import Gateway, logical_invocation, uses_fixture
+from research_worker.gateway.registry import (
+    MIN_DEADLINE_S,
+    Gateway,
+    logical_invocation,
+    uses_fixture,
+)
 from research_worker.market_news import stories_for
 from research_worker.models import (
     ChallengeOutput,
@@ -33,7 +38,6 @@ from research_worker.models import (
     EvidenceCitation,
     EvidenceItem,
     FeatureSet,
-    NewsFinding,
     Proposal,
     Ranking,
     ReviewOutput,
@@ -292,7 +296,25 @@ class Nodes:
             + timedelta(minutes=output.display.bar, seconds=ROLE_ORDER.index(output.role))
         )
         parents = parent_events(output.role, event_ids)
-        appended = self.api.append_role_event(
+        try:
+            appended = self._append(ctx, output, meta, config, occurred, parents)
+        except ApiError as e:
+            # the desk refused the event as invalid: retrying the job cannot change that
+            if e.status in (400, 422) and e.code == "VALIDATION":
+                raise Abstain("SCHEMA_FAILURE", f"{output.role}: {e.message}") from e
+            raise
+        event_ids[output.role] = str(appended["event_id"])
+
+    def _append(
+        self,
+        ctx: RunContext,
+        output: RoleOutput,
+        meta: dict,
+        config: RunnableConfig,
+        occurred: datetime,
+        parents: list[str],
+    ) -> dict:
+        return self.api.append_role_event(
             ctx.tenant_id,
             ctx.run_id,
             output,
@@ -307,7 +329,6 @@ class Nodes:
             parent_event_ids=parents,
             causation_id=parents[-1] if parents else None,
         )
-        event_ids[output.role] = str(appended["event_id"])
 
     def abstain(self, state: dict, error: Abstain) -> dict:
         tenant, run = _ids(state)
@@ -424,10 +445,15 @@ class Nodes:
         except Abstain as e:
             return self.abstain(dict(state), e)
         event_ids: dict[str, str] = {}
-        self.append(ctx, output, meta, config, event_ids)
+        try:
+            self.append(ctx, output, meta, config, event_ids)
+        except Abstain as e:
+            return self.abstain(dict(state), e)
         assert isinstance(output.output, CoordinatorOutput)
-        # a model may shorten the research envelope, never extend it
-        deadline = started + min(output.output.deadline_ms, DEFAULT_DEADLINE_MS) / 1000
+        # a model may shorten the research envelope, never extend it and never below the floor:
+        # one real run abstained "deadline passed before news_analyst" on its own 1 s (G4)
+        wanted = min(output.output.deadline_ms, DEFAULT_DEADLINE_MS) / 1000
+        deadline = started + max(MIN_DEADLINE_S, wanted)
         return {
             "findings": {"coordinator": output.model_dump(mode="json")},
             "event_meta": {"coordinator": meta},
@@ -468,13 +494,16 @@ class Nodes:
         event_ids = dict(state.get("event_ids", {}))
         for role in COLLECT_ROLES:
             if role in findings:
-                self.append(
-                    ctx,
-                    RoleOutput.model_validate(findings[role]),
-                    state["event_meta"][role],
-                    config,
-                    event_ids,
-                )
+                try:
+                    self.append(
+                        ctx,
+                        RoleOutput.model_validate(findings[role]),
+                        state["event_meta"][role],
+                        config,
+                        event_ids,
+                    )
+                except Abstain as e:
+                    return self.abstain(dict(state), e)
         failed = state.get("conflicts", {})
         for role in COLLECT_ROLES:
             if role in failed:
@@ -523,7 +552,10 @@ class Nodes:
             "event_ids": event_ids,
         }
         if output.output.severity == "hard":
-            self.append(ctx, output, meta, config, event_ids)
+            try:
+                self.append(ctx, output, meta, config, event_ids)
+            except Abstain as e:
+                return {**update, **self.abstain(dict(state), e)}
             claims = "; ".join(o.claim for o in output.output.objections) or output.summary
             return {**update, **self.abstain(dict(state), Abstain("HARD_OBJECTION", claims))}
         return {**update, "revision": 1}
@@ -637,7 +669,9 @@ class Nodes:
         )
         if strategy is None or strategy.digest is None or selected.score_bp is None:
             raise Abstain("STALE_SNAPSHOT", "the selected strategy is not pinned in the snapshot")
-        # confirmed releases about the selected instrument, else what the news analyst cited
+        # Confirmed releases about the selected instrument, and nothing else: the server refuses
+        # refs outside the pinned confirmed set (422), so with none the worker abstains here
+        # instead of submitting what the news analyst cited.
         evidence = self.api.get_snapshot_evidence(ctx.tenant_id, ctx.snapshot.snapshot_id)
         refs = [
             e.ref
@@ -647,10 +681,6 @@ class Nodes:
             and e.syndicated_of is None
             and e.ref in ctx.snapshot.evidence_refs
         ]
-        if not refs and "news_analyst" in findings:
-            news = RoleOutput.model_validate(findings["news_analyst"]).output
-            assert isinstance(news, NewsFinding)
-            refs = news.evidence_ids
         if not refs:
             raise Abstain("NO_ELIGIBLE_SCORE", "no confirmed evidence supports the selection")
         decided_at = ctx.snapshot.as_of
@@ -722,7 +752,11 @@ class Nodes:
             # an open position is supervised by Rust; a missing explanation abstains nothing
             log.warning("position monitor skipped for run %s: %s", ctx.run_id, e)
             return {"revision": 1}
-        self.append(ctx, output, meta, config, {})
+        try:
+            self.append(ctx, output, meta, config, {})
+        except Abstain as e:
+            log.warning("position monitor event refused for run %s: %s", ctx.run_id, e)
+            return {"revision": 1}
         return {
             "findings": {"position_monitor": output.model_dump(mode="json")},
             "event_meta": {"position_monitor": meta},
@@ -739,7 +773,11 @@ class Nodes:
                 log.warning("outcome review skipped for run %s: %s", ctx.run_id, e)
                 return {"terminal_reason": e.reason_code, "revision": 1}
             raise  # transient: the job is retried and the receipt stays provisional
-        self.append(ctx, output, meta, config, {})
+        try:
+            self.append(ctx, output, meta, config, {})
+        except Abstain as e:
+            log.warning("outcome review event refused for run %s: %s", ctx.run_id, e)
+            return {"terminal_reason": e.reason_code, "revision": 1}
         assert isinstance(output.output, ReviewOutput)
         self.api.submit_outcome_review(ctx.tenant_id, ctx.run_id, output.output.research_ticket)
         return {

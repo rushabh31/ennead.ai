@@ -92,7 +92,23 @@ describe('safety controls: slabs', () => {
     expect(b.disabled).toBe(false);
     await click(b);
     await settled(mock);
-    expect(toastText()).toBe('Working order cancelled');
+    // R-H 4: the server admits the cancel (cancel_pending); the toast says requested, with the returned count
+    expect(toastText()).toBe('Cancel requested for 1 working order.');
+  });
+
+  test('R-H 5: a partly filled entry with shares still working can be cancelled', async () => {
+    const { mock } = await mountRoute('guard', {}, (m) => {
+      m.approveSeed();
+      m.advance(12);
+      m.override('listOrders', (j: any) => ({
+        ...j,
+        items: j.items.map((i: any) => ({ ...i, orders: i.orders.map((o: any) => ({ ...o, cancelable: o.leaves_qty > 0 })) })),
+      }));
+    });
+    await settled(mock);
+    const row = mock.calls.filter((c) => c.operation === 'listOrders').length;
+    expect(row).toBeGreaterThan(0);
+    expect(btn('guardCancel').disabled).toBe(false);
   });
 
   test('Pause all entries stays usable when the order journal cannot be read (a risk-reducing action)', async () => {

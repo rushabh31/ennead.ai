@@ -1,5 +1,7 @@
-//! Receipt export orders the minute-labelled `traces` by display bar, then seq (determinism:
-//! the research worker and account worker append concurrently, so seq alone is not bar order).
+//! Receipt export orders the minute-labelled `traces` by display bar, then group (pre-trade
+//! research, account side, post-trade research), then seq. Only research rows race against
+//! account rows; each side is seq-ordered within itself (the research graph posts roles
+//! sequentially in a fixed order), so seq is the true order inside a group.
 use chrono::{TimeZone, Utc};
 use domain::enums::{Environment, TapeKind};
 use domain::events::{EventType, TapeDisplay};
@@ -88,8 +90,8 @@ async fn receipt_export_orders_traces_by_bar_then_seq(pool: PgPool) {
     let t = seeded(&pool).await;
     let api = role_pool(&pool, "desk_api").await;
     let (tenant, run, mut w) = open_run(&pool, &t).await;
-    // seq order: bar 15 first (lower seq), then two bar 13 events.
-    for (key, bar) in [("late-15", 15), ("early-13a", 13), ("early-13b", 13)] {
+    // seq order: bar 16 first (lower seq), then two bar 13 events.
+    for (key, bar) in [("late-16", 16), ("early-13a", 13), ("early-13b", 13)] {
         trace::append(&mut w, tenant, tape_event(&t, run, key, bar))
             .await
             .unwrap();
@@ -113,38 +115,55 @@ async fn receipt_export_orders_traces_by_bar_then_seq(pool: PgPool) {
         .iter()
         .map(|e| e["event"].as_str().unwrap())
         .collect();
-    // Bar 15 by pipeline rank, regardless of seq: research, supervisor, then unknown producers.
+    // Bars ascend regardless of seq; within bar 15, research precedes the account side.
     assert_eq!(
         events,
-        ["early-13a", "early-13b", "reviewed", "scale_out", "late-15"]
+        ["early-13a", "early-13b", "reviewed", "scale_out", "late-16"]
     );
 }
 
+/// A real same-bar chain, in seq order: research reviews, the API approves, the gateway fills.
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn receipt_export_orders_same_bar_traces_causally(pool: PgPool) {
-    let t = seeded(&pool).await;
-    let api = role_pool(&pool, "desk_api").await;
-    let (tenant, run, mut w) = open_run(&pool, &t).await;
-    // Append in seq order fill, approval, reviewed: the opposite of the causal chain.
-    for (producer, key) in [
-        ("account.gateway", "fill"),
-        ("api", "approval"),
-        ("research.analyst", "reviewed"),
-    ] {
-        trace::append(&mut w, tenant, tape_event_by(&t, run, producer, key, 15))
-            .await
-            .unwrap();
-    }
-    w.commit().await.unwrap();
-    let mut r = tx::scoped(&api, tenant).await.unwrap();
-    let (_, body) = receipts::export(&mut r, run).await.unwrap().unwrap();
-    let events: Vec<&str> = body["traces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["event"].as_str().unwrap())
-        .collect();
-    assert_eq!(events, ["reviewed", "approval", "fill"]);
+    let got = export_titles(
+        &pool,
+        &[
+            (15, "research.analyst", "reviewed".into()),
+            (15, "api", "approval".into()),
+            (15, "account.gateway", "fill".into()),
+        ],
+    )
+    .await;
+    assert_eq!(got, ["reviewed", "approval", "fill"]);
+}
+
+/// The gateway writes before and after a trigger on one bar; seq decides, not producer name.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn receipt_export_keeps_gateway_rows_either_side_of_a_trigger_in_seq_order(pool: PgPool) {
+    let got = export_titles(
+        &pool,
+        &[
+            (23, "account.gateway", "Entry filled".into()),
+            (23, "account.supervisor", "Stop triggered".into()),
+            (23, "account.gateway", "Position closed".into()),
+        ],
+    )
+    .await;
+    assert_eq!(got, ["Entry filled", "Stop triggered", "Position closed"]);
+}
+
+/// Pre-trade research roles on one bar keep seq order even when their names sort the other way.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn receipt_export_keeps_pre_trade_research_in_seq_order(pool: PgPool) {
+    let got = export_titles(
+        &pool,
+        &[
+            (15, "research.technical_analyst", "Technical read".into()),
+            (15, "research.challenger", "Challenge".into()),
+        ],
+    )
+    .await;
+    assert_eq!(got, ["Technical read", "Challenge"]);
 }
 
 /// Bar 23: the outcome reviewer (a research producer) writes after the trade it reviews, so its
@@ -233,18 +252,24 @@ async fn export_titles(pool: &PgPool, rows: &[(u32, &str, String)]) -> Vec<Strin
 
 async fn assert_fixture_tape(pool: &PgPool, fixture: &str) {
     let tape = expected_tape(fixture);
-    let rows: Vec<(u32, &str, String)> = tape
+    // Worst case across the race: post-trade research lands first, pre-trade research last, and
+    // each group is in its own causal (tape) order.
+    let mut rows: Vec<(u32, &str, String)> = tape
         .iter()
-        .rev()
         .map(|(b, r, t)| (*b, tape_producer(*r, t), t.clone()))
         .collect();
+    rows.sort_by_key(|(_, p, _)| match *p {
+        "research.position_monitor" | "research.outcome_reviewer" => 0,
+        p if p.starts_with("research.") => 2,
+        _ => 1,
+    });
     let got = export_titles(pool, &rows).await;
     let want: Vec<String> = tape.iter().map(|(_, _, t)| t.clone()).collect();
     assert_eq!(got, want, "{fixture}");
 }
 
-/// Every fixture's expected tape, appended in the reverse of its order (the worst seq order),
-/// exports in the tape's order.
+/// Every fixture's expected tape, appended with research rows racing the account rows (each
+/// group in its own order), exports in the tape's order.
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn receipt_export_reproduces_earnings_session_tape(pool: PgPool) {
     assert_fixture_tape(&pool, "earnings-session").await;
@@ -270,8 +295,8 @@ async fn receipt_export_puts_exit_trigger_before_its_fill_on_the_same_bar(pool: 
             "research.outcome_reviewer",
             "Receipt reconciled".to_string(),
         ),
-        (23, "account.gateway", "account.gateway".to_string()),
         (23, "account.supervisor", "account.supervisor".to_string()),
+        (23, "account.gateway", "account.gateway".to_string()),
     ];
     let got = export_titles(&pool, &rows).await;
     assert_eq!(

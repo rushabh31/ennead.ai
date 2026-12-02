@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000ea",
+  "strategy_version_id": "squeeze-breakout@1",
+  "name": "Squeeze breakout",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "squeeze_breakout",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "atr"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "bollinger_period": {
+      "value": "20",
+      "min": "5",
+      "max": "100",
+      "unit": "bars"
+    },
+    "bollinger_k": {
+      "value": "2",
+      "min": "1",
+      "max": "4",
+      "unit": "stdev"
+    },
+    "keltner_ema_period": {
+      "value": "20",
+      "min": "5",
+      "max": "100",
+      "unit": "bars"
+    },
+    "keltner_atr_period": {
+      "value": "10",
+      "min": "2",
+      "max": "50",
+      "unit": "bars"
+    },
+    "keltner_mult": {
+      "value": "1.5",
+      "min": "0.5",
+      "max": "4",
+      "unit": "atr"
+    },
+    "squeeze_lookback_bars": {
+      "value": "3",
+      "min": "1",
+      "max": "20",
+      "unit": "bars"
+    }
+  },
+  "warmup_bars": 21,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "99.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "101.00",
+      "quantity": 250
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_close_lte": "99.40"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 150,
+    "final_target": {
+      "trigger_close_gte": "102.50"
+    }
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-100.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "100.00",
+      "fraction_of_filled": "0.5"
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_offset_bp": "-60.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 120,
+    "final_target": {
+      "trigger_offset_bp": "250.00"
+    },
+    "chandelier": {
+      "atr_period": 14,
+      "atr_mult": "3"
+    }
+  },
+  "notes": "Technical-analysis library version for Market runs only. Unvalidated: not backtested, not paper tested, no calibration artifact, so with the production scoring source (no calibration) it abstains with NO_MODEL_SUPPORT like every Market version. Entry: Bollinger(20, 2) bands were inside Keltner(20, 10, 1.5) channels within the last 3 bars, are now outside, and the close is above the upper band (Carter, Mastering the Trade, 2005). Exits (technical, relative to the average entry): native stop -100.00 bp; a chandelier trail of 3 x ATR(14) below the highest close since entry, starting at -60.00 bp and raised at every bar close, never lowered, that sells the rest on the first close at or below it (LeBeau's chandelier exit), so a pullback after a run-up keeps most of the gain; scale out 0.5 of the shares at +100.00 bp; Target 2 sells the rest at +250.00 bp; time stop 120 minutes after entry; flat before the session close. exit_policy holds reference geometry at an entry of 100.00 only; a Market run resolves relative_exit from its own fills. Never run against real Alpaca.",
+  "signature": "unsigned-local",
+  "content_digest": "sha256:c1f2a54c711c4a7e3e29c5ddfb3ac0589c461d5faa9830e8e9b7f67dc803e06a"
+}

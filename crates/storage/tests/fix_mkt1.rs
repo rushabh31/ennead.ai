@@ -146,7 +146,8 @@ async fn desk(owner: PgPool, start: DateTime<Utc>) -> Desk {
     .unwrap();
     sqlx::query(
         "UPDATE desk.mandate_version SET strategy_version_ids =
-           ARRAY['event-continuation@4','range-breakout@3','trend-following@5']",
+           ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+           policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\",\"MSFT\"]')",
     )
     .execute(&owner)
     .await
@@ -381,9 +382,15 @@ mod trading_fix_mkt1 {
         assert_eq!(p.scale_out.quantity, 1);
         // 1 @ 189.30 resolves the stop to 187.29; the approved 187.36 is kept (never lowered).
         assert_eq!(p.protective_stop.trigger, dec!(187.36));
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         let (stop, qty, _, _) = d.stop().await.expect("a protective stop");
         assert_eq!((stop, qty), (dec!(187.36), 1));
         d.book(&client, "E2", 1, dec!(189.30), at_bar(31, 20))
@@ -570,9 +577,15 @@ mod trading_fix_mkt1 {
         d.book(&client, "E1", 10, dec!(189.30), at_bar(31, 10))
             .await
             .unwrap();
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         let (_, qty, _, tif) = d.stop().await.unwrap();
         assert_eq!((qty, tif.as_str()), (10, "gtc"));
         // The time stop is at minute 42; pretend the position was kept (e.g. time stop refused):
@@ -637,7 +650,8 @@ mod trading_fix_mkt1 {
         d.book(&client, "E1", 4, dec!(189.30), at_bar(31, 10))
             .await
             .unwrap();
-        let supervise = || storage::positions::supervise(&d.worker, tenant, run, None);
+        let supervise =
+            || storage::positions::supervise_wall(&d.worker, tenant, run, None, chrono::Utc::now());
         supervise().await.unwrap();
         assert_eq!(d.stop().await.unwrap().0, dec!(187.36));
         // The venue works the stop; nothing else is waiting to be sent.
@@ -711,15 +725,27 @@ mod trading_fix_mkt1 {
         d.book(&client, "E1", 4, dec!(189.30), at_bar(31, 10))
             .await
             .unwrap();
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         d.book(&client, "E2", 6, dec!(192.00), at_bar(32, 0))
             .await
             .unwrap();
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, run, None)
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            run,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         let (stop, qty, state, _) = d.stop().await.unwrap();
         assert_eq!((stop, qty, state.as_str()), (dec!(188.90), 10, "ready"));
     }

@@ -389,7 +389,16 @@ def propose_plan(c: Call) -> ToolResult:
             content={"approved": g.kind, "next": "call propose_plan again"},
             updates={"gates": {**answered, key: g.affirmative}},
         )
-    decision = c.backend.submit_plan(plan, env)
+    try:
+        decision = c.backend.submit_plan(plan, env)
+    except ApiError as e:
+        if e.status != 422:
+            raise
+        # the terms are Rust's, so the agent cannot repair a refusal: end with the desk's code
+        code = {"POLICY_REJECTED": "POLICY_REJECTED", "TERMS_MISMATCH": "TERMS_INVALID"}.get(
+            e.code, "STALE_SNAPSHOT"
+        )
+        return ToolResult(content={"proposed": False}, terminal=(code, e.message))
     return ToolResult(
         content={"proposed": True, **decision},
         updates={"plan": plan.model_dump(mode="json")},
@@ -454,6 +463,17 @@ def record_lesson(c: Call) -> ToolResult:
     if req.resolve(c.answer) != req.affirmative:
         return ToolResult(content={"saved": False})
     return ToolResult(content={"saved": True, **c.backend.record_lesson(c.args["text"])})
+
+
+def write_review(c: Call) -> ToolResult:
+    """The reviewer's own words become the receipt's research ticket: data, never an instruction.
+    It moves no money and no order; it only fills the review text and ends the reviewer's task."""
+    text = str(c.args["text"]).strip()
+    if not text:
+        return fail("Write a review of at least one word.")
+    return ToolResult(
+        content={"written": True}, updates={"review_ticket": text}, finish={"summary": text}
+    )
 
 
 PLAN_REVISION_SCHEMA = {**PLAN_SCHEMA, "required": [r for r in PLAN_SCHEMA["required"]]}
@@ -570,7 +590,7 @@ TOOLS: dict[str, Tool] = {
             "get_position",
             "Read the open position and the active plan.",
             obj({}),
-            frozenset(["position_monitor"]),
+            frozenset(["position_monitor", "outcome_reviewer"]),
             get_position,
         ),
         Tool(
@@ -593,6 +613,13 @@ TOOLS: dict[str, Tool] = {
             obj({"text": {"type": "string", "maxLength": 400}}),
             frozenset(["outcome_reviewer"]),
             record_lesson,
+        ),
+        Tool(
+            "write_review",
+            "Write the short review of the closed trade. It ends your task.",
+            obj({"text": {"type": "string", "minLength": 1, "maxLength": 600}}),
+            frozenset(["outcome_reviewer"]),
+            write_review,
         ),
     ]
 }
@@ -619,6 +646,10 @@ def run_tool(name: str, call: Call) -> ToolResult:
     except PlanRefused as e:  # includes NotAvailable
         return fail(str(e))
     except ApiError as e:
+        # only a 422 is something the agent can act on. Anything else (a 5xx, a conflict, an
+        # outage) fails the job so it is retried: it must never read as "nothing to trade".
+        if e.status != 422:
+            raise
         return fail(f"The desk API refused this ({e.status} {e.code}): {e.message}")
     except Abstain as e:
         return fail(f"The desk cannot continue ({e.reason_code}): {e.message}")

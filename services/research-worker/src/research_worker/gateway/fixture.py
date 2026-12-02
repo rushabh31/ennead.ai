@@ -57,11 +57,13 @@ class FixtureAdapter:
         if not fixture:
             # A Market run has no fixture session: there is nothing to replay, so no call is
             # made (and nothing is reserved) rather than failing on a missing file.
-            raise ProviderError("outage", "the fixture provider has no recording for a Market run")
+            raise ProviderError(
+                "outage", "the fixture provider has no recording for a Market run", billed=False
+            )
         for entry in load_session(self.fixtures_dir, fixture).get("roles", []):
             if entry["key"] == role:
                 return entry
-        raise ProviderError("outage", f"fixture {fixture} has no role {role}")
+        raise ProviderError("outage", f"fixture {fixture} has no role {role}", billed=False)
 
     def discover_models(self) -> list[str]:
         return ["fixture"]
@@ -88,7 +90,7 @@ class FixtureAdapter:
         fault = fault_for(self.faults, request.role)
         first = request.sequence == 1
         if fault == "outage":
-            raise ProviderError("outage", "injected outage")
+            raise ProviderError("outage", "injected outage", billed=False)
         if fault == "timeout_always" or (fault == "timeout" and first):
             raise ProviderTimeout("injected timeout")
         if fault == "timeout_unbilled" and first:

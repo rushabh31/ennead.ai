@@ -56,6 +56,18 @@ async fn withdraw_if_expired(
     if environment != domain::enums::Environment::Live {
         return;
     }
+    // User decision D3: an exits-only worker (no DESK_LIVE_TRADING) cancels every working live
+    // entry, whatever the live authority says.
+    if !ctx.cfg.live_trading && ctx.cfg.gateway == domain::enums::GatewayKind::AlpacaLive {
+        match storage::live_access::withdraw_entries_exits_only(&ctx.pool, tenant, account).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(account = %account, n, "exits-only: live entries withdrawn"),
+            Err(e) => {
+                tracing::warn!(account = %account, error = %e, "exits-only withdrawal failed")
+            }
+        }
+        return;
+    }
     match storage::live_access::withdraw_expired_entries(&ctx.pool, tenant, account, now).await {
         Ok(0) => {}
         Ok(n) => {
@@ -94,8 +106,17 @@ async fn rounds_from(
                 .await?
             }
             None => {
-                storage::positions::supervise_fenced(&ctx.pool, tenant, run.run_id, close_of, epoch)
-                    .await?
+                // The wall time lets storage measure how long shares have sat uncovered at a
+                // real venue (a fixture run's own clock is simulated time); the simulator ignores it.
+                storage::positions::supervise_fenced_at(
+                    &ctx.pool,
+                    tenant,
+                    run.run_id,
+                    close_of,
+                    epoch,
+                    ctx.clock.now(),
+                )
+                .await?
             }
         };
         let sent = dispatch::drain(ctx, tenant, run.account_id).await?;
@@ -150,6 +171,7 @@ mod tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter: Arc::new(adapter),

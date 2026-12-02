@@ -49,10 +49,17 @@ fn market_runs_never_see_fixture_versions() {
     assert_eq!(
         ids(&market),
         [
+            "ema-crossover@1",
             "event-continuation@4",
             "event-continuation@6",
+            "macd-adx-trend@1",
+            "opening-range-breakout@1",
             "range-breakout@3",
-            "trend-following@5"
+            "rsi-bollinger-reversion@1",
+            "squeeze-breakout@1",
+            "trend-following@5",
+            "vwap-reversion@1",
+            "zscore-reversion@1"
         ]
     );
     for m in &market {
@@ -60,8 +67,19 @@ fn market_runs_never_see_fixture_versions() {
         assert_eq!(m.status, "draft", "{}", m.strategy_version_id);
         assert!(m.relative_exit.is_some(), "{}", m.strategy_version_id);
         let notes = m.notes.as_deref().unwrap_or_default();
+        // Fixture-derived versions cite the 50.03 anchor; the technical-analysis library
+        // (chandelier exits) has its own reference geometry at 100.00.
+        let anchor = if m
+            .relative_exit
+            .as_ref()
+            .is_some_and(|r| r.chandelier.is_some())
+        {
+            "100.00"
+        } else {
+            "50.03"
+        };
         assert!(
-            notes.contains("50.03") && notes.to_lowercase().contains("unvalidated"),
+            notes.contains(anchor) && notes.to_lowercase().contains("unvalidated"),
             "{notes}"
         );
     }
@@ -180,10 +198,17 @@ fn approved_lists_filter_by_run_source() {
     assert_eq!(
         approved_for(&all, RunSource::Market),
         [
+            "ema-crossover@1",
             "event-continuation@4",
             "event-continuation@6",
+            "macd-adx-trend@1",
+            "opening-range-breakout@1",
             "range-breakout@3",
-            "trend-following@5"
+            "rsi-bollinger-reversion@1",
+            "squeeze-breakout@1",
+            "trend-following@5",
+            "vwap-reversion@1",
+            "zscore-reversion@1"
         ]
     );
 }

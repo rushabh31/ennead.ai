@@ -48,6 +48,12 @@ export function openDialog(title: string, body: ReactNode, opts: DialogOptions =
   }
 }
 
+/** Replaces the title of the open dialog (a body that learns more after it loads, such as the account-wide flatten plan). */
+export function setDialogTitle(title: string): void {
+  const heading = document.querySelector('#dialogTitle');
+  if (heading) heading.textContent = title;
+}
+
 export function closeDialog(): void {
   const dialog = element();
   if (dialog?.open) {

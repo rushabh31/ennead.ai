@@ -177,12 +177,19 @@ export function book(w: World): Record<string, Handler> {
       };
       apply(m, body);
       w.mandates.push(m);
+      // desk-api (crates/storage mandates.rs `create`): "<name> · Mandate created by <actor>"
+      w.log('Risk', `${m.name} · Mandate created by ${w.actor()}`);
       return mandateView(m);
     },
     patchMandate: (p, body, headers) => {
       const m = revise(w.mandate(p.mandateId!), headers);
       const { reason: _reason, ...input } = body;
+      const terms = () => JSON.stringify([m.name, m.capital, m.loss, m.stress, m.dayLoss, m.budget, m.strategy, m.authority]);
+      const before = terms();
       apply(m, { ...mandateView(m), ...input });
+      // desk-api (crates/storage mandates.rs `patch`): an edit that changes the terms writes "<name> · Mandate edited by
+      // <actor>"; one that changes nothing writes no row. The authority is one of the terms (the Desk's authority toggle).
+      if (terms() !== before) w.log('Risk', `${m.name} · Mandate edited by ${w.actor()}`);
       // an edited mandate pins the current version of its strategy (A §4.1: adoption only through an edit)
       Object.assign(m, { revision: m.revision + 1, status: 'draft', versions: undefined });
       return mandateView(m);
@@ -254,7 +261,7 @@ export function book(w: World): Record<string, Handler> {
     },
     getTradeReceipt: (p) => {
       const r = w.runs.find((x) => x.uuid === p.tradeId && x.status === 'Closed');
-      if (!r) throw new Failure(404, 'NOT_FOUND', 'Trade not found.');
+      if (!r || (p.environment && p.environment !== r.env)) throw new Failure(404, 'NOT_FOUND', 'Trade not found.');
       return receipt(r);
     },
     getPerformance: (p) => performance(w.envOfAccount(p.accountId!)),

@@ -625,34 +625,146 @@ export const deskQueueCount = (page: Page) => page.locator('#main .qhead .eyebro
  * whose head names the Room's current run and must not be mistaken for the item).
  */
 export const deskQueueItem = (page: Page) => page.locator('#main .deskq > div').first();
-/** Moves through the queue until the item titled `title` (and, when given, containing `text`) is shown. */
-export async function findDeskItem(page: Page, title: string, text?: string): Promise<void> {
-  await expect(deskQueueCount(page)).toHaveText(/^Needs you · \d+ of \d+$/);
-  // textContent, not innerText: the eyebrow is upper-cased by CSS, and innerText follows the CSS
-  const total = Number(((await deskQueueCount(page).textContent()) ?? '').match(/of (\d+)/)?.[1] ?? '0');
-  const prev = page.getByRole('button', { name: 'Previous item' });
-  while ((await prev.count()) && (await prev.isEnabled())) await prev.click();
-  for (let i = 0; i < total; i++) {
-    const here =
-      ((await deskQueueTitle(page).textContent()) ?? '').trim() === title && (!text || ((await deskQueueItem(page).textContent()) ?? '').includes(text));
-    if (here) return;
-    if (i < total - 1) await page.getByRole('button', { name: 'Next item' }).click();
-  }
-  throw new Error(`no Desk queue item "${title}"${text ? ' with "' + text + '"' : ''} among ${total}`);
+/** What the Desk queue SHOWS at one instant: the count line and the item, as rendered (innerText), read in one go. */
+export interface DeskQueueShot {
+  /** the count line as shown, spaces collapsed (CSS upper-cases it: "NEEDS YOU · 1 OF 2") */
+  count: string;
+  index: number;
+  total: number;
+  title: string;
+  /** the visible text of the queue column's first box (header and item), spaces collapsed */
+  text: string;
 }
 
-/** The text of every item in the Desk queue, walked from the first (empty when nothing needs you). */
-export async function deskQueueTexts(page: Page): Promise<string[]> {
-  if (!(await deskQueueCount(page).count())) return [];
-  const total = Number(((await deskQueueCount(page).textContent()) ?? '').match(/of (\d+)/)?.[1] ?? '0');
-  const prev = page.getByRole('button', { name: 'Previous item' });
-  while ((await prev.count()) && (await prev.isEnabled())) await prev.click();
-  const out: string[] = [];
-  for (let i = 0; i < total; i++) {
-    out.push((await deskQueueItem(page).textContent()) ?? '');
-    if (i < total - 1) await page.getByRole('button', { name: 'Next item' }).click();
+/**
+ * One atomic read of the shown queue item, or null when no item is shown (all clear, loading, a notice). innerText,
+ * not textContent: only what is rendered counts, so text that is in the DOM but hidden is never taken for an item.
+ */
+export const deskQueueShot = (page: Page): Promise<DeskQueueShot | null> =>
+  page.evaluate(() => {
+    const flat = (x: string | undefined | null) => (x ?? '').replace(/\s+/g, ' ').trim();
+    const box = document.querySelector<HTMLElement>('#main .deskq > div');
+    const eyebrow = box?.querySelector<HTMLElement>('.qhead .eyebrow');
+    if (!box || !eyebrow || !eyebrow.getClientRects().length) return null;
+    const count = flat(eyebrow.innerText);
+    const m = /(\d+) of (\d+)/i.exec(count);
+    if (!m) return null;
+    return { count, index: Number(m[1]), total: Number(m[2]), title: flat(box.querySelector<HTMLElement>('.qhead h1')?.innerText), text: flat(box.innerText) };
+  });
+
+const shotLine = (s: DeskQueueShot) => `[${s.count}] ${s.title}: ${s.text.slice(0, 200)}`;
+
+/** Presses Previous / Next item and waits for the count line to show `want` of the same `total`; null when the queue changed under it. */
+async function deskQueueStep(page: Page, name: 'Previous item' | 'Next item', want: number, total: number): Promise<DeskQueueShot | null> {
+  try {
+    // a short limit: a button that a re-render disabled or removed must not hold the walk for the whole test
+    await page.locator('#main .qhead').getByRole('button', { name }).click({ timeout: 2_000 });
+  } catch {
+    return null;
   }
-  return out;
+  const until = Date.now() + 3_000;
+  for (;;) {
+    const s = await deskQueueShot(page);
+    if (!s || s.total !== total) return null;
+    if (s.index === want) return s;
+    if (Date.now() > until) return null;
+    await page.waitForTimeout(50);
+  }
+}
+
+/**
+ * Walks the queue from its first item and returns what each item showed; `stop` ends the walk on the item it accepts
+ * (which stays shown). The queue is live: when it changes between two presses (an item answered, resumed or added, so
+ * the total moves or a nav button goes) the walk starts again, a few times, then says what it last saw.
+ */
+async function walkDeskQueue(page: Page, stop?: (s: DeskQueueShot) => boolean): Promise<{ seen: DeskQueueShot[]; found: boolean }> {
+  let last: DeskQueueShot[] = [];
+  walk: for (let attempt = 0; attempt < 6; attempt++) {
+    let s = await deskQueueShot(page);
+    if (!s) return { seen: [], found: false };
+    const total = s.total;
+    while (s.index > 1) {
+      const moved = await deskQueueStep(page, 'Previous item', s.index - 1, total);
+      if (!moved) continue walk;
+      s = moved;
+    }
+    const seen = [s];
+    last = seen;
+    if (stop?.(s)) return { seen, found: true };
+    while (s.index < total) {
+      const moved = await deskQueueStep(page, 'Next item', s.index + 1, total);
+      if (!moved) continue walk;
+      s = moved;
+      seen.push(s);
+      if (stop?.(s)) return { seen, found: true };
+    }
+    // the queue as it stood at the end is the queue that was walked
+    const end = await deskQueueShot(page);
+    if ((end?.total ?? 0) !== total) continue;
+    return { seen, found: false };
+  }
+  throw new Error(`the Desk queue kept changing while it was read; last walk saw ${JSON.stringify(last.map(shotLine))}`);
+}
+
+/**
+ * Moves through the queue until the item titled `title` (and, when given, showing `text`) is shown. The queue fills
+ * from several reads, so a walk that does not find it is repeated for a few seconds; the failure lists what was shown.
+ */
+export async function findDeskItem(page: Page, title: string, text?: string): Promise<void> {
+  // textContent, not innerText: the eyebrow is upper-cased by CSS, and innerText follows the CSS
+  await expect(deskQueueCount(page)).toHaveText(/^Needs you · \d+ of \d+$/);
+  const until = Date.now() + 10_000;
+  let seen: DeskQueueShot[] = [];
+  let error = '';
+  for (;;) {
+    try {
+      const walked = await walkDeskQueue(page, (s) => s.title === title && (!text || s.text.includes(text)));
+      if (walked.found) return;
+      seen = walked.seen;
+      error = '';
+    } catch (e) {
+      error = String(e);
+    }
+    if (Date.now() > until) break;
+    await page.waitForTimeout(500);
+  }
+  throw new Error(
+    `no Desk queue item "${title}"${text ? ' showing "' + text + '"' : ''}; the queue showed ${JSON.stringify(seen.map(shotLine))}${error ? '; last read failed: ' + error : ''}`,
+  );
+}
+
+/** The visible text of every item in the Desk queue, walked from the first (empty when nothing needs you). */
+export async function deskQueueTexts(page: Page): Promise<string[]> {
+  return (await walkDeskQueue(page)).seen.map((s) => s.text);
+}
+
+/**
+ * Waits until no shown queue item contains `text` and returns the queue as last read. A read that fails is tried
+ * again, and the failure says what the queue showed and the last read error, so a stale item and a helper error
+ * cannot be told apart only by a time-out.
+ */
+export async function expectNoDeskItem(page: Page, text: string, timeout = 20_000): Promise<string[]> {
+  const until = Date.now() + timeout;
+  let seen: string[] = [];
+  let error = '';
+  let reads = 0;
+  for (;;) {
+    try {
+      seen = await deskQueueTexts(page);
+      reads++;
+      error = '';
+      if (!seen.some((x) => x.includes(text))) return seen;
+    } catch (e) {
+      error = String(e);
+    }
+    if (Date.now() > until) break;
+    await page.waitForTimeout(500);
+  }
+  throw new Error(
+    `the Desk queue still shows an item with "${text}" after ${timeout} ms (${reads} complete reads). ` +
+      `Shown as last read: ${JSON.stringify(seen.map((x) => x.slice(0, 200)))}` +
+      (error ? `; last read failed: ${error}` : ''),
+  );
 }
 
 /**

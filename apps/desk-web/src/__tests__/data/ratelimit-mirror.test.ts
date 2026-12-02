@@ -28,6 +28,17 @@ describe('mock rate limit mirrors desk-api', () => {
     expect(reducesRisk('POST', '/v1/decisions/d/approve')).toBe(false);
   });
 
+  it('charges a mandate resume against the write budget; a pause stays exempt', () => {
+    expect(reducesRisk('POST', '/v1/mandates/m/pause', { paused: true })).toBe(true);
+    expect(reducesRisk('POST', '/v1/mandates/m/pause')).toBe(true);
+    expect(reducesRisk('POST', '/v1/mandates/m/pause', { paused: false })).toBe(false);
+    const limiter = createLimiter(() => 0);
+    for (let i = 0; i < WRITES_PER_MINUTE; i++) expect(limiter.check('POST', '/v1/mandates/m/pause', { paused: false })).toBe(0);
+    expect(limiter.check('POST', '/v1/mandates/m/pause', { paused: false })).toBeGreaterThan(0);
+    expect(limiter.check('POST', '/v1/mandates/m/pause', { paused: true })).toBe(0);
+    expect(rust).toContain('pub fn charge_write');
+  });
+
   it('reads cannot use up the writes budget, and every refusal says when to come back', () => {
     let now = 0;
     const limiter = createLimiter(() => now);

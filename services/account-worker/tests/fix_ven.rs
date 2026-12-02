@@ -38,6 +38,7 @@ fn config(state: &Path, faults: SimFaults) -> WorkerConfig {
         reconcile_interval: Duration::from_secs(30),
         sim_faults: faults,
         decision_deadline: Duration::from_secs(345),
+        live_trading: false,
     }
 }
 
@@ -253,13 +254,25 @@ async fn a_shared_execution_is_booked_only_in_the_bound_tenant(owner: PgPool) {
     .fetch_all(&a.owner)
     .await
     .unwrap();
+    // W10-2: this venue's account cannot be read (`OneFill::read_account`), so nothing was
+    // compared: the sweep failed and holds `venue:sweep_failed` (critical) in the bound tenant
+    // too, next to the breaks of the foreign execution.
     assert_eq!(
         breaks,
         vec![
             (a.tenant().as_uuid(), "critical".into()),
+            (a.tenant().as_uuid(), "critical".into()),
             (a.tenant().as_uuid(), "warning".into()),
         ]
     );
+    let sweep: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM desk.reconciliation_break
+          WHERE status = 'open' AND details->>'ref' = 'venue:sweep_failed'",
+    )
+    .fetch_one(&a.owner)
+    .await
+    .unwrap();
+    assert_eq!(sweep, 1);
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]

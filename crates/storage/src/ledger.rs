@@ -4,7 +4,7 @@ use crate::StorageError;
 use ::ledger::{ExecutionFact, JournalEntry, JournalKind, LotMatchFact, LotView, NewLot};
 use chrono::{DateTime, Utc};
 use domain::enums::Environment;
-use domain::ids::{AccountId, MandateId, TenantId};
+use domain::ids::{AccountId, MandateId, RunId, TenantId};
 use execution::Side;
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -61,14 +61,39 @@ pub async fn open_lots_fifo(
     mandate: MandateId,
     instrument: &str,
 ) -> Result<Vec<LotView>, StorageError> {
+    open_lots_for(tx, account, mandate, instrument, None).await
+}
+
+/// The open lots a sell of `run` closes, in order: the run's own lots first (the lot is its
+/// run's when the run booked the entry fill that opened it), then the rest of the mandate's
+/// lots, each group oldest first. Without a run, the mandate's lots oldest first. Two runs of one
+/// mandate that hold the same instrument therefore never close each other's lots.
+pub async fn open_lots_for(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    mandate: MandateId,
+    instrument: &str,
+    run: Option<RunId>,
+) -> Result<Vec<LotView>, StorageError> {
     let rows: Vec<(Uuid, String, DateTime<Utc>, i64, Decimal)> = sqlx::query_as(
-        "SELECT lot_id, open_execution_id, opened_at, quantity_open, unit_cost_usd FROM desk.lot
-          WHERE account_id = $1 AND mandate_id = $2 AND instrument_id = $3 AND quantity_open > 0
-          ORDER BY opened_at, open_execution_id FOR UPDATE",
+        "SELECT l.lot_id, l.open_execution_id, l.opened_at, l.quantity_open, l.unit_cost_usd
+           FROM desk.lot l
+          WHERE l.account_id = $1 AND l.mandate_id = $2 AND l.instrument_id = $3
+            AND l.quantity_open > 0
+          ORDER BY CASE WHEN $4::uuid IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM desk.journal_transaction j
+                      WHERE j.tenant_id = l.tenant_id AND j.account_id = l.account_id
+                        AND j.kind = 'entry_fill' AND j.run_id = $4
+                        AND j.source_key IN ('exec:' || l.open_execution_id,
+                                             'exec:' || l.open_execution_id || '@' || l.account_id))
+                   THEN 0 ELSE 1 END,
+                   l.opened_at, l.open_execution_id
+          FOR UPDATE OF l",
     )
     .bind(account.as_uuid())
     .bind(mandate.as_uuid())
     .bind(instrument)
+    .bind(run.map(|r| r.as_uuid()))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -236,7 +261,14 @@ pub async fn post_execution(
             (Some(lot_id), Decimal::ZERO)
         }
         Side::Sell => {
-            let lots = open_lots_fifo(tx, account, fact.mandate_id, &fact.instrument_id).await?;
+            let lots = open_lots_for(
+                tx,
+                account,
+                fact.mandate_id,
+                &fact.instrument_id,
+                fact.run_id,
+            )
+            .await?;
             let (journal, matches) = ::ledger::exit_fill(fact, &lots)
                 .map_err(|e| StorageError::Conflict(e.to_string()))?;
             if !insert_journal(tx, tenant, account, env, &keyed(journal)).await? {

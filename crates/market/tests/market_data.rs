@@ -240,13 +240,22 @@ fn only_venue_symbols_can_be_listed() {
         u.check("TSLA"),
         Err(UniverseError::NotAllowed("TSLA".into()))
     );
-    let too_many: Vec<String> = (0..201)
-        .map(|i| {
-            let b = i as u8;
-            String::from_utf8(vec![b'A' + b / 26 % 26, b'A' + b % 26, b'Q']).unwrap()
-        })
-        .collect();
-    assert_eq!(Universe::new(too_many), Err(UniverseError::TooLarge));
+    // R-E 5: the data API refuses more than 100 symbols per request and ingest does not chunk,
+    // so a universe holds at most 100: 100 is accepted, 101 is refused with a clear message.
+    let symbols = |n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let b = i as u8;
+                String::from_utf8(vec![b'A' + b / 26 % 26, b'A' + b % 26, b'Q']).unwrap()
+            })
+            .collect()
+    };
+    assert_eq!(Universe::new(symbols(100)).unwrap().symbols().len(), 100);
+    assert_eq!(Universe::new(symbols(101)), Err(UniverseError::TooLarge));
+    assert_eq!(
+        UniverseError::TooLarge.to_string(),
+        "a market universe holds at most 100 symbols (the data feed accepts 100 per request)"
+    );
 }
 
 // ---------- news ----------

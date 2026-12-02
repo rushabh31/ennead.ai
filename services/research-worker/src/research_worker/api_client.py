@@ -264,5 +264,21 @@ class InternalApi:
         body = {"research_ticket": research_ticket}
         return self._call("POST", f"/runs/{run_id}/review", tenant_id, body)
 
+    def request_run_exit(
+        self, tenant_id: UUID, run_id: UUID, quantity: int, reason: str
+    ) -> dict[str, Any]:
+        """The position monitor asks the desk to sell shares of the run's open position."""
+        body = {"quantity": quantity, "reason": reason}
+        return self._call("POST", f"/runs/{run_id}/exit", tenant_id, body)
+
+    def ask_team_question(
+        self, tenant_id: UUID, run_id: UUID, question: dict[str, Any]
+    ) -> dict[str, Any]:
+        keys = ("question_id", "kind", "question", "options", "default", "deadline_s")
+        body = {k: question[k] for k in keys}
+        if question.get("plan_digest") is not None:
+            body["plan_digest"] = question["plan_digest"]
+        return self._call("POST", f"/runs/{run_id}/questions", tenant_id, body)
+
     def heartbeat(self, worker_id: str, provider: str) -> None:
         self._call("POST", "/heartbeat", body={"worker_id": worker_id, "provider": provider})

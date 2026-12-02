@@ -95,6 +95,7 @@ fn order(client: &str, id: &str, status: &str, qty: i64) -> BrokerOrder {
         filled_qty: 0,
         stop_price: None,
         limit_price: None,
+        symbol: None,
     }
 }
 

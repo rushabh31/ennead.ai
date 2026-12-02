@@ -215,7 +215,8 @@ async fn paper_desk(owner: PgPool) -> World {
         "UPDATE desk.account SET created_at = '2026-11-01T00:00:00Z'",
         "UPDATE desk.mandate_version SET strategy_version_ids =
            ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
-           policy = jsonb_set(policy, '{trading_window}', '{\"start_et\":\"00:00\",\"end_et\":\"23:59\"}')",
+           policy = jsonb_set(jsonb_set(policy, '{trading_window}',
+             '{\"start_et\":\"00:00\",\"end_et\":\"23:59\"}'), '{allowed_symbols}', '[\"AAPL\"]')",
     ] {
         sqlx::query(sql).execute(&w.owner).await.unwrap();
     }
@@ -403,6 +404,7 @@ async fn market_paper_proof(owner: PgPool) {
             reconcile_interval: Duration::from_secs(3600),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: false,
         },
         shutdown.clone(),
     ));
@@ -438,36 +440,74 @@ async fn market_paper_proof(owner: PgPool) {
     assert!(venue.push.receiver_count() > 0, "stream subscribed");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Partial fill: the protective stop is placed at once, at the resolved price.
+    // Partial fill. On a real venue every sell is frozen while the run's entry still works (the
+    // venue refuses a stop as a `wash_trade` against the working buy), so no stop leaves yet.
     let entry = client_of(&w, "entry", 10).await;
     fill(&venue, &entry, 4, "189.30");
     eventually(&w, "first fill", "SELECT count(*) FROM desk.execution", 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stop_posts = || -> Vec<Value> {
+        venue
+            .venue
+            .lock()
+            .unwrap()
+            .posts
+            .iter()
+            .filter(|p| p["symbol"] == "AAPL" && p["type"] == "stop")
+            .cloned()
+            .collect()
+    };
+    assert!(
+        stop_posts().is_empty(),
+        "no stop while the entry is still working: {:?}",
+        stop_posts()
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM desk.order_intent
+              WHERE kind = 'protective' AND state IN ('submitting','acknowledged','partially_filled')"
+        )
+        .await,
+        0,
+        "no protective order was sent while the entry works"
+    );
+
+    // Entry complete: the stop is sent for the full held quantity, at the resolved price.
+    fill(&venue, &entry, 6, "189.37");
+    eventually(&w, "second fill", "SELECT count(*) FROM desk.execution", 2).await;
     eventually(
         &w,
-        "protective stop for 4 at 187.36",
+        "protective stop for 10 at 187.36",
         "SELECT count(*) FROM desk.order_intent
-          WHERE kind = 'protective' AND stop_usd = 187.36 AND quantity = 4
+          WHERE kind = 'protective' AND stop_usd = 187.36 AND quantity = 10
             AND state = 'acknowledged'",
         1,
     )
     .await;
-    let stop_post = {
-        let v = venue.venue.lock().unwrap();
-        v.posts
-            .iter()
-            .find(|p| p["symbol"] == "AAPL" && p["type"] == "stop")
-            .cloned()
-            .expect("a stop POST")
-    };
+    let stop_post = stop_posts().first().cloned().expect("a stop POST");
     assert_eq!(
         money(&stop_post["stop_price"]),
         Some(dec!(187.36)),
         "{stop_post}"
     );
-
-    // Entry complete: the stop covers the whole position.
-    fill(&venue, &entry, 6, "189.37");
-    eventually(&w, "second fill", "SELECT count(*) FROM desk.execution", 2).await;
+    // The entry completed before any stop left, so the venue holds exactly one working stop and
+    // it covers all 10 shares. (The stop may first go out at the quantity it was planned with and
+    // be replaced up to 10 at once: what counts is the stop the venue works.)
+    let working: Vec<Value> = venue
+        .venue
+        .lock()
+        .unwrap()
+        .orders
+        .iter()
+        .filter(|o| o["type"] == "stop" && o["status"] == "new")
+        .cloned()
+        .collect();
+    assert_eq!(working.len(), 1, "{working:?}");
+    assert_eq!(
+        (working[0]["qty"].clone(), money(&working[0]["stop_price"])),
+        (json!("10"), Some(dec!(187.36))),
+        "{working:?}"
+    );
     eventually(
         &w,
         "10 shares protected",
@@ -607,6 +647,7 @@ fn worker_config(
         reconcile_interval: Duration::from_secs(3600),
         sim_faults: sim::SimFaults::default(),
         decision_deadline: Duration::from_secs(345),
+        live_trading: gateway == GatewayKind::AlpacaLive,
     }
 }
 
@@ -943,13 +984,19 @@ async fn market_live_proof(owner: PgPool) {
     fill(&live_venue, &entry, 2, "189.37");
     eventually(
         &w,
-        "protective stop at the live host",
-        "SELECT count(*) FROM desk.order_intent
-          WHERE kind = 'protective' AND environment = 'live' AND stop_usd = 187.36
-            AND state = 'acknowledged'",
+        "live partial fill booked",
+        "SELECT count(*) FROM desk.execution WHERE environment = 'live'",
         1,
     )
     .await;
+    // The entry still works at the live host, which refuses a sell against it as a wash trade:
+    // no stop leaves until the entry is complete.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        live_posts().iter().all(|p| p["type"] != "stop"),
+        "no stop while the live entry works: {:?}",
+        live_posts()
+    );
 
     // Revoke: a new entry is refused LIVE_DISABLED ...
     live_access::revoke(&api, tenant, user, "proof: revoke", true, Utc::now())
@@ -967,6 +1014,15 @@ async fn market_live_proof(owner: PgPool) {
         "5 live shares protected after revoke",
         "SELECT count(*) FROM desk.position_episode
           WHERE environment = 'live' AND held_qty = 5 AND confirmed_protective_qty = 5",
+        1,
+    )
+    .await;
+    eventually(
+        &w,
+        "protective stop for 5 at the live host",
+        "SELECT count(*) FROM desk.order_intent
+          WHERE kind = 'protective' AND environment = 'live' AND stop_usd = 187.36
+            AND quantity = 5 AND state = 'acknowledged'",
         1,
     )
     .await;

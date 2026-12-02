@@ -9,12 +9,12 @@
  * With no props the chart follows the shared range of the Agent Room UI state (`useUi().range`), like the mock's
  * global `range`. The book is the current one (`useStore().accountId`).
  */
+import { useStore } from '../../state/store';
 import { Fragment, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { EquityRange } from '../../api/client';
 import { setUi, useUi } from '../../room/uiState';
 import { moneyStr, smoney } from '../../ui/format';
 import { Empty, Notice } from '../../ui/primitives';
-import { useBook } from '../../theme/book';
 import { dateLabel, equityAxis, isNeg, unsigned, useEquity } from './data';
 
 export interface EquityChartProps {
@@ -30,7 +30,7 @@ const L = (x: number) => (x / 630) * 100 + '%';
 const T = (y: number) => (y / 190) * 100 + '%';
 
 function Inner({ range, onRangeChange }: { range: EquityRange; onRangeChange: (r: EquityRange) => void }) {
-  const { env } = useBook();
+  const { mode: env } = useStore();
   const base = useEquity(range, 0);
   const data = base.data;
   const [sel, setSel] = useState<number | null>(null);

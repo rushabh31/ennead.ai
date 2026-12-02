@@ -1,6 +1,7 @@
 /**
  * Structural parity: reference (seeded) vs subject (the app, or the reference again with PARITY_SUBJECT=ref, driven by UI).
- * One test per [route][theme][env][width]; env `live` is the locked live book. Three soft checks per cell:
+ * One test per [route][theme][env][width]; env `live` is the locked live book. The Desk's autonomous panel adds
+ * [desk][theme][paper][width][auto-<state>] (driver.ts `DESK_STATES`). Three soft checks per cell:
  *   dom    normalized skeleton of #nav, .top, #main, #quicknav      (e2e/normalize.ts documents the volatile allowlist)
  *   boxes  computed boxes of the landmarks, 3 px / 1 %
  *   pixels screenshot ratio of differing pixels <= PARITY_SHOT_RATIO (default 0.002); images saved under results/structure
@@ -9,10 +10,13 @@
 import { expect, test } from '@playwright/test';
 import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { applyOpsToPage, applyRefPageText, applyUnscoredToPage, captureBoxes, captureRoots, openView } from './driver';
+import {
+  DESK_STATES, DESK_STATE_RUN, applyOpsToPage, applyRefPageText, applyUnscoredToPage, captureBoxes, captureRoots, firstPaperRun, openView,
+  type DeskState,
+} from './driver';
 import { applyDeviations } from './deviate';
 import { DEVIATIONS } from './deviations';
-import { ENVS, RESULTS, ROUTES, SUBJECT, THEMES, WIDTHS, heightFor } from './env';
+import { ENVS, RESULTS, ROUTES, SUBJECT, THEMES, WIDTHS, heightFor, type Env, type Route, type Theme } from './env';
 import { REF_PAGE_TEXT, compareBoxes, firstDiff, maskUnscoredNotes, maskUnscoredScores, normalizeRoots, pixelRatio } from './normalize';
 import { decodePng } from './png';
 
@@ -21,21 +25,29 @@ const STRICT_MONEY = process.env.PARITY_STRICT_MONEY === '1';
 const OUT = resolve(RESULTS, 'structure');
 const HIDE_TOAST = '#toast, #announce { visibility: hidden !important; }';
 
-for (const route of ROUTES)
-  for (const theme of THEMES)
-    for (const env of ENVS)
-      for (const width of WIDTHS) {
-        const name = `[${route}][${theme}][${env}][${width}]`;
+/**
+ * One cell. `desk` is a state of the Desk's autonomous panel (driver.ts `DESK_STATES`): both pages are then seeded with
+ * that state on a paused clock, and the cell first asserts that both are in it and show the panel, so a cell cannot pass
+ * by comparing two queues.
+ */
+function cell(name: string, route: Route, theme: Theme, env: Env, width: number, desk?: DeskState): void {
         test(name, async ({ browser }, info) => {
           const opts = { viewport: { width, height: heightFor(width) }, locale: 'en-US', timezoneId: 'America/New_York' };
           const [rc, ac] = [await browser.newContext(opts), await browser.newContext(opts)];
           try {
             const [ref, app] = [await rc.newPage(), await ac.newPage()];
-            const view = { theme, env };
+            const view = { theme, env, ...(desk ? { desk } : {}) };
             await Promise.all([
               openView(ref, { target: 'ref', route, view, seed: true, clock: 'fixed' }),
               openView(app, { target: 'app', route, view, seed: false, clock: 'fixed' }),
             ]);
+            if (desk) {
+              const want = DESK_STATE_RUN[desk];
+              for (const [page, target] of [[ref, 'ref'], [app, 'app']] as const) {
+                expect(await firstPaperRun(page, target), `${target}: the run of the '${desk}' state`).toMatchObject(want);
+                await expect(page.locator('#main .deskq section.card.clear'), `${target}: the autonomous panel`).toHaveCount(1);
+              }
+            }
 
             const norm = { strictMoney: STRICT_MONEY };
             // Deviations (e2e/deviations.ts) are changes to the REFERENCE only; the harness self-check ignores them.
@@ -84,4 +96,14 @@ for (const route of ROUTES)
             await ac.close();
           }
         });
-      }
+}
+
+for (const route of ROUTES)
+  for (const theme of THEMES)
+    for (const env of ENVS)
+      for (const width of WIDTHS) cell(`[${route}][${theme}][${env}][${width}]`, route, theme, env, width);
+
+// The Desk's autonomous panel (Ennead_10 `autoPanel`), paper book: every state the reference shows from its own state.
+for (const desk of DESK_STATES)
+  for (const theme of THEMES)
+    for (const width of WIDTHS) cell(`[desk][${theme}][paper][${width}][auto-${desk}]`, 'desk', theme, 'paper', width, desk);

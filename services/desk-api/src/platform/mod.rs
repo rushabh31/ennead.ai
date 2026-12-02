@@ -12,9 +12,9 @@ use storage::mandates::{MandateDto, PreviewDto};
 use strategy::StrategyManifestLite;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod attention;
+#[cfg(test)]
+mod tests;
 
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 200;

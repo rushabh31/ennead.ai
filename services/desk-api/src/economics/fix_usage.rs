@@ -111,7 +111,8 @@ async fn economics_reconcile_settles_a_pending_attempt_and_revises_the_receipt(p
     assert_eq!(
         list,
         json!({"items": [{"attempt_id": id, "run_id": RUN, "provider_type": "openai",
-                          "provider_request_id": "req-1", "reserved_usd": "0.12"}]})
+                          "provider_request_id": "req-1", "reserved_usd": "0.12",
+                          "requested_at": "2026-11-20T15:02:00Z"}]})
     );
 
     let (status, body) = app

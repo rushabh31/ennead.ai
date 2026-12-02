@@ -347,6 +347,7 @@ mod dispatch {
             filled_qty: 0,
             stop_price: None,
             limit_price: None,
+            symbol: None,
         };
         assert_eq!(lookup(Some(order), true).await, Resolution::Resolved);
         assert_eq!(

@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const MAX_UNIVERSE: usize = 200;
+/// The market data API refuses more than 100 symbols per request and ingest does not chunk, so a
+/// larger universe would fail every poll (R-E 5).
+pub const MAX_UNIVERSE: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UniverseError {
@@ -13,7 +15,7 @@ pub enum UniverseError {
     NotASymbol(String),
     #[error("{0} is not in the connection's market universe")]
     NotAllowed(String),
-    #[error("a market universe holds at most {MAX_UNIVERSE} symbols")]
+    #[error("a market universe holds at most {MAX_UNIVERSE} symbols (the data feed accepts 100 per request)")]
     TooLarge,
 }
 

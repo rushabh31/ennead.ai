@@ -62,7 +62,8 @@
     "usage": {
       "type": "array",
       "items": { "type": "object", "required": ["role", "input_tokens", "output_tokens", "cost", "finality", "model", "profile_revision"],
-        "properties": { "role": { "$ref": "defs.v1.json#/$defs/RoleKey" }, "input_tokens": { "type": "integer" }, "output_tokens": { "type": "integer" }, "cost": { "$ref": "#/$defs/Money2" }, "finality": { "type": "string" }, "model": { "type": "string" }, "profile_revision": { "type": "integer" } } }
+        "properties": { "role": { "$ref": "defs.v1.json#/$defs/RoleKey" }, "input_tokens": { "type": "integer" }, "output_tokens": { "type": "integer" }, "cost": { "$ref": "#/$defs/Money2" }, "finality": { "type": "string" }, "model": { "type": "string" }, "profile_revision": { "type": "integer" },
+          "cost_basis": { "type": "string", "enum": ["upper_bound"], "description": "Present only on a row whose billing stayed unknown and was charged at the reserved worst case; absent on every other row." } } }
     },
     "adjustments": { "type": "array", "items": { "type": "object" } },
     "journal_watermark": { "type": "string" },

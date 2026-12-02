@@ -70,7 +70,7 @@ The gate for these (`LiveAction::Exit` in `crates/domain/src/live.rs`) needs onl
 The consequences to plan for:
 
 - **Flag on:** the live worker keeps supervising. Stops, exits and flatten keep working.
-- **Flag off:** the live worker does not run, so nothing from the desk can exit. An open live position relies on the stop already resting at the broker. Turning the flag off while holding a position is therefore not a safe "stop button".
+- **Flag off:** the live worker runs exits-only: it still routes stops, exits, cancels and flatten for existing live exposure and never an entry. Turning the flag off is therefore not a full kill switch; the hard stop is stopping the live worker, after which an open live position relies on the stop already resting at the broker.
 
 ## Re-lock
 

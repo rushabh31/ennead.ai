@@ -370,7 +370,13 @@ export function CallCard(props: CallCardProps & { context?: 'room' | 'desk' }): 
       t.vis.find((e) => e.type === EVENT.approvalGranted || e.type === EVENT.approvalDeclined)?.bar ?? d.decisionBar ?? 10;
     const flat = t.vis.find((e) => e.type === EVENT.flattenPlanned);
     let body: ReactNode;
-    if (d.auto) body = 'No approval needed. This mandate allows automatic execution, and limits are rechecked at commit.';
+    if (d.auto)
+      body = (
+        <>
+          <b style={{ color: 'var(--text)' }}>The crew trades on its own under this mandate.</b> Every order is checked against your limits before it is
+          sent. You can flatten or pause at any time.
+        </>
+      );
     else if (d.decision?.status === 'approved')
       body = (
         <>
@@ -394,7 +400,7 @@ export function CallCard(props: CallCardProps & { context?: 'room' | 'desk' }): 
         <div className="pad" style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
           <AGlyph role={-2} />
           <div>
-            <div className="eyebrow">Your call</div>
+            <div className="eyebrow">{d.auto ? 'Autonomous' : 'Your call'}</div>
             <div className="muted" style={{ fontSize: '13px', marginTop: 3 }}>
               {body}
             </div>

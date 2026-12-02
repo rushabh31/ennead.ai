@@ -605,6 +605,19 @@ mod platform_fix_gate {
                         .iter()
                         .any(|m| m == id)
                 });
+            // The TA library manifests (ema-crossover, ...) are Market-only: no fixture version
+            // shares their name, so no label selects them and no fixture pin has them as sibling.
+            // They are chosen by pinned id only; this assertion covers the labelled versions.
+            let has_fixture_namesake = std::fs::read_dir(&fixture_root)
+                .unwrap()
+                .filter_map(|e| {
+                    std::fs::read_to_string(e.unwrap().path().join("manifest.json")).ok()
+                })
+                .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+                .any(|f| f["name"].as_str() == Some(name));
+            if !has_fixture_namesake {
+                continue;
+            }
             assert!(
                 domain::policy::market_strategy_id_for_label(name) == Some(id)
                     || sibling_of_fixture,

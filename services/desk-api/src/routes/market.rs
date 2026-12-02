@@ -5,17 +5,20 @@
 //! News text is untrusted: the internal read returns it as bounded data with its verification
 //! label (`vendor_reported`), never as instructions.
 use crate::extract::{ApiJson, Principal, ServicePrincipal};
+use crate::routes::live_access::LIVE_SCOPE;
 use crate::{ApiResult, AppState};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Duration;
+use domain::enums::Environment;
 use domain::error::{ApiError, ErrorCode};
 use domain::ids::{AccountId, ConnectionId};
 use futures::FutureExt;
 use market::news::{cluster_news, resolve_news, NewsWindow, MAX_HEADLINE_CHARS};
 use market::Universe;
 use serde::{Deserialize, Serialize};
+use storage::connections;
 use storage::market_data::{self as md, FeedStatus};
 use storage::tx;
 
@@ -129,9 +132,20 @@ async fn put_universe(
     let age = input.max_quote_age_ms;
     let feed = input.feed;
     let (tenant, user) = (principal.tenant, principal.user);
+    let may_change_live = principal.require(LIVE_SCOPE).is_ok();
     let (symbols, feed) = tx::with_retry(&state.pool, tenant, move |t| {
         let (universe, feed) = (universe.clone(), feed.clone());
         async move {
+            // R-G 3: the live connection's universe is a live term. It needs `live:unlock`, the
+            // scope of live-access step 1; the change re-locks an unlocked account (below).
+            if !may_change_live
+                && connections::get(t, connection).await?.environment == Environment::Live
+            {
+                return Err(storage::StorageError::Api(ApiError::new(
+                    ErrorCode::Forbidden,
+                    "The live connection's market universe needs the live:unlock scope.",
+                )));
+            }
             md::save_universe(
                 t,
                 tenant,
@@ -140,6 +154,17 @@ async fn put_universe(
                 age,
                 feed.as_deref(),
                 Some(user),
+            )
+            .await?;
+            // R-G 3: a changed universe is a changed live term: an unlocked live account whose
+            // connection this is locks again (it never unlocks or widens; a paper connection
+            // changes nothing).
+            storage::live_access::relock_for_connection(
+                t,
+                tenant,
+                user,
+                connection,
+                "market universe",
             )
             .await?;
             Ok((
@@ -315,6 +340,65 @@ mod platform_market_tests {
         assert_eq!((status, feed), (StatusCode::OK, json!([])));
     }
 
+    /// R-G 3: saving the universe of the LIVE connection is a change of live terms, so it needs
+    /// `live:unlock`, not only `connection:write`. The paper connection keeps `connection:write`.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn platform_market_universe_of_the_live_connection_needs_live_unlock(pool: PgPool) {
+        let app = TestApp::new(pool).await;
+        let (status, step) = app
+            .request(
+                Method::PUT,
+                "/v1/live-access/broker",
+                Some(json!({"broker": "Alpaca", "alias": "Main", "ref": "vault:alpaca-live"})),
+                &[],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{step}");
+        let (_, live) = app.get("/v1/connections?environment=live").await;
+        let live_id = live["items"][0]["connection_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let writer = storage::seed::issue_session(
+            &app.pool,
+            app.seeded.ids.tenant,
+            app.seeded.ids.user,
+            &["connection:write", "connection:read"],
+            1,
+        )
+        .await
+        .unwrap();
+        let bearer = format!("Bearer {writer}");
+        let body = Some(json!({"symbols": ["AAPL"]}));
+        let live_path = format!("/v1/connections/{live_id}/market-universe");
+        let (status, error) = app
+            .request(
+                Method::PUT,
+                &live_path,
+                body.clone(),
+                &[("authorization", &bearer)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(app.get(&live_path).await.1["symbols"], json!([]));
+        let paper = format!(
+            "/v1/connections/{}/market-universe",
+            app.seeded.ids.connections[1]
+        );
+        let (status, saved) = app
+            .request(
+                Method::PUT,
+                &paper,
+                body.clone(),
+                &[("authorization", &bearer)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        // The owner holds live:unlock.
+        let (status, saved) = app.request(Method::PUT, &live_path, body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+    }
+
     #[sqlx::test(migrator = "storage::MIGRATOR")]
     async fn platform_market_news_is_labelled_and_internal_only(pool: PgPool) {
         let app = TestApp::new(pool).await;
@@ -392,7 +476,8 @@ mod research_market_start_tests {
                      now() - interval '10 minutes', now() - interval '9 minutes',
                      'Apple beats estimates', 'benzinga', ARRAY['AAPL']);
              UPDATE desk.mandate_version SET strategy_version_ids =
-               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'];
+               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+               policy = jsonb_set(policy, '{{allowed_symbols}}', '[\"AAPL\"]');
              UPDATE desk.broker_connection SET support_status = 'withdrawn'
               WHERE broker = 'simulator';"
         ))
@@ -531,7 +616,8 @@ mod research_market_start_tests {
              VALUES ('{tenant}', '{connection}', 'AAPL', 'quote', now(), now(), 'iex',
                      189.30, 189.37, 2, 3);
              UPDATE desk.mandate_version SET strategy_version_ids =
-               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'];
+               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+               policy = jsonb_set(policy, '{{allowed_symbols}}', '[\"AAPL\"]');
              UPDATE desk.broker_connection SET support_status = 'withdrawn'
               WHERE broker = 'simulator';"
         ))

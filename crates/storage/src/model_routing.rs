@@ -116,7 +116,7 @@ pub struct SkippedRouteDto {
     pub message: String,
 }
 
-/// `POST /v1/model-routing/presets/{key}/stage`.
+/// `POST /v1/model-routing/presets/{presetKey}/stage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagePresetDto {
     pub preset: String,

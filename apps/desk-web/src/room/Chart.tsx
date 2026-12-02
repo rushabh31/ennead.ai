@@ -264,7 +264,7 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
   if (d.decisionBar !== null && sh >= d.decisionBar && !t.gate) {
     const b = barAt(d.decisionBar);
     const txt = d.auto
-      ? 'Auto-authorized'
+      ? 'Inside your limits'
       : t.declined
         ? 'You declined'
         : dec?.status === 'approved'

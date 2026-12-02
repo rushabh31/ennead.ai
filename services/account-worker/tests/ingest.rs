@@ -131,6 +131,13 @@ async fn a_poll_ingests_everything_once(owner: PgPool) {
         "the 15:00 bar is still open at 15:00:30; {first:?}"
     );
     assert!(first.failures.is_empty());
+    // R-E 4: a newly inserted quote is not "confirmed": its own venue time (15:00:29) is the basis.
+    let mut t = tx::scoped_read(&worker, seed.ids.tenant).await.unwrap();
+    let st = md::staleness(&mut t, seed.ids.paper_account, "AAPL", now())
+        .await
+        .unwrap();
+    assert_eq!(st.freshness, Freshness::Fresh { age_ms: 1_000 });
+    drop(t);
     let again = poll_once(&worker, &cfg, &d, Some(&n), false, now())
         .await
         .unwrap();
@@ -143,7 +150,9 @@ async fn a_poll_ingests_everything_once(owner: PgPool) {
     let st = md::staleness(&mut t, seed.ids.paper_account, "AAPL", now())
         .await
         .unwrap();
-    assert_eq!(st.freshness, Freshness::Fresh { age_ms: 1_000 });
+    // The second poll returned the same quote again (nothing new inserted), which confirms it at
+    // the poll's time (15:00:30): age measured from the confirmation is 0 (R-E 4, migration 0029).
+    assert_eq!(st.freshness, Freshness::Fresh { age_ms: 0 });
     assert!(matches!(
         md::session_state(&mut t, seed.ids.paper_account, "AAPL", now())
             .await

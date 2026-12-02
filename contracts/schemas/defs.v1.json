@@ -19,7 +19,7 @@
       "enum": ["coordinator", "news_analyst", "technical_analyst", "quant_researcher", "strategy_selector", "challenger", "portfolio_planner", "position_monitor", "outcome_reviewer"]
     },
     "RoleIndex": { "type": "integer", "minimum": -2, "maximum": 8, "description": "Prototype role index 0..8 in RoleKey order; -1 = Paper gateway (broker/simulator; Broker gateway in the live book); -2 = You (the signed-in user: approve, decline, flatten, cancel)." },
-    "TapeKind": { "type": "string", "enum": ["Observe", "Decision", "Order", "Buy", "Sell", "Gate", "Review", "Plan", "Dissent", "Asked", "Answered"], "description": "Plan = a trade plan revision (Portfolio planner); Dissent = a Challenger objection; Asked = an approval request to the user; Answered = the user's reply (role -2)." },
+    "TapeKind": { "type": "string", "enum": ["Observe", "Decision", "Order", "Buy", "Sell", "Gate", "Review", "Plan", "Dissent", "Asked", "Answered"], "description": "All eleven kinds of the projected transcript and tape. Plan = a trade plan revision (Portfolio planner); Dissent = a Challenger objection; Asked = an approval request to the user; Answered = the user's reply (role -2). Stored role events carry seven (Observe, Decision, Order, Buy, Sell, Gate, Review); Plan, Dissent, Asked and Answered exist only in the projection. A role output (role-outputs.v1.json display.kind) may carry only Observe, Decision or Review." },
     "RunStatus": {
       "type": "string",
       "enum": ["Researching", "Review ready", "Accepted", "Partial fill", "Open", "Exiting", "Closed", "Declined", "Abstained"],

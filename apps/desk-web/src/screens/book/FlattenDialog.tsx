@@ -5,7 +5,8 @@
 import { useEffect, useState } from 'react';
 import { showReceipt } from '../../components/ReceiptDialog';
 import { announce } from '../../shell/announce';
-import { closeDialog, openDialog } from '../../shell/dialog';
+import { closeDialog, openDialog, setDialogTitle } from '../../shell/dialog';
+import { useStore } from '../../state/store';
 import { toast } from '../../shell/toast';
 import { moneyStr } from '../../ui/format';
 import { Btn, EnvPill, Empty, Notice, Row } from '../../ui/primitives';
@@ -18,7 +19,21 @@ import { copy } from '../../copy';
 /** `summary.market_session` as the review prints it. */
 const SESSIONS: Record<string, string> = { regular: 'Regular · open', closed: 'Market closed', synthetic: 'Synthetic session' };
 
+/** What a cancelled order is, by the plan's kind (an older server sends none: it was always the working entry). */
+const LEAF: Record<string, string> = {
+  entry: 'Working entry to cancel',
+  exit: 'Working exit to cancel',
+  protective: 'Protective stop to cancel',
+  flatten: 'Working flatten to cancel',
+  '': 'Order to cancel (could not be read)',
+};
+
+/** The symbol of a plan line: the candidate of the same instrument, else the part of the id after its venue prefix. */
+export const lineSymbol = (instrumentId: string, candidates: readonly { instrument_id: string; sym: string }[] | undefined): string =>
+  candidates?.find((c) => c.instrument_id === instrumentId)?.sym ?? (instrumentId.includes(':') ? instrumentId.split(':').pop()! : instrumentId);
+
 function Flatten({ accountId, item }: { accountId: string; item: OrderJournalItemX }) {
+  const { candidates, mode } = useStore();
   const [plan, setPlan] = useState<FlattenPlanX>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -31,23 +46,41 @@ function Flatten({ accountId, item }: { accountId: string; item: OrderJournalIte
     return () => void (alive = false);
   }, [accountId]);
 
+  const many = (plan?.lines.length ?? 0) > 1;
+  // the plan is account-wide: with more than one position it is no longer "the KITE position"
+  useEffect(() => {
+    if (many) setDialogTitle('Flatten all positions');
+  }, [many]);
+
   if (error) return <Notice>{error}</Notice>;
   if (!plan) return <Empty>Loading…</Empty>;
 
-  // the working entry that will be cancelled, as the order journal reports it
-  const working = plan.cancel_leaves?.[0];
   const planned = plan.market_session;
   const session = planned ? (SESSIONS[planned] ?? planned) : undefined;
   const go = async () => {
     setBusy(true);
-    const ok = await attempt(() =>
-      api.executeFlatten({ accountId }, { plan_digest: plan.plan_digest, reason: 'Confirmed from Positions & orders' }),
-    );
+    let admitted: FlattenPlanX | undefined;
+    const ok = await attempt(async () => {
+      admitted = await api.executeFlatten({ accountId }, { plan_digest: plan.plan_digest, reason: 'Confirmed from Positions & orders' });
+    });
     setBusy(false);
     if (!ok) return;
     closeDialog();
-    announce('Position flattened');
-    showReceipt(item.run_id, undefined, { displayId: item.display_id, status: 'Closed' });
+    // the desk accepted the request; the broker has not answered yet, so nothing here says the position is flat
+    const cancelled = admitted?.cancels?.length ?? 0;
+    announce('Flatten requested');
+    toast(
+      'Flatten requested.' +
+        (cancelled ? ` ${cancelled} working order${cancelled === 1 ? ' is' : 's are'} being cancelled.` : '') +
+        ' The broker acknowledgement and the fill follow.',
+    );
+    // the receipt exists only once the run is Closed: open it when the run already is
+    try {
+      const run = await api.getRun({ runId: item.run_id, environment: mode });
+      if (run.status === 'Closed') showReceipt(item.run_id, undefined, { displayId: item.display_id, status: 'Closed' });
+    } catch {
+      // not readable now: the receipts screen shows it once the run closes
+    }
   };
   return (
     <>
@@ -56,9 +89,15 @@ function Flatten({ accountId, item }: { accountId: string; item: OrderJournalIte
         Sell every held share at market on the next candle. This is different from pausing new entries or cancelling one order.
       </p>
       {plan.lines.map((l) => (
-        <Row key={l.instrument_id} l="Shares to sell" r={<span className="mono">{l.sell_qty}</span>} />
+        <Row
+          key={l.instrument_id}
+          l={many ? 'Shares to sell · ' + lineSymbol(l.instrument_id, candidates?.items) : 'Shares to sell'}
+          r={<span className="mono">{l.sell_qty}</span>}
+        />
       ))}
-      {working ? <Row l="Working entry to cancel" r={<span className="mono">{working.leaves_qty + ' shares'}</span>} /> : null}
+      {(plan.cancel_leaves ?? []).map((leaf) => (
+        <Row key={leaf.intent_id} l={LEAF[leaf.kind ?? 'entry'] ?? LEAF['']!} r={<span className="mono">{leaf.leaves_qty + ' shares'}</span>} />
+      ))}
       {plan.estimated_price ? (
         <Row
           l="Estimated price"

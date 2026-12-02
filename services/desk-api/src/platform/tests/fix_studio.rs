@@ -41,6 +41,8 @@ async fn pass(app: &TestApp, check: &str) -> (StatusCode, Value) {
 async fn the_credential_route_serves_only_the_service(pool: PgPool) {
     let app = TestApp::new(pool).await;
     let id = create(&app, "session").await;
+    // Round 3 (R-F F4): an unverified connection serves its credential only to its own check.
+    probe(&app, &id).await;
 
     let auth = format!("Bearer {}", app.service_token);
     let tenant = app.seeded.ids.tenant.to_string();
@@ -97,9 +99,12 @@ async fn the_credential_route_serves_only_the_service(pool: PgPool) {
         let mut input = provider_input(method);
         input["ref"] = json!(body_ref);
         let (_, created) = app.post("/v1/providers", input, &[]).await;
-        let (status, body) = app
-            .internal_get(&credential(created["id"].as_str().unwrap()))
-            .await;
+        let created = created["id"].as_str().unwrap();
+        if method != "fixture" {
+            // a fixture connection makes no call and needs no check
+            probe(&app, created).await;
+        }
+        let (status, body) = app.internal_get(&credential(created)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["method"], method);
         assert!(body.get("key").is_none(), "{body}");
@@ -355,6 +360,13 @@ async fn changing_the_endpoint_drops_the_session_key(pool: PgPool) {
     let rekeyed = update(input).await;
     assert_eq!(rekeyed["credential_label"], "Session key loaded");
     assert_eq!(rekeyed["verified"], false);
+    // Round 3 (R-F F4): the changed connection serves its credential only to its own check.
+    let (status, body) = app.internal_get(&credential(&id)).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("NO_CREDENTIAL"))
+    );
+    probe(&app, &id).await;
     let (_, body) = app.internal_get(&credential(&id)).await;
     assert_eq!(body["key"], "sk-new-secret");
     assert_eq!(body["endpoint"], "https://third.example.test/api/v1");
@@ -364,6 +376,9 @@ async fn changing_the_endpoint_drops_the_session_key(pool: PgPool) {
 async fn providers_are_disabled_and_enabled(pool: PgPool) {
     let app = TestApp::new(pool).await;
     let id = create(&app, "session").await;
+    // Round 3 (R-F F4): only a verified connection serves its credential.
+    let (_, probed) = probe(&app, &id).await;
+    pass(&app, probed["last_check"]["check_id"].as_str().unwrap()).await;
     let path = |action: &str| format!("/v1/providers/{id}/{action}");
     let (status, _) = app.post(&path("disable"), json!({"reason": ""}), &[]).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -383,8 +398,9 @@ async fn providers_are_disabled_and_enabled(pool: PgPool) {
     assert!(body.get("disabled_at").is_none(), "{body}");
     let (status, _) = app.internal_get(&credential(&id)).await;
     assert_eq!(status, StatusCode::OK);
+    let messages = activity_messages(&app).await;
     assert_eq!(
-        activity_messages(&app).await[1..],
+        messages[messages.len() - 2..],
         [
             "Research team · Disabled: Key leaked.",
             "Research team · Enabled"

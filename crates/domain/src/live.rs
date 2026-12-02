@@ -242,6 +242,87 @@ pub struct LiveFacts {
     pub authority_expires_at: Option<DateTime<Utc>>,
     pub unlocked_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The live account holds exposure: an open live position (episode or lot), a working or
+    /// unsent live order, a held reservation, or a live submission whose outcome is in flight or
+    /// unknown. Read fresh with the other facts; not read (or unreadable) means `false`, which
+    /// with the flag off is [`LiveMode::Off`] (fail closed).
+    #[serde(default)]
+    pub live_exposure: bool,
+}
+
+impl LiveFacts {
+    /// The live mode these facts put the account in.
+    pub fn mode(&self) -> LiveMode {
+        LiveMode::resolve(self.operator_enabled, self.live_exposure)
+    }
+}
+
+/// How much a live account may do, from the operator flag and its live exposure (user decision
+/// D3, 2026-12-01: an exits-only supervisor runs with the operator flag off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveMode {
+    /// `DESK_LIVE_TRADING=enabled`. Entries additionally need conditions (b)-(d)
+    /// ([`live_ready`]); exits route even after a revoke or an expiry, as before.
+    Full,
+    /// The flag is off and the live account has exposure: stops, targets, time stops, cancels
+    /// and flatten of that exposure still route, bounded by the position
+    /// ([`exits_only_allows`]). Entries, unlock and GO LIVE are refused.
+    ExitsOnly,
+    /// The flag is off and nothing is exposed: nothing goes to a live venue.
+    Off,
+}
+
+impl LiveMode {
+    pub fn resolve(operator_enabled: bool, live_exposure: bool) -> Self {
+        match (operator_enabled, live_exposure) {
+            (true, _) => LiveMode::Full,
+            (false, true) => LiveMode::ExitsOnly,
+            (false, false) => LiveMode::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveMode::Full => "full",
+            LiveMode::ExitsOnly => "exits_only",
+            LiveMode::Off => "off",
+        }
+    }
+}
+
+/// The command about to leave for the venue, as the venue will see it: never its intent label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutgoingCommand {
+    /// A cancel of a working order (of any kind).
+    pub cancel: bool,
+    /// The order's side is sell.
+    pub sell: bool,
+    /// The quantity the venue is asked to work (a replace's new quantity).
+    pub qty: i64,
+}
+
+/// [`LiveMode::ExitsOnly`]: whether `cmd` only reduces or protects the existing position. The
+/// desk is long only. A cancel always passes. A buy never does. A sell (exit, flatten,
+/// protective stop place, replace or shrink) passes only while its quantity is positive and
+/// does not exceed `held` (shares the books hold of that instrument) net of
+/// `other_working_sells` (leaves of the account's other working sells of it), so it can never
+/// open or flip a position.
+pub fn exits_only_allows(
+    cmd: OutgoingCommand,
+    held: i64,
+    other_working_sells: i64,
+) -> Result<(), LiveRefusal> {
+    if cmd.cancel {
+        return Ok(());
+    }
+    if !cmd.sell {
+        return Err(LiveRefusal::ExitsOnlyEntry);
+    }
+    if cmd.qty <= 0 || cmd.qty > held.saturating_sub(other_working_sells.max(0)) {
+        return Err(LiveRefusal::ExitExceedsPosition);
+    }
+    Ok(())
 }
 
 /// What is about to be sent.
@@ -276,6 +357,10 @@ pub enum LiveRefusal {
     AccountLocked,
     ReviewRequired,
     FixtureRun,
+    /// Exits-only (flag off, D3): a buy or other new risk.
+    ExitsOnlyEntry,
+    /// Exits-only (flag off, D3): a sell larger than the position net of other working sells.
+    ExitExceedsPosition,
 }
 
 impl LiveRefusal {
@@ -308,6 +393,12 @@ impl LiveRefusal {
                 "Live authority requires a human to approve every proposal."
             }
             LiveRefusal::FixtureRun => "Live entries need a real market-data run.",
+            LiveRefusal::ExitsOnlyEntry => {
+                "Live trading is turned off by the operator: only exits of existing live exposure route."
+            }
+            LiveRefusal::ExitExceedsPosition => {
+                "Live trading is turned off by the operator: an exit may not sell more than the position holds."
+            }
         }
     }
 }
@@ -360,7 +451,9 @@ pub fn live_ready(facts: &LiveFacts, now: DateTime<Utc>) -> Result<(), LiveRefus
 
 /// Whether `action` may be sent on a live account. Entries need everything in [`live_ready`],
 /// a human approval under "Review every proposal", and a market-data run. Exits on an existing
-/// position only need the operator flag and a live account: revoking or expiring the authority,
+/// position only need a live account and a mode other than [`LiveMode::Off`]: the operator flag,
+/// or (user decision D3, exits-only) live exposure with the flag off; in exits-only the caller
+/// also bounds the command by the position ([`exits_only_allows`]). Revoking or expiring the authority,
 /// re-choosing the step-1 connection or a failed paper-proof read never strands a position
 /// without its protection. The venue is the intent's own: a live intent is always `alpaca_live`
 /// (database check `order_intent_gateway_environment_check`), and the worker consults this gate
@@ -373,7 +466,7 @@ pub fn live_gate(
 ) -> Result<(), LiveRefusal> {
     match action {
         LiveAction::Exit => {
-            if !facts.operator_enabled {
+            if facts.mode() == LiveMode::Off {
                 return Err(LiveRefusal::OperatorDisabled);
             }
             if facts.account_environment != Some(Environment::Live) {
@@ -433,6 +526,7 @@ mod tests {
             authority_expires_at: Some(at("2026-12-01T21:00:00Z")),
             unlocked_at: Some(at("2026-12-01T14:00:00Z")),
             revoked_at: None,
+            live_exposure: false,
         }
     }
 
@@ -590,12 +684,17 @@ mod tests {
         f.limits = None;
         f.paper_proof = false;
         assert_eq!(live_gate(&f, LiveAction::Exit, now()), Ok(()));
+        // Flipped for user decision D3 (2026-12-01, exits-only supervisor): with the flag off an
+        // exit still routes while the account has live exposure (ExitsOnly); with no exposure
+        // (Off) it is refused as before.
         let mut off = f.clone();
         off.operator_enabled = false;
         assert_eq!(
             live_gate(&off, LiveAction::Exit, now()),
             Err(LiveRefusal::OperatorDisabled)
         );
+        off.live_exposure = true;
+        assert_eq!(live_gate(&off, LiveAction::Exit, now()), Ok(()));
         // R1-1: the exit goes to the venue holding the shares (the intent's own alpaca_live
         // gateway), so re-choosing step 1 (Robinhood, a paper connection, none) never strands it.
         let mut rh = f.clone();
@@ -617,6 +716,116 @@ mod tests {
             live_gate(&paper, LiveAction::Exit, now()),
             Err(LiveRefusal::NotLiveAccount)
         );
+    }
+
+    // User decision D3 (2026-12-01): an exits-only supervisor runs with the operator flag off.
+    #[test]
+    fn mode_is_full_with_the_flag_exits_only_with_exposure_and_off_otherwise() {
+        assert_eq!(LiveMode::resolve(true, false), LiveMode::Full);
+        assert_eq!(LiveMode::resolve(true, true), LiveMode::Full);
+        assert_eq!(LiveMode::resolve(false, true), LiveMode::ExitsOnly);
+        assert_eq!(LiveMode::resolve(false, false), LiveMode::Off);
+        // Fail closed: default facts (nothing read) are Off.
+        assert_eq!(LiveFacts::default().mode(), LiveMode::Off);
+        let mut f = ready();
+        assert_eq!(f.mode(), LiveMode::Full);
+        f.operator_enabled = false;
+        assert_eq!(f.mode(), LiveMode::Off);
+        f.live_exposure = true;
+        assert_eq!(f.mode(), LiveMode::ExitsOnly);
+        for (m, s) in [
+            (LiveMode::Full, "full"),
+            (LiveMode::ExitsOnly, "exits_only"),
+            (LiveMode::Off, "off"),
+        ] {
+            assert_eq!(m.as_str(), s);
+            assert_eq!(serde_json::to_value(m).unwrap(), s);
+        }
+        // Older serialised facts (no exposure field) read as no exposure.
+        let mut v = serde_json::to_value(LiveFacts::default()).unwrap();
+        v.as_object_mut().unwrap().remove("live_exposure");
+        let back: LiveFacts = serde_json::from_value(v).unwrap();
+        assert!(!back.live_exposure);
+    }
+
+    #[test]
+    fn exits_only_routes_exits_for_exposure_and_never_entries() {
+        let mut f = ready();
+        f.operator_enabled = false;
+        f.live_exposure = true;
+        assert_eq!(live_gate(&f, LiveAction::Exit, now()), Ok(()));
+        assert_eq!(
+            live_gate(&f, HUMAN_MARKET, now()),
+            Err(LiveRefusal::OperatorDisabled)
+        );
+        let auto = LiveAction::Entry {
+            run_source: RunSource::Market,
+            automatic: true,
+        };
+        f.authority = Some(LiveAuthority::Auto);
+        assert_eq!(
+            live_gate(&f, auto, now()),
+            Err(LiveRefusal::OperatorDisabled)
+        );
+        assert_eq!(live_ready(&f, now()), Err(LiveRefusal::OperatorDisabled));
+        // Exits-only still needs a live account.
+        let mut paper = f.clone();
+        paper.account_environment = Some(Environment::Paper);
+        assert_eq!(
+            live_gate(&paper, LiveAction::Exit, now()),
+            Err(LiveRefusal::NotLiveAccount)
+        );
+        // Revoked or expired authority does not matter to an exit in exits-only either.
+        f.revoked_at = Some(at("2026-12-01T14:30:00Z"));
+        assert_eq!(live_gate(&f, LiveAction::Exit, now()), Ok(()));
+    }
+
+    #[test]
+    fn exits_only_command_is_bounded_by_the_position() {
+        let sell = |qty| OutgoingCommand {
+            cancel: false,
+            sell: true,
+            qty,
+        };
+        // A sell up to the shares held, net of other working sells.
+        assert_eq!(exits_only_allows(sell(100), 100, 0), Ok(()));
+        assert_eq!(exits_only_allows(sell(60), 100, 40), Ok(()));
+        // Never more: it would open or flip a position.
+        assert_eq!(
+            exits_only_allows(sell(61), 100, 40),
+            Err(LiveRefusal::ExitExceedsPosition)
+        );
+        assert_eq!(
+            exits_only_allows(sell(1), 0, 0),
+            Err(LiveRefusal::ExitExceedsPosition)
+        );
+        assert_eq!(
+            exits_only_allows(sell(1), 100, 150),
+            Err(LiveRefusal::ExitExceedsPosition)
+        );
+        assert_eq!(
+            exits_only_allows(sell(0), 100, 0),
+            Err(LiveRefusal::ExitExceedsPosition)
+        );
+        // A protective stop shrink (smaller qty) is a sell within the position.
+        assert_eq!(exits_only_allows(sell(30), 100, 0), Ok(()));
+        // Buys never go out in exits-only, whatever their label.
+        let buy = OutgoingCommand {
+            cancel: false,
+            sell: false,
+            qty: 1,
+        };
+        assert_eq!(
+            exits_only_allows(buy, 100, 0),
+            Err(LiveRefusal::ExitsOnlyEntry)
+        );
+        // A cancel of anything (a working entry included) only reduces.
+        let cancel = OutgoingCommand {
+            cancel: true,
+            sell: false,
+            qty: 5,
+        };
+        assert_eq!(exits_only_allows(cancel, 0, 0), Ok(()));
     }
 
     #[test]

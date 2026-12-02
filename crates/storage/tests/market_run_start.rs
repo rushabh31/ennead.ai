@@ -128,9 +128,11 @@ async fn desk(owner: PgPool, quote_age: Duration) -> Desk {
     .await
     .unwrap();
     // The seeded mandate pins only fixture versions; this one pins the three market versions.
+    // R-E 2: a Market run also needs the symbol in the mandate's own `allowed_symbols`.
     sqlx::query(
         "UPDATE desk.mandate_version SET strategy_version_ids =
-           ARRAY['event-continuation@4','range-breakout@3','trend-following@5']",
+           ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+           policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\"]')",
     )
     .execute(&owner)
     .await
@@ -201,6 +203,39 @@ fn code(e: StorageError) -> ErrorCode {
 
 mod research_market_run_start {
     use super::*;
+
+    /// R-E 2: the mandate's `allowed_symbols` bound a Market run. Fail closed: a symbol the mandate
+    /// does not list (the fixture default list names KITE, ORLN, VLTA, MRDN) is refused before any
+    /// data is read, however well the connection's market universe lists it.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_symbol_outside_the_mandates_allowed_symbols_is_refused(pool: PgPool) {
+        let d = desk(pool, Duration::seconds(1)).await;
+        sqlx::query(
+            "UPDATE desk.mandate_version
+                SET policy = jsonb_set(policy, '{allowed_symbols}', '[\"KITE\",\"MSFT\"]')",
+        )
+        .execute(&d.owner)
+        .await
+        .unwrap();
+        let err = d
+            .start(
+                "market-run-notin1",
+                "manual",
+                "AAPL",
+                Arc::new(NoCalibration),
+                now(),
+            )
+            .await
+            .unwrap_err();
+        let api = domain::error::ApiError::from(err);
+        assert_eq!(api.code, ErrorCode::PolicyRejected);
+        assert!(api.message.contains("NOT_IN_UNIVERSE"), "{}", api.message);
+        assert_eq!(
+            d.text("SELECT count(*)::text FROM desk.workflow_run WHERE run_source = 'market'")
+                .await,
+            "0"
+        );
+    }
 
     #[sqlx::test(migrator = "storage::MIGRATOR")]
     async fn without_calibration_a_market_run_abstains_visibly(pool: PgPool) {
@@ -544,7 +579,7 @@ mod research_market_run_start {
         assert_eq!(p.scale_out.quantity, 2);
         assert_eq!(p.trailing_exit.trigger_close_lte, dec!(191.46));
         assert_eq!(p.time_stop_bar, 42);
-        storage::positions::supervise(&worker, tenant, out.run_id, None)
+        storage::positions::supervise_wall(&worker, tenant, out.run_id, None, chrono::Utc::now())
             .await
             .unwrap();
         assert_eq!(stops().await, Some((dec!(187.36), 4)));
@@ -591,9 +626,15 @@ mod research_market_run_start {
         .await
         .unwrap();
         w.commit().await.unwrap();
-        storage::positions::supervise(&worker, tenant, out.run_id, Some(33))
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &worker,
+            tenant,
+            out.run_id,
+            Some(33),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         let exits = || async {
             sqlx::query_scalar::<_, i64>(
                 "SELECT quantity FROM desk.order_intent WHERE kind = 'exit' ORDER BY created_at",
@@ -603,9 +644,15 @@ mod research_market_run_start {
             .unwrap()
         };
         assert_eq!(exits().await, vec![6]);
-        storage::positions::supervise(&worker, tenant, out.run_id, Some(34))
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &worker,
+            tenant,
+            out.run_id,
+            Some(34),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(exits().await, vec![6, 4]);
     }
 

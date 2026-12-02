@@ -177,7 +177,9 @@ export function stripCallCard(html: string): string {
   const box = document.createElement('div');
   box.innerHTML = html;
   box.querySelectorAll('section.callcard').forEach((e) => e.remove());
-  box.querySelectorAll('[data-do="pause"][data-arg]').forEach((e) => e.setAttribute('data-arg', '{mandate_id}'));
+  box.querySelectorAll('[data-do="pause"][data-arg],[data-do="mandate"][data-arg],[data-do="authToggle"][data-arg]').forEach((e) => e.setAttribute('data-arg', '{mandate_id}'));
+  // deviation desk-autopanel-live-pill: the mock's pill follows its local replay timer, the app's the server's run clock
+  box.querySelectorAll('.card.clear .pill.mint').forEach((e) => (e.innerHTML = '{live pill}'));
   return box.innerHTML;
 }
 

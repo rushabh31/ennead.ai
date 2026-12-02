@@ -18,8 +18,10 @@ export const copy = {
   },
   shell: {
     skip: 'Skip to content',
-    brand: 'Ennead',
-    brandHome: 'Ennead home',
+    brand: 'Ennead AI',
+    brandHome: 'Ennead AI home',
+    /** the phone header's brand link: the mock's static markup says "Ennead home" (reference line 692) */
+    mbrandHome: 'Ennead home',
     mainNav: 'Main navigation',
     screens: 'Screens',
     quickNav: 'Quick navigation',
@@ -34,6 +36,12 @@ export const copy = {
     liveStripWord: 'LIVE',
     liveStrip: 'You are in the live book. Orders you approve here go to your live broker account once live access is unlocked.',
     lockedTitle: 'Live trading is locked',
+    liveVenueNotReady: 'Live venue not ready: new entries blocked; stops and exits still route.',
+    liveExitsOnly:
+      'Live trading is off. The desk is only closing your open live position: stops and exits route, no new entries.',
+    liveTestBuild: 'Test build: live venue is a local stub.',
+    liveEgressOff: 'Live egress is disabled. This halts every order, stops and exits included.',
+    goLiveExitsOnly: 'Live trading is switched off at the operator. The desk is only closing your open live position, so unlocking stays locked until the operator turns it back on.',
     lockedBody:
       'Every screen works the same here, but nothing can be started or approved until you finish live access setup.',
     lockedCta: 'Set up live access',

@@ -9,7 +9,10 @@ use domain::enums::Authority;
 use domain::error::{ApiError, DomainError, ErrorCode};
 use domain::ids::{AccountId, MandateId, TenantId, UserId};
 use domain::money::{fmt2, parse_decimal, Currency};
-use domain::policy::{strategy_id_for_label, strategy_label_for_id, MandatePolicy};
+use domain::policy::{
+    current_strategies, is_legacy_digest_id, strategy_id_for_label_in, strategy_label_for_id,
+    MandatePolicy,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -116,12 +119,24 @@ struct Terms {
     daily_loss: Decimal,
     daily_model_budget: Decimal,
     strategy_label: String,
-    strategy_id: &'static str,
+    strategy_id: String,
     authority: Authority,
 }
 
 impl Terms {
-    fn parse(i: &MandateInput) -> Result<Self, StorageError> {
+    /// `pinned` is the edited mandate's current pins. A strategy label that equals the label of
+    /// the first pin keeps that pin (an `@3` mandate stays `@3` on a Save that leaves the strategy
+    /// unchanged); a different label maps to the current id. A mandate never moves by itself.
+    fn parse(i: &MandateInput, pinned: Option<&[String]>) -> Result<Self, StorageError> {
+        Self::parse_in(i, pinned, current_strategies())
+    }
+
+    /// `parse` against an explicit current-strategy table (tests model a newer current version).
+    fn parse_in(
+        i: &MandateInput,
+        pinned: Option<&[String]>,
+        current: &[(&'static str, &'static str)],
+    ) -> Result<Self, StorageError> {
         let bad = || api(ErrorCode::Validation, LIMITS_MESSAGE);
         let money = |s: &str| {
             parse_decimal(s)
@@ -137,8 +152,15 @@ impl Terms {
             stress_limit: money(&i.stress_limit)?,
             daily_loss: money(&i.daily_loss)?,
             daily_model_budget: money(&i.daily_model_budget)?,
-            strategy_id: strategy_id_for_label(&i.strategy)
-                .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?,
+            strategy_id: match pinned
+                .and_then(|p| p.first())
+                .filter(|id| strategy_label_for_id(id) == Some(i.strategy.as_str()))
+            {
+                Some(id) => id.clone(),
+                None => strategy_id_for_label_in(current, &i.strategy)
+                    .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?
+                    .to_string(),
+            },
             strategy_label: i.strategy.clone(),
             authority: i
                 .authority
@@ -158,12 +180,19 @@ impl Terms {
     }
 
     fn digest(&self, policy: &MandatePolicy) -> String {
-        let fields = json!({
+        let mut fields = json!({
             "name": self.name, "capital": fmt2(self.capital), "planned_loss": fmt2(self.planned_loss),
             "stress_limit": fmt2(self.stress_limit), "daily_loss": fmt2(self.daily_loss),
             "daily_model_budget": fmt2(self.daily_model_budget), "strategy": self.strategy_label,
-            "strategy_id": self.strategy_id, "authority": self.authority.as_str(),
+            "authority": self.authority.as_str(),
         });
+        // The pinned id binds the digest, except for the ids whose stored digests predate
+        // `strategy_id` (`is_legacy_digest_id`, i.e. the seeded `@3`): those keep their original
+        // form so a Save that changes nothing leaves them unchanged. Every other id, current or
+        // not, is included, so retiring a version from "current" never changes a digest.
+        if !is_legacy_digest_id(&self.strategy_id) {
+            fields["strategy_id"] = json!(self.strategy_id);
+        }
         seed::policy_digest(&fields, policy)
     }
 }
@@ -344,7 +373,7 @@ async fn insert_version(
     .bind(terms.daily_loss)
     .bind(terms.daily_model_budget)
     .bind(terms.authority.as_str())
-    .bind(vec![terms.strategy_id.to_string()])
+    .bind(vec![terms.strategy_id.clone()])
     .bind(serde_json::to_value(policy).map_err(|e| DomainError::Invalid(e.to_string()))?)
     .bind(terms.digest(policy))
     .bind(reason)
@@ -406,7 +435,7 @@ pub async fn create(
     if let Some(dto) = replayed(tx, &scope, idem_key, &hash).await? {
         return Ok(dto);
     }
-    let terms = Terms::parse(input)?;
+    let terms = Terms::parse(input, None)?;
     let policy = input.policy.clone().unwrap_or_default();
     check_policy(&policy)?;
     let id = MandateId::from_uuid(Uuid::new_v4());
@@ -456,11 +485,24 @@ pub async fn patch(
     if_match: Option<i32>,
     input: &MandateInput,
 ) -> Result<MandateDto, StorageError> {
+    patch_in(tx, tenant, user, id, if_match, input, current_strategies()).await
+}
+
+/// `patch` against an explicit current-strategy table (tests model a newer current version).
+async fn patch_in(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    user: UserId,
+    id: MandateId,
+    if_match: Option<i32>,
+    input: &MandateInput,
+    table: &[(&'static str, &'static str)],
+) -> Result<MandateDto, StorageError> {
     let current = lock(tx, id).await?;
     if if_match != Some(current.revision) {
         return Err(stale(tx, id).await?);
     }
-    let terms = Terms::parse(input)?;
+    let terms = Terms::parse_in(input, Some(&current.strategy_version_ids), table)?;
     let policy = input.policy.clone().unwrap_or(current.policy);
     check_policy(&policy)?;
     let revision = current.revision + 1;
@@ -584,6 +626,64 @@ pub async fn activate_gated(
             "Capital is below the amount already reserved by open orders.",
         ));
     }
+    // R-C 2: the capital of the revision being replaced. A re-activation moves the allocation by
+    // the change in capital; resetting it to `capital - reserved` would forget the cost of open
+    // lots and realized P&L.
+    let previous: Option<Decimal> = sqlx::query_scalar(
+        "SELECT capital_usd FROM desk.mandate_version
+          WHERE tenant_id = $1 AND mandate_id = $2 AND status = 'active'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let existing: Option<(Decimal, Decimal)> = sqlx::query_as(
+        "SELECT available_usd, reserved_usd FROM desk.mandate_allocation
+          WHERE tenant_id = $1 AND mandate_id = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let available = match (existing, previous) {
+        (Some((available, _)), Some(old)) => available + (capital - old),
+        (Some((_, reserved)), None) => capital - reserved,
+        (None, _) => capital,
+    };
+    if available < Decimal::ZERO {
+        return Err(api(
+            ErrorCode::Conflict,
+            "Capital is below the amount already committed to open orders and positions.",
+        ));
+    }
+    if previous.is_some_and(|old| capital > old) {
+        // The allocations of an account may not promise more than its cash.
+        let (allocated, own, cash): (Decimal, Decimal, Decimal) = sqlx::query_as(
+            "SELECT COALESCE(SUM(al.available_usd + al.reserved_usd), 0),
+                    COALESCE(SUM(al.available_usd + al.reserved_usd)
+                             FILTER (WHERE m.mandate_id = $2), 0),
+                    a.available_usd + a.reserved_usd
+               FROM desk.account a
+               JOIN desk.mandate m
+                 ON m.tenant_id = a.tenant_id AND m.account_id = a.account_id
+               LEFT JOIN desk.mandate_allocation al
+                 ON al.tenant_id = m.tenant_id AND al.mandate_id = m.mandate_id
+              WHERE a.tenant_id = $1 AND a.account_id = $3
+              GROUP BY a.available_usd, a.reserved_usd",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id.as_uuid())
+        .bind(current.account_id.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        let reserved = existing.map_or(Decimal::ZERO, |(_, r)| r);
+        if allocated - own + available + reserved > cash {
+            return Err(api(
+                ErrorCode::Conflict,
+                "The mandates' capital on this account would exceed its cash.",
+            ));
+        }
+    }
     sqlx::query(
         "UPDATE desk.mandate_version SET status = 'superseded'
           WHERE tenant_id = $1 AND mandate_id = $2 AND status = 'active'",
@@ -613,11 +713,11 @@ pub async fn activate_gated(
         "INSERT INTO desk.mandate_allocation (tenant_id, mandate_id, available_usd, reserved_usd)
          VALUES ($1,$2,$3,0)
          ON CONFLICT (tenant_id, mandate_id)
-         DO UPDATE SET available_usd = $3 - desk.mandate_allocation.reserved_usd",
+         DO UPDATE SET available_usd = $3",
     )
     .bind(tenant.as_uuid())
     .bind(id.as_uuid())
-    .bind(capital)
+    .bind(available)
     .execute(&mut **tx)
     .await?;
     crate::activity::log(
@@ -801,4 +901,133 @@ pub async fn set_paused(
     )
     .await?;
     get(tx, id).await
+}
+#[cfg(test)]
+mod platform_pin_tests {
+    use super::*;
+    use crate::testkit::{role_pool, seeded};
+    use crate::tx;
+    use sqlx::PgPool;
+
+    /// A future table where `@7` replaced `@5` as the current Event continuation.
+    const AT7: [(&str, &str); 3] = [
+        ("Event continuation", "event-continuation@7"),
+        ("Range breakout", "range-breakout@2"),
+        ("Trend following", "trend-following@4"),
+    ];
+
+    fn input(strategy: &str) -> MandateInput {
+        serde_json::from_value(serde_json::json!({
+            "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00",
+            "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
+            "strategy": strategy, "authority": "review"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_keeps_a_pin_while_the_label_is_unchanged_and_moves_on_a_label_change() {
+        let i = input("Event continuation");
+        let kept =
+            Terms::parse_in(&i, Some(&["event-continuation@5".to_string()][..]), &AT7).unwrap();
+        assert_eq!(kept.strategy_id, "event-continuation@5");
+        let new = Terms::parse_in(&i, None, &AT7).unwrap();
+        assert_eq!(new.strategy_id, "event-continuation@7");
+        // A label change moves to the new label's current version.
+        let moved = Terms::parse_in(
+            &input("Range breakout"),
+            Some(&["event-continuation@5".to_string()][..]),
+            &AT7,
+        )
+        .unwrap();
+        assert_eq!(moved.strategy_id, "range-breakout@2");
+        // A legacy @3 pin is kept too (as before).
+        let legacy =
+            Terms::parse_in(&i, Some(&["event-continuation@3".to_string()][..]), &AT7).unwrap();
+        assert_eq!(legacy.strategy_id, "event-continuation@3");
+    }
+
+    #[test]
+    fn digest_includes_strategy_id_except_for_legacy_ids() {
+        let i = input("Event continuation");
+        let p = MandatePolicy::default();
+        let d5 = Terms::parse_in(&i, Some(&["event-continuation@5".to_string()][..]), &AT7)
+            .unwrap()
+            .digest(&p);
+        let d7 = Terms::parse_in(&i, None, &AT7).unwrap().digest(&p);
+        assert_ne!(d5, d7);
+        let mut legacy = Terms::parse_in(&i, None, &AT7).unwrap();
+        legacy.strategy_id = "event-continuation@3".to_string();
+        let fields = serde_json::json!({
+            "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00",
+            "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
+            "strategy": "Event continuation", "authority": "review",
+        });
+        assert_eq!(legacy.digest(&p), crate::seed::policy_digest(&fields, &p));
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn an_at5_mandate_saved_unchanged_when_at7_is_current_keeps_pin_digest_and_activity(
+        owner: PgPool,
+    ) {
+        let t = seeded(&owner).await;
+        let api = role_pool(&owner, "desk_api").await;
+        let (tenant, user, id) = (t.ids.tenant, t.ids.user, t.ids.mandate);
+        let i = input("Event continuation");
+        let edited = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM desk.activity WHERE message LIKE '%Mandate edited%'",
+            )
+            .fetch_one(&owner)
+            .await
+            .unwrap()
+        };
+        // Seeded @3, moved to @5 by a label round trip (today's table).
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let at3 = get(&mut tr, id).await.unwrap();
+        let other = patch(
+            &mut tr,
+            tenant,
+            user,
+            id,
+            Some(at3.revision),
+            &input("Range breakout"),
+        )
+        .await
+        .unwrap();
+        let at5 = patch(&mut tr, tenant, user, id, Some(other.revision), &i)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(at5.strategy_version_ids, ["event-continuation@5"]);
+        let before = edited().await;
+
+        // Now @7 is current: a no-change save keeps @5, the digest and writes no activity row.
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let again = patch_in(&mut tr, tenant, user, id, Some(at5.revision), &i, &AT7)
+            .await
+            .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(again.strategy_version_ids, ["event-continuation@5"]);
+        assert_eq!(again.policy_digest, at5.policy_digest);
+        assert_eq!(again.strategy, "Event continuation");
+        assert_eq!(edited().await, before);
+
+        // A label change moves to the new label's current version.
+        let mut tr = tx::scoped(&api, tenant).await.unwrap();
+        let moved = patch_in(
+            &mut tr,
+            tenant,
+            user,
+            id,
+            Some(again.revision),
+            &input("Range breakout"),
+            &AT7,
+        )
+        .await
+        .unwrap();
+        tr.commit().await.unwrap();
+        assert_eq!(moved.strategy_version_ids, ["range-breakout@2"]);
+        assert_eq!(edited().await, before + 1);
+    }
 }

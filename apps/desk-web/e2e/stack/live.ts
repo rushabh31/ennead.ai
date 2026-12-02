@@ -20,7 +20,11 @@ export async function tryUnlock(page: Page): Promise<{ status: number; code?: st
   const unlock = liveStep(page, 'Unlock');
   const button = unlock.getByRole('button', { name: 'Unlock live trading' });
   await expect(button).toBeDisabled();
-  await unlock.getByLabel('Type GO LIVE to unlock the live book').fill('go live');
+  // R-H 8: only the exact phrase enables the button, and it is sent as typed (no upper-casing, no trimming)
+  const field = unlock.getByLabel('Type GO LIVE to unlock the live book');
+  await field.fill('go live');
+  await expect(button, 'a lower-case phrase does not enable the unlock').toBeDisabled();
+  await field.fill('GO LIVE');
   await expect(button).toBeEnabled();
   const mark = await toastMark(page);
   const [res] = await Promise.all([response(page, 'POST', /^\/v1\/live-access\/unlock$/), button.click()]);

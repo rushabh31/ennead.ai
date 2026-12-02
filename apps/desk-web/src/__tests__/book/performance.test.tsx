@@ -33,8 +33,11 @@ describe('performance', () => {
   test('the live book reads its own figures', async () => {
     const ref = await reference('performance', { env: 'live' });
     await mountRoute('performance', { env: 'live' });
-    // deviation: the live book drops " · simulated results" from the subtitle
-    sameMarkup(withoutPlot(mainHtml()), withoutPlot(screenOf(ref.main())), [[' · simulated results', ''], ...V5]);
+    // deviation (R-H 13): the live book says "Closed trades" (not fixture) and drops " · simulated results"
+    sameMarkup(withoutPlot(mainHtml()), withoutPlot(screenOf(ref.main())), [[' · simulated results', ''], ['Closed fixture trades', 'Closed trades'], ...V5]);
+    expect($('#main .pagehead p, #main .pagehead .sub')!.textContent ?? '').not.toMatch(/fixture|simulated/);
+    // the whole screen, chart included: real fills are never called fixture trades or simulated results
+    expect($('#main').textContent ?? '').not.toMatch(/fixture|simulated/i);
   });
 
   test('the equity chart is mounted between the KPIs and the table', async () => {

@@ -109,6 +109,8 @@ Rejections by the simulator: `invalid_quantity`, `invalid_price`, `no_market_dat
 - An execution's key is `<venue order id>:<cumulative filled quantity>` on both the activity and stream channels. A fill that is not whole shares is skipped and logged; a whole-share fill that cannot be keyed is listed in `FillPage.unreadable`.
 - Fee activities (regulatory SEC and TAF fees, which name the sold symbol) have their own history, read with the first page of a fill listing and with `reconcile`.
 - Desk instrument ids (for example `SYN:KITE`) are translated through the symbol map; a synthetic instrument without an entry is never sent to the venue.
+- A position is also reported under the venue's own symbol (`BrokerPosition.venue_symbol`, never renamed). After a worker restart the adapter can no longer tell whether shares of a mapped ticker belong to the mapped desk instrument or to the plain ticker, so the shared-venue comparison goes forward from each desk instrument to its venue symbol instead of trusting the adapter's guess.
+- On paper the account read carries `no_shorting`. While the account allows short sales the worker keeps a warning `external_activity` break open (ref `venue:config:no_shorting`); it blocks nothing and resolves once the account refuses shorts.
 - Symbol-map env vars: `DESK_ALPACA_SYMBOL_MAP` (paper) and `DESK_ALPACA_LIVE_SYMBOL_MAP` (live), each a JSON object from desk symbol to venue symbol.
 
 Unverified assumptions are listed at the top of the source file (for example that a FILL activity carries `cum_qty`). They have been checked against mocks only.

@@ -195,6 +195,24 @@ async fn rate_limit_is_per_tenant_and_spares_risk_pauses(pool: PgPool) {
     let path = format!("/v1/mandates/{}/pause", app.seeded.ids.mandate);
     let (status, body) = app.post(&path, json!({"paused": true}), &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The same path with {"paused": false} is a resume: it adds risk, so it is limited like the account resume.
+    let res = app
+        .send(
+            Method::POST,
+            &path,
+            Some(json!({"paused": false})),
+            &headers,
+        )
+        .await;
+    assert_eq!(
+        res.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a mandate resume is rate limited"
+    );
+    assert_refusal(res).await;
+    // ...and the refused resume changed nothing: the mandate is still paused, and pausing still passes.
+    let (status, body) = app.post(&path, json!({"paused": true}), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let approve = "/v1/decisions/00000000-0000-4000-8000-000000000001/approve";
     let res = app
         .send(Method::POST, approve, Some(json!({})), &headers)
@@ -214,4 +232,39 @@ async fn rate_limit_is_per_tenant_and_spares_risk_pauses(pool: PgPool) {
     )
     .await;
     assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// R-G 8: a cookie-authenticated write from a foreign Origin is refused; the same request from
+/// the app's own origin, or with a bearer token, is not.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_cookie_write_from_a_foreign_origin_is_refused(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let cookie = format!("desk_session={}", app.seeded.token);
+    let path = "/v1/auth/logout";
+    let foreign = [
+        ("cookie", cookie.as_str()),
+        ("origin", "https://evil.example"),
+    ];
+    let res = app.send(Method::POST, path, None, &foreign).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // The session survived the refused request.
+    let auth = format!("Bearer {}", app.seeded.token);
+    assert_eq!(
+        app.request(
+            Method::GET,
+            "/v1/me",
+            None,
+            &[("authorization", auth.as_str())]
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // A bearer request is exempt even with a foreign Origin.
+    let bearer = [
+        ("authorization", auth.as_str()),
+        ("origin", "https://evil.example"),
+    ];
+    let res = app.send(Method::POST, path, None, &bearer).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
 }

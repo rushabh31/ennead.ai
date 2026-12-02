@@ -197,6 +197,8 @@ async function scenario(mock: Mock) {
   await get('getDecision', { decisionId: run.decision_id! });
   await get('getPlanOptions', { decisionId: run.decision_id! });
   await get('getRunEvidence', { runId: run.run_id }, { environment: 'paper' });
+  await get('listRunQuestions', { runId: run.run_id });
+  await post('answerRunQuestion', { runId: run.run_id, questionId: 'q-0000000000000000' }, { answer: 'yes' });
   await get('getAttention', a);
   await get('listOrders', a);
   await get('listReceipts', a);

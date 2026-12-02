@@ -250,7 +250,7 @@ export class FakeEventSource {
     this.closed = true;
     this.readyState = 2;
   }
-  emit(type: 'trace' | 'clock' | 'run', data: Json) {
+  emit(type: 'trace' | 'clock' | 'run' | 'end', data: Json) {
     if (!this.closed) this.listeners[type]?.forEach((fn) => fn({ data: JSON.stringify(data) }));
   }
   static get last(): FakeEventSource {

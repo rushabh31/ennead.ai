@@ -1,13 +1,15 @@
 /** The shell chrome of the reference mock: rail, top bar, bottom navigation and their dialogs. */
-import { Fragment } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { useRun } from '../room/useRun';
 import { copy } from '../copy';
-import { APP, groups, names, quick, type RouteKey } from '../routes';
+import { groups, names, quick, type RouteKey } from '../routes';
+import { getHealthReport } from '../screens/admin/data';
 import { useActions } from '../state/actions';
+import { useSharedRead } from '../state/reads';
 import { useStore } from '../state/store';
 import { useBook, type Book } from '../theme/book';
 import { useTheme } from '../theme/theme';
-import { Icon, Mark, type CrewState } from '../ui/primitives';
+import { Brand, Icon, Mark, Notice, type CrewState } from '../ui/primitives';
 import { openAsk } from './ask/AskDialog';
 import { announce } from './announce';
 import { openDialog } from './dialog';
@@ -49,8 +51,7 @@ export function Rail({ current, pending }: { current: RouteKey; pending: number 
   return (
     <>
       <a className="brand" href="#desk" aria-label={copy.shell.brandHome}>
-        <Mark />
-        <b>{APP}</b>
+        <Brand />
       </a>
       <nav aria-label={copy.shell.screens}>
         {groups.map(([group, items]) => (
@@ -170,9 +171,8 @@ export function TopStats({ pending, crew, clock }: ShellStatus) {
 export function TopBar({ current, status, workspace }: { current: RouteKey; status: ShellStatus; workspace: string }) {
   return (
     <header className="top">
-      <a className="mbrand" id="mbrand" href="#desk" aria-label={copy.shell.brandHome}>
-        <Mark states={null} />
-        <b>{APP}</b>
+      <a className="mbrand" id="mbrand" href="#desk" aria-label={copy.shell.mbrandHome}>
+        <Brand />
       </a>
       <div className="crumb">
         <span id="space">{workspace}</span>
@@ -229,6 +229,33 @@ export function LiveStrip() {
  * setup that may be done; the shell retries the read within seconds (App.tsx `RETRY_MS`). After a failed re-read the
  * last known state stands.
  */
+/**
+ * Live-state notices from the health report's `live` block, shown above every screen of the live book. Venue break and
+ * stale worker: entries blocked, exits still route. Exits-only: live is off but a position is being closed. Testkit build:
+ * the venue is a local stub. Nothing shows when the block is absent or healthy.
+ */
+export function LiveHealthBanner() {
+  const { env } = useBook();
+  const health = useSharedRead(env === 'live' ? 'health-report:live' : undefined, getHealthReport, 15_000);
+  const live = health.data?.live;
+  if (env !== 'live' || !live) return null;
+  const when = (at: string) => (expiryLabel(at) ? ' Seen ' + expiryLabel(at) + '.' : '');
+  const items: ReactNode[] = [];
+  if (live.mode === 'exits_only') items.push(<Notice key="x" cls="warn">{copy.shell.liveExitsOnly}</Notice>);
+  if (live.venue_break)
+    items.push(
+      <Notice key="b" cls="warn">
+        {copy.shell.liveVenueNotReady} {live.venue_break.detail}.{when(live.venue_break.opened_at)}
+      </Notice>,
+    );
+  else if (live.mode === 'full' && live.operator_enabled && live.worker_healthy === false)
+    items.push(<Notice key="w" cls="warn">{copy.shell.liveVenueNotReady}</Notice>);
+  if (live.live_ready && health.data?.egress?.live === 'disabled')
+    items.push(<Notice key="e" cls="warn">{copy.shell.liveEgressOff}</Notice>);
+  if (live.build === 'testkit') items.push(<Notice key="t" cls="warn">{copy.shell.liveTestBuild}</Notice>);
+  return items.length ? <div id="livehealth">{items}</div> : null;
+}
+
 export function LockedBanner({ current }: { current: RouteKey }) {
   const { env, liveArmed } = useBook();
   const { liveAccess: a, errors } = useStore();

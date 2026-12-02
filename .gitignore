@@ -24,3 +24,6 @@ apps/docs/.next/
 apps/docs/.source/
 next-env.d.ts
 *.zip
+.dev-logs/
+# simulator runtime state written by the account worker (DESK_SIM_STATE_DIR default)
+var/

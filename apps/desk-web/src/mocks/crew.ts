@@ -42,7 +42,7 @@ export function thoughtsOf(w: World, r: RunRec) {
     seq: anchorOf(r, bar, role)?.seq ?? 0,
     bar,
     role,
-    text: w.symbolText(r, w.envText(r.env, w.versionText(r, text))),
+    text: w.symbolText(r, w.envText(r.env, w.versionText(r, r.auto ? text.replace('It fits every limit, so I am asking you.', 'It fits every limit you set, so I am sending it.') : text))),
     origin: 'fixture' as const,
     untrusted: false,
   }));

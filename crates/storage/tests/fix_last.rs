@@ -103,3 +103,54 @@ async fn a_flatten_uses_the_gateway_that_holds_the_position(owner: PgPool) {
         "simulator"
     );
 }
+
+/// R-D 6: a flatten is risk-reducing and is never blocked by a run's own clock when the position
+/// is on a real venue. A simulator position still reads "Market is closed" once its run's clock
+/// has reached its last bar (the simulated session is over); the venue keeps its own hours.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_flatten_on_a_real_venue_is_not_blocked_by_the_runs_last_bar(owner: PgPool) {
+    let w = world(owner).await;
+    bought(&w, 10).await;
+    sqlx::query("UPDATE desk.run_clock SET bar = last_bar")
+        .execute(&w.owner)
+        .await
+        .expect("end the clock");
+    let api = role_pool(&w.owner, "desk_api").await;
+    let preview = || async {
+        storage::orders::preview_flatten(&api, w.tenant(), w.account(), None)
+            .await
+            .expect("preview")
+    };
+    let blocked = |p: &storage::orders::FlattenPlanDto| p.blocked_reasons.clone();
+    // Simulator: unchanged.
+    assert_eq!(
+        blocked(&preview().await),
+        vec!["Market is closed.".to_string()]
+    );
+    // The same position held at a real venue: accepted and queued.
+    sqlx::query("UPDATE desk.order_intent SET gateway = 'alpaca_paper'")
+        .execute(&w.owner)
+        .await
+        .expect("venue");
+    let p = preview().await;
+    assert!(blocked(&p).is_empty(), "{:?}", blocked(&p));
+    let who = PrincipalCtx {
+        tenant: w.tenant(),
+        user: Some::<UserId>(w.seed.ids.user),
+    };
+    storage::orders::execute_flatten(
+        &api,
+        &who,
+        w.account(),
+        &p.plan_digest,
+        "risk off",
+        "flatten-r3",
+    )
+    .await
+    .expect("flatten is queued");
+    assert_eq!(
+        w.text("SELECT gateway FROM desk.order_intent WHERE kind = 'flatten'")
+            .await,
+        "alpaca_paper"
+    );
+}

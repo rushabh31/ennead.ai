@@ -52,6 +52,7 @@ PLAIN: dict[str, set[str]] = {
     r"/runs/[^/]+/review": {"revision", "status"},
     r"/heartbeat": set(),
     r"/model-checks/[^/]+/result": {"check_id", "status"},
+    r"/runs/[^/]+/exit": {"queued", "quantity"},
 }
 
 

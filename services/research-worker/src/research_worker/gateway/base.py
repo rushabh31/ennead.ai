@@ -106,12 +106,53 @@ class ProviderTimeout(Exception):
         self.billed = billed
 
 
-class ProviderError(Exception):
-    """The provider did not bill the request (refused, unreachable or never sent)."""
+# HTTP statuses that turn a request away before the provider runs it: certainly not billed.
+UNBILLED_STATUSES = frozenset({401, 403, 404, 413, 429})
 
-    def __init__(self, kind: str, message: str = ""):
+
+def refusal_billed(status: int) -> bool | None:
+    """Whether a request the provider answered with HTTP `status` was billed: False when it
+    certainly was not (`UNBILLED_STATUSES`), None (unknown) for everything else. A 400 can come
+    after generation (Groq `tool_use_failed` / `json_validate_failed`) and a 5xx after the model
+    ran, so neither is ever booked as zero."""
+    return False if status in UNBILLED_STATUSES else None
+
+
+class ProviderError(Exception):
+    """The provider refused the request, was unreachable or was never sent. `billed` is False
+    only where the raise site says the provider certainly did not run the request (never sent, a
+    local refusal, a connect failure, 401/403/404/413/429) and None when that is unknown (HTTP
+    400, 5xx: the provider may have generated and charged before it failed). Unknown is the
+    default, so a raise site that forgets the argument is never booked as zero: the gateway
+    settles such an attempt `pending` and the reconciler looks the cost up or caps it."""
+
+    def __init__(
+        self,
+        kind: str,
+        message: str = "",
+        *,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        billed: bool | None = None,
+    ):
         super().__init__(message or kind)
         self.kind = kind
+        self.billed = billed
+        # 429, 5xx and 413 may succeed on another try; `retry_after` is the provider's own hint
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+class ProviderReplyInvalid(Exception):
+    """The provider itself refused the reply as not matching the schema (Groq HTTP 400
+    `json_validate_failed`, `tool_use_failed`). `text` is what the model wrote, when the provider
+    says. Whether the rejected request was billed is unknown, so a run's gateway settles the
+    attempt `pending` (never `failed_unbilled`: unknown billing is never booked as zero) and the
+    reconciler caps it at the reservation's max_cost with cost basis `upper_bound`."""
+
+    def __init__(self, message: str, text: str = ""):
+        super().__init__(message)
+        self.text = text
 
 
 class Abstain(Exception):

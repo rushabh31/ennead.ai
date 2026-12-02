@@ -80,16 +80,10 @@ pub async fn export(tx: &mut Tx<'_>, run: RunId) -> Result<Option<(String, Value
           WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND tape
             AND ($2::int IS NULL OR display_bar <= $2)
           ORDER BY display_bar,
-                   CASE WHEN producer IN ('research.outcome_reviewer', 'research.position_monitor') THEN 7
+                   CASE WHEN producer IN ('research.outcome_reviewer', 'research.position_monitor') THEN 2
                         WHEN producer LIKE 'research.%' THEN 0
-                        WHEN producer = 'api' THEN 1
-                        WHEN producer = 'market.resolve' THEN 2
-                        WHEN producer = 'account.admission' THEN 3
-                        WHEN producer = 'account.supervisor' THEN 4
-                        WHEN producer = 'account.gateway' THEN 5
-                        WHEN producer = 'account.settlement' THEN 6
-                        ELSE 8 END,
-                   producer, seq",
+                        ELSE 1 END,
+                   seq",
     )
     .bind(run.as_uuid())
     .bind(bar)

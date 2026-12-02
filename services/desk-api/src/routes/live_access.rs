@@ -281,6 +281,20 @@ async fn unlock(
         return Err(live_access::refused(LiveRefusal::OperatorDisabled).into());
     }
     let idem = Idem::new(key.required()?, &json!({ "confirm": body.confirm }));
+    // R-G 6: a retry under a spent key replays before any venue read, so a lost response cannot
+    // turn into a 409 while live is in fact unlocked.
+    if let Some(view) = live_access::replay_unlock(
+        &state.pool,
+        principal.tenant,
+        principal.user,
+        state.cfg.live_trading,
+        state.clock.now(),
+        idem.clone(),
+    )
+    .await?
+    {
+        return Ok(Json(view));
+    }
     // Only an Alpaca live connection is read. Anything else is refused here with the gate's own
     // refusal: nothing is unlocked on a placeholder reading (R1-6).
     let chosen = live_access::chosen_connection(&state.pool, principal.tenant).await?;
@@ -640,8 +654,33 @@ mod platform_live_access_tests {
                 &[("idempotency-key", "unlock-short-0009")],
             )
             .await;
-        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["unlocked"], true);
+        // R-G 6: a retry under the spent key replays before any venue read, even when the venue
+        // would now refuse (shorting on) or cannot be reached.
+        let host =
+            live_host(ResponseTemplate::new(200).set_body_json(json!({"no_shorting": false})))
+                .await;
+        super::TEST_LIVE.with_borrow_mut(|t| {
+            *t = Some(((id.clone(), secret.clone()), host.uri()));
+        });
+        let (status, again) = app
+            .post(
+                "/v1/live-access/unlock",
+                json!({"confirm": "GO LIVE"}),
+                &[("idempotency-key", "unlock-short-0009")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["unlocked"], true);
+        super::TEST_LIVE.with_borrow_mut(|t| *t = None);
+        let (status, again) = app
+            .post(
+                "/v1/live-access/unlock",
+                json!({"confirm": "GO LIVE"}),
+                &[("idempotency-key", "unlock-short-0009")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "no venue read at all: {again}");
     }
 }

@@ -10,7 +10,8 @@ export default function PerformanceScreen() {
     <>
       <Head
         title={<em>Performance</em>}
-        sub={'Closed fixture trades · attributed economics in USD' + (env === 'paper' ? ' · simulated results' : '')}
+        // R-H 13: live trades are real broker trades, neither fixture sessions nor simulated
+        sub={(env === 'paper' ? 'Closed fixture trades' : 'Closed trades') + ' · attributed economics in USD' + (env === 'paper' ? ' · simulated results' : '')}
       />
       {!p ? (
         errors.performance ? <Notice>{errors.performance}</Notice> : <Empty>Loading…</Empty>

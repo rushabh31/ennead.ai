@@ -7,13 +7,14 @@ use axum::http::header::CONTENT_DISPOSITION;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use domain::enums::Environment;
 use domain::error::{ApiError, ErrorCode};
 use domain::ids::{AccountId, RunId, TradeId};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use storage::summary::{AccountSummaryDto, EquityHistoryDto, PerformanceDto};
 use storage::attention::AttentionDto;
-use storage::{attention, receipts, summary, tx};
+use storage::summary::{AccountSummaryDto, EquityHistoryDto, PerformanceDto};
+use storage::{attention, receipts, runs_read, summary, tx};
 
 const READ_SCOPE: &str = "performance:read";
 
@@ -42,6 +43,14 @@ struct RangeQuery {
 #[derive(Deserialize)]
 struct RevisionQuery {
     revision: Option<String>,
+    /// The book the caller reads; the API process mode when absent. A run of the other
+    /// environment is not found.
+    environment: Option<Environment>,
+}
+
+#[derive(Deserialize)]
+struct EnvironmentQuery {
+    environment: Option<Environment>,
 }
 
 fn no_receipt() -> ApiError {
@@ -97,6 +106,7 @@ async fn get_run_receipt(
     let run: RunId = path_id(&run, "run")?;
     let wanted = revision(query.revision.as_deref())?;
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
+    runs_read::get(&mut t, run, query.environment.unwrap_or(state.cfg.mode)).await?;
     let body = receipts::revision(&mut t, run, wanted).await?;
     Ok(Json(body.ok_or_else(no_receipt)?))
 }
@@ -106,10 +116,12 @@ async fn export_run_receipt(
     State(state): State<AppState>,
     principal: Principal,
     Path(run): Path<String>,
+    Query(query): Query<EnvironmentQuery>,
 ) -> ApiResult<impl IntoResponse> {
     principal.require(READ_SCOPE)?;
     let run: RunId = path_id(&run, "run")?;
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
+    runs_read::get(&mut t, run, query.environment.unwrap_or(state.cfg.mode)).await?;
     let (display_id, body) = receipts::export(&mut t, run)
         .await?
         .ok_or_else(no_receipt)?;
@@ -141,8 +153,17 @@ async fn get_trade_receipt(
     let trade: TradeId = path_id(&trade, "trade")?;
     let wanted = revision(query.revision.as_deref())?;
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
-    let body = receipts::by_trade(&mut t, trade, wanted).await?;
-    Ok(Json(body.ok_or_else(no_receipt)?))
+    let body = receipts::by_trade(&mut t, trade, wanted)
+        .await?
+        .ok_or_else(no_receipt)?;
+    // the receipt names its run: the run must belong to the book asked for (404 otherwise)
+    let run_id = body
+        .get("run_id")
+        .and_then(Value::as_str)
+        .ok_or_else(no_receipt)?;
+    let run: RunId = path_id(run_id, "run")?;
+    runs_read::get(&mut t, run, query.environment.unwrap_or(state.cfg.mode)).await?;
+    Ok(Json(body))
 }
 
 /// getPerformance

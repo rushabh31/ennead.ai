@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000e6",
+  "strategy_version_id": "macd-adx-trend@1",
+  "name": "MACD + ADX trend",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "macd_adx_trend",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "atr"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "macd_fast": {
+      "value": "12",
+      "min": "2",
+      "max": "50",
+      "unit": "bars"
+    },
+    "macd_slow": {
+      "value": "26",
+      "min": "3",
+      "max": "100",
+      "unit": "bars"
+    },
+    "macd_signal": {
+      "value": "9",
+      "min": "2",
+      "max": "50",
+      "unit": "bars"
+    },
+    "adx_period": {
+      "value": "14",
+      "min": "2",
+      "max": "50",
+      "unit": "bars"
+    },
+    "adx_min": {
+      "value": "25",
+      "min": "10",
+      "max": "50",
+      "unit": "points"
+    }
+  },
+  "warmup_bars": 35,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "99.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "101.00",
+      "quantity": 250
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_close_lte": "99.40"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 150,
+    "final_target": {
+      "trigger_close_gte": "102.50"
+    }
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-100.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "100.00",
+      "fraction_of_filled": "0.5"
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_offset_bp": "-60.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 120,
+    "final_target": {
+      "trigger_offset_bp": "250.00"
+    },
+    "chandelier": {
+      "atr_period": 14,
+      "atr_mult": "3"
+    }
+  },
+  "notes": "Technical-analysis library version for Market runs only. Unvalidated: not backtested, not paper tested, no calibration artifact, so with the production scoring source (no calibration) it abstains with NO_MODEL_SUPPORT like every Market version. Entry: MACD(12,26,9) histogram above zero while ADX(14) is at least 25, a trending tape (Appel, MACD; Wilder, 1978, ADX). Exits (technical, relative to the average entry): native stop -100.00 bp; a chandelier trail of 3 x ATR(14) below the highest close since entry, starting at -60.00 bp and raised at every bar close, never lowered, that sells the rest on the first close at or below it (LeBeau's chandelier exit), so a pullback after a run-up keeps most of the gain; scale out 0.5 of the shares at +100.00 bp; Target 2 sells the rest at +250.00 bp; time stop 120 minutes after entry; flat before the session close. exit_policy holds reference geometry at an entry of 100.00 only; a Market run resolves relative_exit from its own fills. Never run against real Alpaca.",
+  "signature": "unsigned-local",
+  "content_digest": "sha256:89685f1757b9e602d272c5c19b4f6bd96e147e0f2c5d2e900f548973ee947168"
+}

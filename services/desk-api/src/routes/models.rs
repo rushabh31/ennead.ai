@@ -130,6 +130,8 @@ async fn get_model_check(
     principal: Principal,
     Path(check): Path<Uuid>,
 ) -> ApiResult<Json<ModelCheckDto>> {
+    // The routes that create a check (probe, profile test) need this scope; so does its result.
+    principal.require("models:test")?;
     let mut t = tx::scoped_read(&state.pool, principal.tenant).await?;
     Ok(Json(providers::get_check(&mut t, check).await?))
 }
@@ -157,6 +159,18 @@ async fn get_provider_credential(
     let unavailable = |why: &str| ApiError::new(ErrorCode::NoCredential, why);
     if row.disabled_at.is_some() {
         return Err(unavailable(providers::DISABLED).into());
+    }
+    // R-F F4: a connection that changed and has not passed its check again serves no credential,
+    // so a role pinned to it falls to its fallback route or abstains (PROVIDER_OUTAGE) instead of
+    // calling an untested endpoint. The one exception is the check itself: a provider probe
+    // queued since the last change and no older than five minutes (m2:
+    // `providers::PROBE_CREDENTIAL_WINDOW_SECS`). Fixture connections make no call and stay as
+    // they are.
+    if !row.verified
+        && row.method != "fixture"
+        && !providers::probe_is_queued(&mut t, provider).await?
+    {
+        return Err(unavailable(providers::NOT_VERIFIED).into());
     }
     let key = match row.method.as_str() {
         "session" => Some(

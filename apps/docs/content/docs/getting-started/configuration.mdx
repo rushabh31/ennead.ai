@@ -42,6 +42,7 @@ All runtime configuration is environment variables and files. Secrets are never 
 | `DESK_STRATEGIES_DIR` | `strategies` | Strategy manifests |
 | `DESK_SERVICE_TOKEN_FILE` | unset | Bearer token for `/internal/v1`. Unset or empty: every service call is rejected |
 | `DESK_COOKIE_SECURE` | off | `1` or `true` marks the session cookie `Secure` |
+| `DESK_ALLOWED_ORIGIN` | unset | An extra origin (`scheme://host[:port]`) the API accepts on cookie-authenticated writes, for a deployment behind a proxy that rewrites `Host`. Unset: only the request's own `Host` and the listen address match |
 | `DESK_LIVE_TRADING` | off | Operator flag: only the exact value `enabled` turns it on |
 | `DESK_ALPACA_CHECK` | unset | `worker` makes the API delegate Alpaca key checks to the worker (set by `compose.paper-broker.yaml`) |
 | `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE` | unset | Alpaca paper key files the API may verify. Both must be set; files lying at a default path are never sent anywhere |
@@ -53,7 +54,7 @@ All runtime configuration is environment variables and files. Secrets are never 
 |---|---|---|
 | `DESK_GATEWAY` | `simulator` | `simulator`, `alpaca-paper`, `robinhood-mcp` or `alpaca-live`. The `--gateway` flag overrides it |
 | `DESK_READ_ONLY` | off | `1` is required for `robinhood-mcp`, which is refused otherwise |
-| `DESK_LIVE_TRADING` | off | `alpaca-live` refuses to start unless this is exactly `enabled` |
+| `DESK_LIVE_TRADING` | off | `alpaca-live` routes entries only when this is exactly `enabled`; without it the live worker is exits-only |
 | `DESK_WORKER_ID` | `worker-` plus a random UUID | Identity recorded with the writer lease |
 | `DESK_SIM_STATE_DIR` | `var/sim` | Simulator state. The venue's truth: no other service should mount it |
 | `DESK_FIXTURES_DIR` | `fixtures` | Fixture sessions |

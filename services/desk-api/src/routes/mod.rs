@@ -3,6 +3,7 @@ use crate::AppState;
 use axum::Router;
 
 pub mod admin;
+pub mod agent_exit;
 pub mod connections;
 pub mod economics;
 pub mod guards;
@@ -19,6 +20,7 @@ pub mod research;
 pub mod runs_read;
 pub mod sse;
 pub mod strategy_approval;
+pub mod team_questions;
 pub mod trading;
 pub mod workspace;
 
@@ -43,4 +45,6 @@ pub fn routes() -> Router<AppState> {
         .merge(internal_trading::routes())
         .merge(economics::routes())
         .merge(internal_usage::routes())
+        .merge(team_questions::routes())
+        .merge(agent_exit::routes())
 }

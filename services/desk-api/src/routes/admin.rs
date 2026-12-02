@@ -18,6 +18,9 @@ use storage::{idempotency, identity, providers, reconcile, tx, workspace};
 use uuid::Uuid;
 
 const HEARTBEAT_TTL_SECS: i64 = 60;
+/// R-G 4: how recent the worker's newest successful price poll must be for the health report to
+/// say market data is being ingested.
+const MARKET_FEED_RECENT_SECS: i64 = 300;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -75,6 +78,37 @@ async fn fixtures(state: &AppState) -> Vec<Value> {
     out
 }
 
+/// R-G 4: the API's own view of market data, from what the account worker stored. `Some((feed
+/// name, newest success, whether that feed's newest attempt also succeeded))` only when a quotes, trades or bars poll of one of the workspace's
+/// connections succeeded within `MARKET_FEED_RECENT_SECS` (news and the calendar carry no
+/// prices). Any failed read is `None`: the report then says `fixture`, never a guessed `market`.
+async fn market_feed(
+    t: &mut tx::Tx<'_>,
+    now: DateTime<Utc>,
+) -> Option<(String, DateTime<Utc>, bool)> {
+    let mut newest: Option<(domain::ids::ConnectionId, DateTime<Utc>, bool)> = None;
+    for connection in storage::connections::list(t).await.ok()? {
+        let id = connection.connection_id;
+        for status in storage::market_data::feed_status(t, id).await.ok()? {
+            let Some(at) = status.last_success_at else {
+                continue;
+            };
+            if !matches!(status.feed.as_str(), "quotes" | "trades" | "bars") {
+                continue;
+            }
+            let recent = at <= now && now - at <= Duration::seconds(MARKET_FEED_RECENT_SECS);
+            if recent && newest.is_none_or(|(_, seen, _)| at > seen) {
+                newest = Some((id, at, status.last_error.is_none()));
+            }
+        }
+    }
+    let (connection, at, healthy) = newest?;
+    let name = storage::market_data::universe_feed(t, connection)
+        .await
+        .ok()?;
+    Some((name, at, healthy))
+}
+
 /// getHealthReport
 async fn get_health_report(
     State(state): State<AppState>,
@@ -100,7 +134,41 @@ async fn get_health_report(
             json!({"provider": p.name, "healthy": reason.is_empty(), "reason": reason})
         })
         .collect();
+    // Keep this the last read on `t`: a failed statement inside it leaves the transaction aborted.
+    let market_feed = market_feed(&mut t, now).await;
     drop(t);
+    // R-G 4: the operator flag and the live state are read, never assumed. Egress to Alpaca live
+    // is enabled only when the flag is on and live access is ready (conditions (a)-(d)); a read
+    // that fails counts as not ready, and then the `live` block is left out (unknown, not healthy).
+    let live_trading = state.cfg.live_trading;
+    let live_view =
+        storage::live_access::get_live_access(&state.pool, principal.tenant, live_trading, now)
+            .await
+            .ok();
+    let live_egress = live_trading && live_view.as_ref().is_some_and(|view| view.live_ready);
+    let live_block = match &live_view {
+        Some(view) => storage::live_access::live_mode(
+            &state.pool,
+            principal.tenant,
+            view.account_id,
+            live_trading,
+        )
+        .await
+        .ok()
+        .map(|mode| {
+            // Only what the server can state today: the worker, venue-break and build facts are
+            // left out, and a reader treats a missing field as unknown.
+            json!({
+                "mode": mode.as_str(),
+                "operator_enabled": live_trading,
+                "live_ready": view.live_ready,
+                "blocked_reason": view.blocked_reason,
+                "authority_expires_at": view.authority_expires_at,
+                "revoked_at": view.revoked_at,
+            })
+        }),
+        None => None,
+    };
     let fixtures = fixtures(&state).await;
     let feed_healthy = !fixtures.is_empty() && fixtures.iter().all(|f| f["ok"] == true);
     let research = state.platform.research_heartbeat();
@@ -119,22 +187,32 @@ async fn get_health_report(
         Some(lag) => ("broker", lag.max(1)),
         None => ("none", 0),
     };
-    Ok(Json(json!({
+    let mut report = json!({
         "schema_version": schema.version,
         "migrations_applied": schema.migrations_applied,
         "fixtures": fixtures,
-        "mode": "paper",
+        "mode": state.cfg.mode,
+        "live_trading": live_trading,
         "gateway": {"kind": gateway, "capabilities_ok": !worker.schema_drift,
                     "writer_epoch": writer_epoch},
         "time_skew_ms": time_skew_ms,
-        "feed": {"kind": "fixture", "healthy": feed_healthy},
+        "feed": match &market_feed {
+            Some((name, at, healthy)) => json!({"kind": "market", "name": name, "last_success_at": at,
+                                       "healthy": healthy}),
+            None => json!({"kind": "fixture", "healthy": feed_healthy}),
+        },
         "stream_lag_ms": stream_lag_ms,
         "stream": stream,
         "model_routes": model_routes,
         "research_worker": {"last_heartbeat_at": research, "healthy": research_healthy},
         "account_worker": {"last_heartbeat_at": account_seen, "healthy": account_healthy},
-        "egress": {"live": "disabled", "paper_broker": gateway},
-    })))
+        "egress": {"live": if live_egress { "enabled" } else { "disabled" },
+                   "paper_broker": gateway},
+    });
+    if let Some(live) = live_block {
+        report["live"] = live;
+    }
+    Ok(Json(report))
 }
 
 /// The account must be visible to the caller before the worker code touches it.

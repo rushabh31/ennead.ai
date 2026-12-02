@@ -203,7 +203,7 @@ describe('mock server: paper book', () => {
     const done = await api.getRun({ runId: run.run_id });
     expect(done.status).toBe('Closed');
     const snap = await snapshotOf(run.run_id);
-    expect(snap.transcript!.map((r) => r.title)).toContain('Authorized under mandate');
+    expect(snap.transcript!.map((r) => r.title)).toContain('Cleared to trade');
     expect(snap.events.map((e) => e.type)).toContain('approval.granted');
     expect(snap.lanes.at(-1)!.segs).toEqual([]);
   });

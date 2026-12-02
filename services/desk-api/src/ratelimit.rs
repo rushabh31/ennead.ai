@@ -181,6 +181,21 @@ async fn limit(State(state): State<AppState>, req: Request, next: Next) -> Respo
     next.run(req).await
 }
 
+/// Charges the tenant's write budget from inside a handler. For a route whose path is exempt because one of its
+/// uses reduces risk while another adds it: `POST /v1/mandates/{id}/pause` pauses (exempt) and, with
+/// `{"paused": false}`, resumes (adds risk, so it is limited like the account resume). The middleware cannot tell the
+/// two apart without the body, so the handler calls this for the resume. `Err` is the 429 to return.
+// The refusal is a ready HTTP response, as the middleware returns it.
+#[allow(clippy::result_large_err)]
+pub fn charge_write(state: &AppState, tenant: TenantId) -> Result<(), Response> {
+    let now = Instant::now();
+    lock(&state.platform.buckets)
+        .entry(tenant)
+        .or_insert_with(|| Bucket::full(now))
+        .take(Kind::Write, now)
+        .map_err(refused)
+}
+
 /// 429 RATE_LIMITED with Retry-After, for reads and writes alike. The refused request never reached a handler, so
 /// sending the same request again (a write with the same idempotency key) after Retry-After is safe.
 fn refused(retry_after: u64) -> Response {

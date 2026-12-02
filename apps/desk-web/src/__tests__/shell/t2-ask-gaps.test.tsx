@@ -158,11 +158,11 @@ describe('T2 Ask dialog and shell gaps', () => {
     expect(getAskLog().length).toBe(0);
   });
 
-  test('SH-03 no non-test src imports ennead.css/ennead7.css/vector.css; main imports ennead8.css once', () => {
-    const bad = nonTest.filter((f) => /\.(tsx?)$/.test(f) && /styles\/(ennead|ennead7|vector)\.css/.test(readFileSync(f, 'utf8')));
+  test('SH-03 no non-test src imports ennead.css/ennead7.css/vector.css; main imports ennead10.css once', () => {
+    const bad = nonTest.filter((f) => /\.(tsx?)$/.test(f) && /styles\/(ennead|ennead7|ennead8|vector)\.css/.test(readFileSync(f, 'utf8')));
     expect(bad.map((f) => relative(SRC, f))).toEqual([]);
     const main = readFileSync(join(SRC, 'main.tsx'), 'utf8');
-    expect(main.match(/styles\/ennead8\.css/g)?.length).toBe(1);
+    expect(main.match(/styles\/ennead10\.css/g)?.length).toBe(1);
   });
 
   test('SH-09 palette strings gone from non-test src', () => {

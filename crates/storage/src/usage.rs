@@ -118,6 +118,20 @@ fn optional_decimal_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Dec
         .transpose()
 }
 
+/// `usage_attempt.cost_basis` of an attempt whose billing stayed unknown and which the reconciler
+/// settled as final at its reserved `max_cost`: an upper-bound estimate, never zero.
+pub const UPPER_BOUND: &str = "upper_bound";
+/// The basis after a later real figure replaced that upper bound (once).
+pub const UPPER_BOUND_CORRECTED: &str = "upper_bound_corrected";
+/// How long a capped attempt stays listed for the reconciler, so a late provider record can
+/// still correct it.
+const CORRECTION_WINDOW_HOURS: i32 = 24;
+
+/// How long after its `requested_at` (by the database clock) an attempt may stay `in_flight`
+/// before the reconciler treats it like a pending one: a crash between start and settle, or a
+/// settle that failed, must not hold the reservation and keep the receipt provisional for ever.
+pub const IN_FLIGHT_GRACE_MINUTES: i32 = 15;
+
 fn api(code: ErrorCode, message: impl Into<String>) -> StorageError {
     StorageError::Api(ApiError::new(code, message))
 }
@@ -677,6 +691,7 @@ async fn settle_in(
            output_tokens = $10, reasoning_tokens = $11, reasoning_billing = $12,
            tool_charges_usd = $13, estimated_cost_usd = $14, reported_cost_usd = $15,
            price_table_version = $16, pricing_sku = $17,
+           observed_latency_ms = COALESCE($18, observed_latency_ms),
            invoice_state = CASE WHEN $15 IS NULL THEN 'estimated' ELSE 'reported' END
           WHERE tenant_id = $1 AND attempt_id = $2",
     )
@@ -697,6 +712,7 @@ async fn settle_in(
     .bind(s.reported_cost)
     .bind(&s.price_table_version)
     .bind(&s.pricing_sku)
+    .bind(s.observed_latency_ms)
     .execute(&mut **tx)
     .await?;
 
@@ -805,8 +821,10 @@ pub async fn settle_attempt(
         .iter()
         .any(|t| *t < 0)
     });
-    if negative || negative_tokens {
-        return Err(invalid("Costs and token counts must not be negative."));
+    if negative || negative_tokens || s.observed_latency_ms.is_some_and(|ms| ms < 0) {
+        return Err(invalid(
+            "Costs, token counts and the latency must not be negative.",
+        ));
     }
     tx::with_retry(pool, tenant, |t| {
         let s = s.clone();
@@ -823,34 +841,66 @@ pub struct PendingAttempt {
     pub provider_type: String,
     pub provider_request_id: Option<String>,
     pub reserved_usd: String,
+    /// When the provider request was sent: the reconciler's grace period counts from here.
+    pub requested_at: DateTime<Utc>,
+    /// `upper_bound` for an attempt already settled at its reserved worst case: it is listed only
+    /// so that a late provider record can correct it, and is never capped again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<String>,
 }
 
-/// Attempts whose billing is still unknown, oldest first.
+/// Attempts whose billing is still unknown, oldest first: the pending ones and those left
+/// `in_flight` for longer than [`IN_FLIGHT_GRACE_MINUTES`]. They are followed by the attempts
+/// settled at their upper bound in the last day that carry a provider request id (a late
+/// provider record may still correct those).
 pub async fn list_pending(
     pool: &PgPool,
     tenant: TenantId,
 ) -> Result<Vec<PendingAttempt>, StorageError> {
+    type Row = (
+        Uuid,
+        Uuid,
+        String,
+        Option<String>,
+        Decimal,
+        DateTime<Utc>,
+        Option<String>,
+    );
     let mut t = tx::scoped_read(pool, tenant).await?;
-    let rows: Vec<(Uuid, Uuid, String, Option<String>, Decimal)> = sqlx::query_as(
-        "SELECT a.attempt_id, a.run_id, a.provider_type, a.provider_request_id, r.max_cost_usd
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT a.attempt_id, a.run_id, a.provider_type, a.provider_request_id, r.max_cost_usd,
+                a.requested_at, a.cost_basis
            FROM desk.usage_attempt a
            JOIN desk.usage_reservation r USING (tenant_id, reservation_id)
-          WHERE a.tenant_id = $1 AND a.finality = 'pending'
-          ORDER BY a.requested_at, a.attempt_id",
+          WHERE a.tenant_id = $1
+            AND (a.finality = 'pending'
+                 OR (a.finality = 'in_flight'
+                     AND a.requested_at < clock_timestamp() - make_interval(mins => $4))
+                 OR (a.finality = 'final' AND a.cost_basis = $2
+                     AND a.provider_request_id IS NOT NULL
+                     AND a.completed_at > clock_timestamp() - make_interval(hours => $3)))
+          ORDER BY a.finality = 'final', a.requested_at, a.attempt_id",
     )
     .bind(tenant.as_uuid())
+    .bind(UPPER_BOUND)
+    .bind(CORRECTION_WINDOW_HOURS)
+    .bind(IN_FLIGHT_GRACE_MINUTES)
     .fetch_all(&mut *t)
     .await?;
     t.commit().await?;
     Ok(rows
         .into_iter()
         .map(
-            |(attempt, run, provider_type, provider_request_id, reserved)| PendingAttempt {
-                attempt_id: AttemptId::from_uuid(attempt),
-                run_id: RunId::from_uuid(run),
-                provider_type,
-                provider_request_id,
-                reserved_usd: wire_cost(reserved),
+            |(attempt, run, provider_type, provider_request_id, reserved, requested_at, basis)| {
+                PendingAttempt {
+                    attempt_id: AttemptId::from_uuid(attempt),
+                    run_id: RunId::from_uuid(run),
+                    provider_type,
+                    provider_request_id,
+                    reserved_usd: wire_cost(reserved),
+                    requested_at,
+                    cost_basis: basis,
+                }
             },
         )
         .collect())
@@ -870,12 +920,32 @@ pub struct Reconcile {
     pub provider_request_id: Option<String>,
 }
 
-async fn reconcile_in(
+/// An attempt and its reservation, both locked, with the run's budgets locked before them.
+struct Locked {
+    run: RunId,
+    budgets: Budgets,
+    held: Held,
+    finality: String,
+    basis: Option<String>,
+    /// What the attempt is charged as it stands (a final attempt only).
+    charged: Option<Decimal>,
+    /// Still `in_flight` after [`IN_FLIGHT_GRACE_MINUTES`]: its billing is unknown, like a
+    /// pending attempt's.
+    stale_in_flight: bool,
+}
+
+impl Locked {
+    /// The attempt's billing is unknown and may be settled by the reconciler.
+    fn unknown(&self) -> bool {
+        self.finality == Finality::Pending.as_str() || self.stale_in_flight
+    }
+}
+
+async fn lock_attempt(
     tx: &mut Tx<'_>,
     tenant: TenantId,
     attempt: AttemptId,
-    r: Reconcile,
-) -> Result<SettleDto, StorageError> {
+) -> Result<Locked, StorageError> {
     let (run, reservation): (Uuid, Uuid) = sqlx::query_as(
         "SELECT run_id, reservation_id FROM desk.usage_attempt
           WHERE tenant_id = $1 AND attempt_id = $2",
@@ -886,8 +956,8 @@ async fn reconcile_in(
     .await?
     .ok_or(StorageError::NotFound("usage attempt"))?;
     let run = RunId::from_uuid(run);
-    let b = budgets(tx, tenant, run).await?;
-    lock_budgets(tx, tenant, &b).await?;
+    let budgets = budgets(tx, tenant, run).await?;
+    lock_budgets(tx, tenant, &budgets).await?;
     let (max_cost, state): (Decimal, String) = sqlx::query_as(
         "SELECT max_cost_usd, state FROM desk.usage_reservation
           WHERE tenant_id = $1 AND reservation_id = $2 FOR UPDATE",
@@ -896,21 +966,67 @@ async fn reconcile_in(
     .bind(reservation)
     .fetch_one(&mut **tx)
     .await?;
-    let current: String = sqlx::query_scalar(
-        "SELECT finality FROM desk.usage_attempt
-          WHERE tenant_id = $1 AND attempt_id = $2 FOR UPDATE",
+    type Current = (
+        String,
+        Option<String>,
+        Option<Decimal>,
+        Option<Decimal>,
+        Decimal,
+        bool,
+    );
+    let (finality, basis, reported, estimated, tools, stale_in_flight): Current = sqlx::query_as(
+        "SELECT finality, cost_basis, reported_cost_usd, estimated_cost_usd, tool_charges_usd,
+                finality = 'in_flight'
+                  AND requested_at < clock_timestamp() - make_interval(mins => $3)
+           FROM desk.usage_attempt WHERE tenant_id = $1 AND attempt_id = $2 FOR UPDATE",
     )
     .bind(tenant.as_uuid())
     .bind(attempt.as_uuid())
+    .bind(IN_FLIGHT_GRACE_MINUTES)
     .fetch_one(&mut **tx)
     .await?;
-    if current != Finality::Pending.as_str() {
+    let outstanding = outstanding_attempts(tx, tenant, reservation).await?;
+    let charged =
+        charge(reported, estimated, tools).filter(|_| finality == Finality::Final.as_str());
+    Ok(Locked {
+        run,
+        budgets,
+        held: Held {
+            reservation,
+            max_cost,
+            state,
+            outstanding,
+        },
+        finality,
+        basis,
+        charged,
+        stale_in_flight,
+    })
+}
+
+async fn reconcile_in(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    attempt: AttemptId,
+    r: Reconcile,
+) -> Result<SettleDto, StorageError> {
+    let l = lock_attempt(tx, tenant, attempt).await?;
+    // A pending attempt, or one settled at its upper bound that the real figure now corrects.
+    let capped = l.finality == Finality::Final.as_str() && l.basis.as_deref() == Some(UPPER_BOUND);
+    if !l.unknown() && !capped {
         return Err(api(
             ErrorCode::Conflict,
             "The usage attempt is not pending.",
         ));
     }
-    let outstanding = outstanding_attempts(tx, tenant, reservation).await?;
+    // An attempt left in flight never reported an outcome: it is settled at a known cost or
+    // capped at its reservation (`cap_pending`), never found unbilled from here.
+    if l.stale_in_flight && r.finality == ReconcileFinality::Failed {
+        return Err(api(
+            ErrorCode::Conflict,
+            "An attempt left in flight has unknown billing: it cannot be settled as unbilled.",
+        ));
+    }
     let (finality, cost) = match r.finality {
         ReconcileFinality::Final => (Finality::Final, Some(r.cost_usd)),
         ReconcileFinality::Failed => (Finality::FailedUnbilled, None),
@@ -919,7 +1035,8 @@ async fn reconcile_in(
     sqlx::query(
         "UPDATE desk.usage_attempt SET finality = $3, completed_at = clock_timestamp(),
            reported_cost_usd = $4, provider_request_id = COALESCE($5, provider_request_id),
-           invoice_state = 'reconciled'
+           invoice_state = 'reconciled',
+           cost_basis = CASE WHEN cost_basis IS NULL THEN NULL ELSE $6 END
           WHERE tenant_id = $1 AND attempt_id = $2",
     )
     .bind(tenant.as_uuid())
@@ -927,15 +1044,15 @@ async fn reconcile_in(
     .bind(finality.as_str())
     .bind(cost)
     .bind(&r.provider_request_id)
+    .bind(UPPER_BOUND_CORRECTED)
     .execute(&mut **tx)
     .await?;
-    let held = Held {
-        reservation,
-        max_cost,
-        state,
-        outstanding,
+    // The budgets already carry what a capped attempt was charged: only the difference moves.
+    let booked = match (capped, l.charged) {
+        (true, Some(before)) => Some(cost.unwrap_or_default() - before),
+        _ => cost,
     };
-    close_out(tx, tenant, run, &b, held, cost).await?;
+    close_out(tx, tenant, l.run, &l.budgets, l.held, booked).await?;
     Ok(SettleDto {
         attempt_id: attempt,
         finality,
@@ -944,7 +1061,8 @@ async fn reconcile_in(
 }
 
 /// Settles a pending attempt from the provider's later usage record. A failed call was not billed,
-/// so it carries no cost.
+/// so it carries no cost. An attempt that was settled at its upper bound (`cap_pending`) is
+/// corrected the same way, once.
 pub async fn reconcile_attempt(
     pool: &PgPool,
     tenant: TenantId,
@@ -964,6 +1082,86 @@ pub async fn reconcile_attempt(
         Box::pin(reconcile_in(t, tenant, attempt, r))
     })
     .await
+}
+
+async fn cap_in(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    attempt: AttemptId,
+) -> Result<SettleDto, StorageError> {
+    let l = lock_attempt(tx, tenant, attempt).await?;
+    if l.finality == Finality::Final.as_str() && l.basis.as_deref() == Some(UPPER_BOUND) {
+        // a replay
+        return Ok(SettleDto {
+            attempt_id: attempt,
+            finality: Finality::Final,
+            cost: l.charged.map(wire_cost),
+        });
+    }
+    // A pending attempt, or one left in flight beyond its grace period (round 5, D).
+    if !l.unknown() {
+        return Err(api(
+            ErrorCode::Conflict,
+            "The usage attempt is not pending.",
+        ));
+    }
+    // m1: unknown billing is never booked as zero. A reservation of 0.00 (a zero-rate tariff, a
+    // per-call cap of 0) has no worst case to charge, so a real provider's attempt is not capped:
+    // it stays pending until its billing is learned (`reconcile_attempt`). A fixture attempt
+    // makes no call and its zero is its real cost.
+    if l.held.max_cost <= Decimal::ZERO {
+        let provider: String = sqlx::query_scalar(
+            "SELECT provider_type FROM desk.usage_attempt WHERE tenant_id = $1 AND attempt_id = $2",
+        )
+        .bind(tenant.as_uuid())
+        .bind(attempt.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        if provider != "fixture" {
+            return Err(api(
+                ErrorCode::Conflict,
+                "The reservation holds no amount: unknown billing cannot be capped at zero. \
+                 The attempt stays pending.",
+            ));
+        }
+    }
+    // Only the finality, the amount and its basis change: usage recorded earlier (a reply with
+    // tokens but no price) stays as it is. The charge is the reserved worst case exactly.
+    sqlx::query(
+        "UPDATE desk.usage_attempt SET finality = 'final', completed_at = clock_timestamp(),
+           reported_cost_usd = NULL,
+           estimated_cost_usd = GREATEST($3 - tool_charges_usd, 0),
+           tool_charges_usd = LEAST(tool_charges_usd, $3),
+           invoice_state = 'estimated', cost_basis = $4
+          WHERE tenant_id = $1 AND attempt_id = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(attempt.as_uuid())
+    .bind(l.held.max_cost)
+    .bind(UPPER_BOUND)
+    .execute(&mut **tx)
+    .await?;
+    let cost = l.held.max_cost;
+    close_out(tx, tenant, l.run, &l.budgets, l.held, Some(cost)).await?;
+    Ok(SettleDto {
+        attempt_id: attempt,
+        finality: Finality::Final,
+        cost: Some(wire_cost(cost)),
+    })
+}
+
+/// Gives a pending attempt a bounded life (R-F F10): when its billing cannot be learned (the
+/// provider has no cost lookup, or the lookup kept failing), the reconciler settles it as final
+/// at the reserved `max_cost`, with cost basis `upper_bound`. Unknown billing is never booked as
+/// zero, and never above what was reserved: with a reservation of 0.00 a real provider's attempt
+/// is refused (409) and stays pending (m1). This releases the hold down to that amount and lets
+/// the run's receipt go final; `reconcile_attempt` may still correct it from a later real figure.
+pub async fn cap_pending(
+    pool: &PgPool,
+    tenant: TenantId,
+    attempt: AttemptId,
+) -> Result<SettleDto, StorageError> {
+    tx::with_retry(pool, tenant, |t| Box::pin(cap_in(t, tenant, attempt))).await
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 ---
 title: "Ennead UI"
-description: "What the Ennead web app is, the rule that it matches the v8 reference exactly, and the two principles that govern it (server-owned economics, money as strings)."
+description: "What the Ennead web app is, the rule that it matches the v10 reference exactly, and the two principles that govern it (server-owned economics, money as strings)."
 ---
 
 Ennead is the web UI of the Agent Trading Desk. It lives in `apps/desk-web` (React 19, TypeScript, Vite) and shows every step of a run: the research crew's work, the trade plan, the deterministic gate result, orders and fills, the receipt, and the safety controls. It does not decide anything. Agents propose, the Rust crates decide, size and execute, and Ennead renders what the server says.
@@ -11,20 +11,20 @@ The UI has a Paper / Live switch, but the switch only selects which book you are
 
 </Callout>
 
-## "Exact as is" to the v8 reference
+## "Exact as is" to the v10 reference
 
-The visual and structural source of truth is a single static mock, `docs/design/ennead-v8-reference.html` ("Ennead_8", supplied 2026-12-01). It supersedes `docs/design/ennead-reference.html` (Ennead_3) and `docs/design/ennead-v7-reference.html` (Ennead_7), which stay unmodified as history. The rule for the app is:
+The visual and structural source of truth is a single static mock, `docs/design/ennead-v10-reference.html` ("Ennead_10", supplied 2026-12-01). It supersedes `docs/design/ennead-reference.html` (Ennead_3) and `docs/design/ennead-v7-reference.html` (Ennead_7), which stay unmodified as history. The rule for the app is:
 
 - Components emit the same DOM, class names, copy, routes, themes and breakpoints as the mock.
-- `apps/desk-web/src/styles/ennead8.css` is a byte-for-byte copy of the reference's `<style>` block. It is never edited (see [Design system](/docs/ui/design-system)).
+- `apps/desk-web/src/styles/ennead10.css` is a byte-for-byte copy of the reference's `<style>` block. It is never edited (see [Design system](/docs/ui/design-system)).
 - New states the spec needs reuse existing classes and never change existing elements.
 - Where the real product must differ from the mock (the mock simulates a broker in the browser; the app talks to a real backend), the difference is a recorded deviation in `apps/desk-web/e2e/deviations.ts`, rendered into `tests/ui-parity/DEVIATIONS.md`. Nothing else is masked by the parity run.
 
-The retired directions stay untouched and unimported: `apps/desk-web/src/styles/vector.css`, `ennead.css`, `ennead7.css` and the `apps/desk-web/v2/` tree. The v8 design documents and the rulings that resolved their open questions are in `docs/superpowers/specs/ennead7/` (`03-rulings.md` is the one to read first).
+The retired directions stay untouched and unimported: `apps/desk-web/src/styles/vector.css`, `ennead.css`, `ennead7.css`, `ennead8.css` and the `apps/desk-web/v2/` tree. The v8 design documents and the rulings that resolved their open questions are in `docs/superpowers/specs/ennead7/` (`03-rulings.md` is the one to read first).
 
 <Callout type="info" title="Stale wording in DESIGN.md and PRODUCT.md">
 
-`DESIGN.md` still names `ennead.css` and `docs/design/ennead-reference.html` as the guarded source, and `PRODUCT.md` says "Live trading is disabled". Both predate the v8 reference and the gated live build. The code (`apps/desk-web/src/main.tsx` imports only `ennead8.css`; `apps/desk-web/src/__tests__/ennead8-css.test.ts` guards it) and `CLAUDE.md` are authoritative.
+`DESIGN.md` still names `ennead.css` and `docs/design/ennead-reference.html` as the guarded source, and `PRODUCT.md` says "Live trading is disabled". Both predate the v10 reference and the gated live build. The code (`apps/desk-web/src/main.tsx` imports only `ennead10.css`; `apps/desk-web/src/__tests__/ennead10-css.test.ts` guards it) and `CLAUDE.md` are authoritative.
 
 </Callout>
 
@@ -57,7 +57,7 @@ The 17 routes grouped as the rail groups them, with the API endpoints that feed 
 </Card>
 
 <Card title="Design system" href="/docs/ui/design-system">
-Colour, agent hues, typography, radii and the component classes of `ennead8.css`.
+Colour, agent hues, typography, radii and the component classes of `ennead10.css`.
 </Card>
 
 <Card title="Live mode" href="/docs/ui/live-mode">

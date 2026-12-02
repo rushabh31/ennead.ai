@@ -49,6 +49,11 @@ pub struct RunDto {
     pub created_at: DateTime<Utc>,
     pub decision_id: Option<DecisionId>,
     pub reason: Option<String>,
+    /// Why the run ended, as a code (`workflow_run.terminal_reason_code`): a gate code, a research
+    /// abstention code or a Market-run code. Absent while the run has none, so a run without one
+    /// serialises exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason_code: Option<String>,
     pub shares_held: i64,
     pub profile_pins: Value,
     /// `market` for a Market run (0015); absent for a fixture run, whose responses are unchanged.
@@ -68,7 +73,7 @@ pub struct RunPage {
 /// Runs of standard accounts, with the latest decision and the shares held.
 const SELECT: &str = "SELECT r.run_id, r.display_id, r.account_id, r.environment::text AS env,
         r.mandate_id, r.mandate_revision, v.name AS mandate_name, v.authority, r.status, r.variant,
-        r.fixture, r.created_at, r.reason, r.profile_pins, r.run_source, r.market_symbol,
+        r.fixture, r.created_at, r.reason, r.terminal_reason_code, r.profile_pins, r.run_source, r.market_symbol,
         (SELECT d.decision_id FROM desk.decision d
           WHERE d.tenant_id = r.tenant_id AND d.run_id = r.run_id
           ORDER BY (d.status = 'superseded'), d.created_at DESC, d.decision_id LIMIT 1) AS decision_id,
@@ -103,6 +108,7 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<RunDto, StorageError> {
             .try_get::<Option<Uuid>, _>("decision_id")?
             .map(DecisionId::from_uuid),
         reason: r.try_get("reason")?,
+        terminal_reason_code: r.try_get("terminal_reason_code")?,
         shares_held: r.try_get("shares_held")?,
         profile_pins: r.try_get("profile_pins")?,
         run_source: r
@@ -692,11 +698,20 @@ async fn room_extras(
     .bind(run.as_uuid())
     .fetch_all(&mut **tx)
     .await?;
+    let mandate_limits: Option<(Decimal, Decimal)> = sqlx::query_as(
+        "SELECT planned_loss_usd, stress_limit_usd FROM desk.mandate_version
+          WHERE tenant_id = desk.current_tenant() AND mandate_id = $1 AND revision = $2",
+    )
+    .bind(p.mandate_id.as_uuid())
+    .bind(p.mandate_revision)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(runs_room::RoomExtras {
         strategy_names,
         symbols,
         crew_stop: Some(p.stop_trigger),
         crew_stress_exit: Some(p.stress_exit_price),
+        mandate_limits,
     })
 }
 

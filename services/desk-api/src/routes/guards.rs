@@ -6,11 +6,12 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use domain::error::{ApiError, ErrorCode};
 use domain::ids::AccountId;
 use futures::FutureExt;
 use storage::guards::{self, Guards};
 use storage::orders_bulk::{self, CancelWorkingDto};
-use storage::tx;
+use storage::{tx, StorageError};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -44,9 +45,30 @@ async fn put_guards(
     ApiJson(input): ApiJson<Guards>,
 ) -> ApiResult<Json<Guards>> {
     principal.require("risk:pause")?;
+    // R-G 9: switching a guard OFF weakens a safety control, so it needs the mandate scope;
+    // switching one on (or leaving it) stays with `risk:pause`. The comparison with the stored
+    // guards is made inside the same transaction as the save (and its retries), so a concurrent
+    // change cannot slip a switch-off past the scope check.
+    let may_switch_off = principal.require("mandate:activate").is_ok();
     let p = principal.ctx();
     let saved = tx::with_retry(&state.pool, p.tenant, move |t| {
-        async move { guards::save(t, &p, account, input).await }.boxed()
+        let p = p;
+        async move {
+            let current = guards::get(t, account).await?;
+            let switches_off = (current.daily_loss && !input.daily_loss)
+                || (current.stale_data && !input.stale_data)
+                || (current.agent_timeout && !input.agent_timeout)
+                || (current.uncovered && !input.uncovered)
+                || (current.authority_expiry && !input.authority_expiry);
+            if switches_off && !may_switch_off {
+                return Err(StorageError::Api(ApiError::new(
+                    ErrorCode::Forbidden,
+                    "Missing scope mandate:activate.",
+                )));
+            }
+            guards::save(t, &p, account, input).await
+        }
+        .boxed()
     })
     .await?;
     Ok(Json(saved))
@@ -180,5 +202,46 @@ mod trading_tests {
             app.request(Method::POST, &cancel, None, &headers).await.0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn trading_guards_switching_off_needs_mandate_activate(pool: PgPool) {
+        let app = TestApp::new(pool).await;
+        let account = app.seeded.ids.paper_account;
+        let path = format!("/v1/accounts/{account}/guards");
+        let token = storage::seed::issue_session(
+            &app.pool,
+            app.seeded.ids.tenant,
+            app.seeded.ids.user,
+            &["research:read", "risk:pause"],
+            1,
+        )
+        .await
+        .unwrap();
+        let auth = format!("Bearer {token}");
+        let headers = [("authorization", auth.as_str())];
+        let mut off = all_on();
+        off["stale_data"] = json!(false);
+        let (status, _) = app
+            .request(Method::PUT, &path, Some(off.clone()), &headers)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(app.get(&path).await.1, all_on());
+        // A full-scope caller switches it off; the narrow one may switch it back on.
+        assert_eq!(
+            app.request(Method::PUT, &path, Some(off.clone()), &[])
+                .await
+                .0,
+            StatusCode::OK
+        );
+        // Re-saving the same (already off) body is not a switch-off.
+        assert_eq!(
+            app.request(Method::PUT, &path, Some(off), &headers).await.0,
+            StatusCode::OK
+        );
+        let (status, saved) = app
+            .request(Method::PUT, &path, Some(all_on()), &headers)
+            .await;
+        assert_eq!((status, saved), (StatusCode::OK, all_on()));
     }
 }

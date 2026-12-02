@@ -90,6 +90,7 @@ fn alpaca_worker(desk: &Desk, venue: &MockAlpaca) -> Worker {
             reconcile_interval: Duration::from_secs(1),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: false,
         },
         shutdown.clone(),
     ));

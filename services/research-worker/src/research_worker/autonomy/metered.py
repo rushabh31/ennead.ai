@@ -47,6 +47,7 @@ from research_worker.models import (
 log = logging.getLogger(__name__)
 
 ATTEMPTS_PER_LEASE = 100  # as gateway/registry.py
+COUNTS = ("uncached_input", "cached_input", "cache_write", "output")
 SPEND_REFUSALS = ("BUDGET_EXHAUSTED", "PROFILE_REVOKED", "FORBIDDEN")
 
 
@@ -134,15 +135,23 @@ class MeteredTurns:
             finality = "failed_unbilled" if e.billed is False else "pending"
             self._settle(attempt_id, UsageSettle(finality=finality, raw_usage=None))
             raise
-        except ProviderError:
-            self._settle(attempt_id, UsageSettle(finality="failed_unbilled", raw_usage=None))
+        except ProviderError as e:
+            # unknown billing is never booked as zero: only a certain "not run" is unbilled
+            finality = "failed_unbilled" if e.billed is False else "pending"
+            self._settle(attempt_id, UsageSettle(finality=finality, raw_usage=None))
             raise
         except Exception:
             # unknown outcome: keep the reservation
             self._settle(attempt_id, UsageSettle(finality="pending", raw_usage=None))
             raise
         latency = int((time.monotonic() - began) * 1000)
-        self._settle(attempt_id, self._usage(provider_type, turn, latency))
+        try:
+            settle = self._usage(provider_type, turn, latency)
+        except Exception:
+            # the provider was paid: settle it as unknown, never raise and repeat the turn
+            log.exception("could not normalise usage for attempt %s", attempt_id)
+            settle = UsageSettle(finality="pending", raw_usage=None)
+        self._settle(attempt_id, settle)
         return turn
 
     def _usage(self, provider_type: str, turn: Turn, latency_ms: int) -> UsageSettle:
@@ -158,10 +167,16 @@ class MeteredTurns:
         if not turn.usage:
             return UsageSettle(finality="pending", **fields)  # unknown billing is never zero
         try:
-            usage = anthropic_usage(turn.usage)
+            counts = turn.usage
+            if counts.get("input_tokens") is None or counts.get("output_tokens") is None:
+                raise ValueError("the prompt or completion count is missing")
+            usage = anthropic_usage(counts)
+            if min(vars(usage)[k] for k in COUNTS) < 0 or turn.cost < 0:
+                raise ValueError("a negative count or cost")
+            payload = NormalizedUsagePayload(**vars(usage))
         except (KeyError, TypeError, ValueError):
             return UsageSettle(finality="pending", **fields)
-        fields["normalized"] = NormalizedUsagePayload(**vars(usage))
+        fields["normalized"] = payload
         fields["estimated_cost"] = wire(turn.cost)
         tariff = getattr(self.inner, "tariff", None)
         if tariff is not None:
@@ -172,7 +187,9 @@ class MeteredTurns:
         try:
             self.api.settle_usage_attempt(self.ctx.tenant_id, attempt_id, settle)
         except ApiError:
-            # the attempt stays pending server-side with its reservation held
+            # The attempt stays as it is server-side (in flight, its reservation held). The desk
+            # lists an attempt left in flight for 15 minutes with the pending ones, and the
+            # reconciler caps it at its reserved upper bound: never zero, never for ever.
             log.exception("could not settle usage attempt %s", attempt_id)
 
 
