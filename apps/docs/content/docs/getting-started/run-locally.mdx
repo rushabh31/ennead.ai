@@ -50,7 +50,13 @@ Already ran `init` before? It refuses with `deploy/secrets exists: refusing to o
 echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
 ```
 
-The link works once per database: after you sign up, sign in normally.
+The link works once per database and signs the browser in for 12 hours. To sign in again later, make a new link:
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml run --rm --no-deps migrate register-setup-token /run/secrets/setup_token
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
 
 **2. Build and start.** `--build` matters: without it an old local image is reused even if the code changed.
 

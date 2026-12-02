@@ -113,7 +113,15 @@ Every line should say `ok`, with `gateway ... alpaca_paper` and `market feed ...
 echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
 ```
 
-Open the printed link and create your sign-in. The link works once; afterwards sign in at `http://127.0.0.1:8080`.
+Open the printed link. It signs this browser in for 12 hours; until then `http://127.0.0.1:8080` opens the desk directly. The link works only once.
+
+**Signed out later?** Make a new link (it works once, within 24 hours):
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml run --rm --no-deps migrate register-setup-token /run/secrets/setup_token
+echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
 
 The desk now routes every order to your Alpaca paper account. You can follow orders and fills in Alpaca's paper dashboard too.
 
