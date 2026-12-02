@@ -239,8 +239,34 @@ pub async fn advance_if(
     run: RunId,
     from: u32,
 ) -> Result<bool, StorageError> {
+    advance_if_with(pool, tenant, None, run, from).await
+}
+
+/// `advance_if` for the account's writer: refused with `Fenced` inside the same transaction
+/// unless `epoch` is still the account's writer epoch (R-D 11).
+pub async fn advance_if_fenced(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    epoch: i64,
+    run: RunId,
+    from: u32,
+) -> Result<bool, StorageError> {
+    advance_if_with(pool, tenant, Some((account, epoch)), run, from).await
+}
+
+async fn advance_if_with(
+    pool: &PgPool,
+    tenant: TenantId,
+    fence: Option<(AccountId, i64)>,
+    run: RunId,
+    from: u32,
+) -> Result<bool, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
         async move {
+            if let Some((account, epoch)) = fence {
+                crate::lease::check(tx, account, epoch).await?;
+            }
             let clock = read_clock(tx, run, true).await?;
             let decision = latest_decision(tx, run).await?;
             if clock.bar != from
@@ -399,6 +425,25 @@ pub async fn run_state(
 pub async fn settle_bar(pool: &PgPool, tenant: TenantId, run: RunId) -> Result<(), StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
         async move { settle_bar_tx(tx, tenant, run).await }.boxed()
+    })
+    .await
+}
+
+/// `settle_bar` for the account's writer: refused with `Fenced` inside the same transaction
+/// unless `epoch` is still the account's writer epoch (R-D 11).
+pub async fn settle_bar_fenced(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    epoch: i64,
+    run: RunId,
+) -> Result<(), StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move {
+            crate::lease::check(tx, account, epoch).await?;
+            settle_bar_tx(tx, tenant, run).await
+        }
+        .boxed()
     })
     .await
 }
@@ -583,6 +628,26 @@ pub async fn market_tick(
 ) -> Result<MarketTick, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
         async move { market_tick_tx(tx, tenant, run, now).await }.boxed()
+    })
+    .await
+}
+
+/// `market_tick` for the account's writer: refused with `Fenced` inside the same transaction
+/// unless `epoch` is still the account's writer epoch (R-D 11).
+pub async fn market_tick_fenced(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    epoch: i64,
+    run: RunId,
+    now: DateTime<Utc>,
+) -> Result<MarketTick, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move {
+            crate::lease::check(tx, account, epoch).await?;
+            market_tick_tx(tx, tenant, run, now).await
+        }
+        .boxed()
     })
     .await
 }

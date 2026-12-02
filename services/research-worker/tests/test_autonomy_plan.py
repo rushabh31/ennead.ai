@@ -143,11 +143,36 @@ def test_entry_needs_own_issuer_release(item: dict[str, Any]) -> None:
     assert any("issuer release" in e for e in errs)
 
 
-def test_entry_accepts_issuer_release_among_others() -> None:
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"ref": "E-2@1", "instrument_id": KITE, "category": "commentary"},
+        {
+            "ref": "E-2@1",
+            "instrument_id": KITE,
+            "category": "syndication",
+            "syndicated_of": "release-v1",
+        },
+        {"ref": "E-2@1", "instrument_id": "SYN:OTHER", "category": "issuer_release"},
+    ],
+)
+def test_entry_rejects_any_cited_ref_that_is_not_an_issuer_release(other: dict[str, Any]) -> None:
+    """The desk refuses a proposal unless EVERY cited ref is a confirmed issuer release about
+    the instrument (422, the run ends TERMS_INVALID): the model is told here, by ref, so that it
+    can drop the copy or the commentary and propose again."""
+    e = env([{"ref": "E-1@1", "instrument_id": KITE, "category": "issuer_release"}, other])
+    errs = e.check_entry(plan(evidence_refs=["E-1@1", "E-2@1"]))
+    assert len(errs) == 1 and "E-2@1" in errs[0] and "E-1@1" not in errs[0]
+    assert "issuer release" in errs[0]
+    # without the other ref the plan fits
+    assert e.check_entry(plan(evidence_refs=["E-1@1"])) == []
+
+
+def test_entry_accepts_several_issuer_releases() -> None:
     e = env(
         [
             {"ref": "E-1@1", "instrument_id": KITE, "category": "issuer_release"},
-            {"ref": "E-2@1", "instrument_id": KITE, "category": "commentary"},
+            {"ref": "E-2@1", "instrument_id": KITE, "category": "issuer_release"},
         ]
     )
     assert e.check_entry(plan(evidence_refs=["E-2@1", "E-1@1"])) == []

@@ -28,6 +28,13 @@ pub const NOT_DISABLED: &str = "The provider is not disabled.";
 pub const BAD_REASON: &str = "Enter a reason of 1 to 500 characters.";
 pub const CHECK_FINISHED: &str = "The check already finished with a different result.";
 pub const DRAFT_CHANGED: &str = "The draft changed since the check was queued.";
+/// Refusal of the credential of a connection that has not passed its check since its last change.
+pub const NOT_VERIFIED: &str =
+    "The provider connection is not verified. Test the connection first.";
+/// Start of the 409 that names the published profiles a connection change would retarget.
+pub const IN_USE: &str = "Published agent profiles use this connection";
+/// Most model identifiers a passed provider check adds to a connection.
+const MAX_PROBED_MODELS: usize = 100;
 /// Most a queued provider probe may spend, in USD.
 pub const PROBE_SPEND_LIMIT_USD: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
@@ -290,6 +297,61 @@ fn validate(input: &ProviderInput, retained: &[String]) -> Result<Clean, Storage
     })
 }
 
+/// R-F F4: a published profile (and every run that pins a revision) reads its provider's current
+/// type, endpoint and credential method. Changing any of them would send those roles somewhere
+/// they were never tested, so the save is refused and names them; the profiles are republished
+/// on another connection first, or a new connection is created. A name, model list or vault
+/// reference change stays possible. Not covered: a superseded revision pinned only by a run
+/// that has ended (its outcome review, or a Market run's commentary); such a call still needs
+/// the changed connection to pass its check again before any credential is served.
+async fn refuse_retarget(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    before: &ProviderRow,
+    input: &ProviderInput,
+) -> Result<(), StorageError> {
+    let kind = TYPES
+        .iter()
+        .find(|(_, label)| *label == input.provider_type)
+        .map(|(kind, _)| *kind);
+    // Compared as URLs: a seeded endpoint is stored as written, a saved one normalised.
+    let endpoint = url::Url::parse(input.endpoint.trim()).ok();
+    let stored = url::Url::parse(&before.endpoint).ok();
+    // An input that does not parse is refused by `validate` with its own message.
+    let same = kind.is_none_or(|k| k == before.kind)
+        && endpoint.is_none_or(|e| Some(e) == stored)
+        && input.method == before.method;
+    if same {
+        return Ok(());
+    }
+    // In use: a published revision, or any revision a run that has not ended still pins.
+    let users: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT v.profile_id FROM desk.model_profile_version v
+          WHERE v.tenant_id = $1 AND (v.provider_id = $2 OR v.fallback_provider_id = $2)
+            AND (v.status = 'published' OR EXISTS (
+                  SELECT 1 FROM desk.workflow_run r
+                   CROSS JOIN LATERAL jsonb_array_elements(r.profile_pins) pin
+                   WHERE r.tenant_id = v.tenant_id
+                     AND r.status NOT IN ('Closed','Declined','Abstained')
+                     AND pin->>'profile_id' = v.profile_id
+                     AND (pin->>'revision')::int = v.revision))
+          ORDER BY v.profile_id",
+    )
+    .bind(tenant.as_uuid())
+    .bind(before.id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    if users.is_empty() {
+        return Ok(());
+    }
+    Err(StorageError::Conflict(format!(
+        "{IN_USE}: {}. Its type, endpoint and credential method cannot change while they do \
+         (or while a run that has not ended pins them). Add a new connection, or publish those \
+         profiles on another connection first.",
+        users.join(", ")
+    )))
+}
+
 /// Creates (`id = None`) or updates a provider. It is unverified until probed, and every draft
 /// has to be tested again.
 pub async fn save(
@@ -300,7 +362,8 @@ pub async fn save(
 ) -> Result<ProviderRow, StorageError> {
     let retained: Vec<String> = match id {
         Some(id) => {
-            get(tx, id).await?;
+            let before = get(tx, id).await?;
+            refuse_retarget(tx, tenant, &before, input).await?;
             sqlx::query_scalar(
                 "SELECT DISTINCT model FROM desk.model_profile_version
                   WHERE tenant_id = $1 AND provider_id = $2 AND status = 'published'",
@@ -481,11 +544,22 @@ const MODELS: [(&str, &str, &str); 8] = [
 /// `ModelCapabilities.source` of a model the registry does not list.
 pub const TYPE_DEFAULT_SOURCE: &str = "provider_type_default";
 
+/// Groq model ids that accept `reasoning_effort` low/medium/high. Needs verification against
+/// the real API: Groq documents the parameter for its `openai/gpt-oss-*` models; every other
+/// Groq model is treated as having no reasoning control (R-F F3).
+const GROQ_EFFORT_PREFIX: &str = "openai/gpt-oss";
+
 /// The model's reasoning control, and whether the registry lists the model. An unlisted model
-/// gets its provider type's default.
+/// gets its provider type's default, except on Groq, where reasoning is a property of the
+/// model: an unknown Groq model has no reasoning control.
 pub fn model_reasoning(kind: &str, model: &str) -> (ReasoningDto, bool) {
     match MODELS.iter().find(|(k, m, _)| *k == kind && *m == model) {
         Some((_, _, like)) => (reasoning(like), true),
+        None if kind == "groq" && !model.starts_with(GROQ_EFFORT_PREFIX) => {
+            let mut none = reasoning("custom");
+            none.help = Some("This model has no reasoning control.".into());
+            (none, false)
+        }
         None => (reasoning(kind), false),
     }
 }
@@ -816,6 +890,73 @@ pub async fn probe_or_queue(
     get(tx, id).await
 }
 
+/// R-F F3: the provider's own model list (`detail.models` of a passed probe) becomes selectable
+/// on the connection, so no list of real model ids is kept in the seed. Ids are appended after
+/// the existing ones (the first model is the fallback model of profiles that fall back to this
+/// connection, so the order never changes) and `updated_at` stays, like the verification itself.
+async fn add_probed_models(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    provider: ProviderId,
+    detail: &Value,
+) -> Result<(), StorageError> {
+    let mut models: Vec<String> = sqlx::query_scalar(
+        "SELECT models FROM desk.model_provider
+          WHERE tenant_id = $1 AND provider_id = $2 FOR UPDATE",
+    )
+    .bind(tenant.as_uuid())
+    .bind(provider.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    let known = models.len();
+    let probed = detail["models"].as_array().into_iter().flatten();
+    for id in probed.filter_map(Value::as_str).take(MAX_PROBED_MODELS) {
+        // the connection form lists models comma-separated
+        let usable = !id.is_empty()
+            && id.len() <= 200
+            && id.trim() == id
+            && !id.contains(',')
+            && !id.chars().any(char::is_control);
+        if usable && !models.iter().any(|m| m == id) {
+            models.push(id.to_string());
+        }
+    }
+    if models.len() > known {
+        sqlx::query(
+            "UPDATE desk.model_provider SET models = $3
+              WHERE tenant_id = $1 AND provider_id = $2",
+        )
+        .bind(tenant.as_uuid())
+        .bind(provider.as_uuid())
+        .bind(&models)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// How long a queued provider probe may ask for the credential of an unverified connection (m2).
+pub const PROBE_CREDENTIAL_WINDOW_SECS: i64 = 300;
+
+/// Whether a provider check is queued for the connection as it now stands: the one case in which
+/// the credential of an unverified connection is served (to the check itself). m2: only while the
+/// probe is younger than [`PROBE_CREDENTIAL_WINDOW_SECS`] on the database clock; an older probe
+/// that never ran serves nothing (the user checks the connection again).
+pub async fn probe_is_queued(tx: &mut Tx<'_>, id: ProviderId) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.model_check c
+            JOIN desk.model_provider p USING (tenant_id, provider_id)
+           WHERE c.tenant_id = desk.current_tenant() AND c.provider_id = $1
+             AND c.kind = 'provider_probe' AND c.status = 'queued'
+             AND c.created_at >= p.updated_at
+             AND c.created_at > now() - make_interval(secs => $2))",
+    )
+    .bind(id.as_uuid())
+    .bind(PROBE_CREDENTIAL_WINDOW_SECS as f64)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 /// Stores the worker's result. A pass within the spend limit verifies the provider or marks the
 /// draft tested, unless either changed (or was disabled) after the check was queued. A cost over
 /// the limit is stored as failed.
@@ -901,6 +1042,7 @@ pub async fn submit_check_result(
             .await?
             .rows_affected();
             if verified == 1 {
+                add_probed_models(tx, tenant, provider, &detail).await?;
                 log(tx, tenant, &format!("{name} · Passed provider check")).await?;
             }
         }

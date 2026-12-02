@@ -76,8 +76,8 @@ The hook `.claude/hooks/guard-paths.sh` enforces most of this for Claude Code ed
 | Path | Hook decision | Why |
 |---|---|---|
 | `docs/requirements/**` | deny | Read-only spec input. Report gaps instead |
-| `apps/desk-web/src/styles/vector.css`, `ennead.css`, `ennead7.css`, `ennead8.css` | deny | sha256-checked copies of the UI reference styles |
-| `docs/design/ennead-reference.html`, `ennead-v7-reference.html`, `ennead-v8-reference.html` | deny | The UI references stay unmodified |
+| `apps/desk-web/src/styles/vector.css`, `ennead.css`, `ennead7.css`, `ennead8.css`, `ennead10.css` | deny | sha256-checked copies of the UI reference styles |
+| `docs/design/ennead-reference.html`, `ennead-v7-reference.html`, `ennead-v8-reference.html`, `ennead-v10-reference.html` | deny | The UI references stay unmodified |
 | `.env`, `.env.*`, `secrets/**` | deny | Secrets |
 | `Cargo.lock`, `apps/desk-web/pnpm-lock.yaml`, `services/research-worker/uv.lock` | deny | Change only through the package manager, when asked |
 | `db/migrations/0001` to `0006` | ask | Frozen; new changes go in a new numbered file |
@@ -117,4 +117,4 @@ Do not call work done if a check failed or did not run. If PostgreSQL is down, s
 
 ## Adding to the UI
 
-The UI follows the Ennead v8 reference (`docs/design/ennead-v8-reference.html`). Components emit the same DOM, classes, copy, routes, themes and breakpoints. New states reuse existing classes and never change existing elements. Money in the UI is server data kept as strings; the app never computes fills, receipts, equity, gates or costs in the browser. See the [UI section](/docs/ui).
+The UI follows the Ennead v10 reference (`docs/design/ennead-v10-reference.html`). Components emit the same DOM, classes, copy, routes, themes and breakpoints. New states reuse existing classes and never change existing elements. Money in the UI is server data kept as strings; the app never computes fills, receipts, equity, gates or costs in the browser. See the [UI section](/docs/ui).

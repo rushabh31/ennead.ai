@@ -28,14 +28,14 @@ test.describe('[shell] rail', () => {
       await expect(links.nth(i)).toHaveAttribute('aria-current', 'page');
       await expect(page.locator('#nav [aria-current="page"]')).toHaveCount(1);
       await expect(page.locator('#crumb')).toHaveText(NAMES[i]!);
-      await expect(page).toHaveTitle(NAMES[i] + ' · Ennead');
+      await expect(page).toHaveTitle(NAMES[i] + ' · Ennead AI');
       await expect(ready(page, ROUTES[i]!)).toBeVisible();
     }
   });
 
   test('the brand link goes to the desk', async ({ page }) => {
     await open(page, 'audit');
-    await page.getByRole('link', { name: 'Ennead home' }).click();
+    await page.getByRole('link', { name: 'Ennead AI home' }).click();
     await expect.poll(() => hash(page)).toBe('#desk');
   });
 

@@ -136,7 +136,21 @@ async function selectRunInRoom(page: Page, r: Started) {
 
 // ---------------------------------------------------------------- R-01
 
+/**
+ * The tenant's read budget is one token bucket of 240 that refills 4 a second (services/desk-api/src/ratelimit.rs,
+ * READS_PER_MINUTE), shared by every page and by the harness's own calls on this stack. This file runs after
+ * 00-boot … 70-v8, which reload and poll heavily and can leave the bucket near empty. A fresh Desk was counted at
+ * about 33 reads on this stack; on the mock it makes 12 to 13 at boot and 31 to 33 in its whole first minute
+ * (src/__tests__/data/request-budget.test.tsx pins those). So R-01 lets the bucket refill for REFILL_MS with no page
+ * open (80 reads) before the load it asserts on. The assertions are unchanged. Not yet run against the real backend
+ * with this wait: if a 429 still shows here, look at what else is reading on the stack before blaming the Desk.
+ */
+const REFILL_MS = 20_000;
+
 test('[T1][R-01] Desk on a fresh seed: strip money has 2 dp, no console errors, all clear', async ({ page, watch }, t) => {
+  t.setTimeout(t.timeout + REFILL_MS);
+  await new Promise((r) => setTimeout(r, REFILL_MS));
+  note(t, 'rate', `waited ${REFILL_MS / 1000} s for the tenant read budget to refill before the Desk load`);
   await open(page, 'desk');
   const strip = page.getByRole('region', { name: 'Account at a glance' });
   await expect(strip).toBeVisible();
@@ -157,13 +171,17 @@ test('[T1][R-01] Desk on a fresh seed: strip money has 2 dp, no console errors, 
   await expect(page.locator('#main section.card.strip')).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'New research run' }).first()).not.toHaveClass(/\bprimary\b/);
 
-  // DEVIATION (test doc says "all-clear"): the fresh seed holds run R-1042, which waits for a paper decision for the
-  // whole stack life (70-v8-features.spec.ts), so the paper Desk is exactly that one item.
-  if (await page.locator('#main section.card.clear').count()) note(t, 'desk', 'all clear');
-  else {
-    await expect(deskQueueCount(page)).toHaveText('Needs you · 1 of 1');
-    await expect(deskQueueTitle(page)).toHaveText('Approve or decline a paper order');
-    note(t, 'DEVIATION', 'fresh seed is not all-clear: it holds the seeded decision R-1042 (Needs you · 1 of 1)');
+  // Relative, not absolute: earlier specs (70-v8-*) create and decline their own runs and may leave other queue items.
+  // The attention API is the source of truth for the queue size; the seeded R-1042 must be one of the items.
+  const { paper } = await accounts(page);
+  const queued = ((await get(page, `/v1/accounts/${paper}/attention`)).items as unknown[]).length;
+  if (queued === 0) {
+    await expect(page.locator('#main section.card.clear')).toBeVisible();
+    note(t, 'desk', 'all clear (R-1042 already resolved)');
+  } else {
+    await expect(deskQueueCount(page)).toHaveText(new RegExp(`^Needs you · \\d+ of ${queued}$`));
+    await findDeskItem(page, 'Approve or decline a paper order', 'R-1042');
+    note(t, 'desk', `${queued} queue item(s), including the seeded R-1042`);
   }
   expect(watch.console, 'no console errors').toEqual([]);
   expect(watch.pageErrors, 'no page errors').toEqual([]);
@@ -179,20 +197,35 @@ test('[T1][R-07] decline from the Desk: item gone, Room shows Declined, no fill 
   await reviewReady(page, seeded);
   await open(page, 'desk');
   await findDeskItem(page, 'Approve or decline a paper order', seeded.displayId);
-  // decline mine first, then the seeded R-1042 (so the Desk is clear for the next cases)
-  for (let guard = 0; guard < 4; guard++) {
-    if (await page.locator('#main section.card.clear').count()) break;
-    if ((await deskQueueTitle(page).count()) === 0 || (await deskQueueTitle(page).textContent())?.trim() !== 'Approve or decline a paper order') break;
-    const card = deskCard(page);
-    const [res] = await Promise.all([response(page, 'POST', /^\/v1\/decisions\/[^/]+\/decline$/), declineBtn(card).click()]);
+  // decline every item this spec knows about (its own run, then the seeded R-1042) through the UI
+  const attentionCount = async () => ((await get(page, `/v1/accounts/${paper}/attention`)).items as unknown[]).length;
+  const before = await attentionCount();
+  let declined = 0;
+  for (const who of [seeded.displayId, 'R-1042']) {
+    try {
+      await findDeskItem(page, 'Approve or decline a paper order', who);
+    } catch {
+      note(t, 'skip', `${who} is not in the queue`);
+      continue;
+    }
+    const [res] = await Promise.all([response(page, 'POST', /^\/v1\/decisions\/[^/]+\/decline$/), declineBtn(deskCard(page)).click()]);
     expect(res.ok(), `declineDecision answered ${res.status()}`).toBe(true);
-    note(t, 'decline request', `Idempotency-Key ${res.request().headers()['idempotency-key']}`);
+    note(t, 'decline request', `${who}: Idempotency-Key ${res.request().headers()['idempotency-key']}`);
+    declined++;
     await page.waitForTimeout(500);
   }
-  // the item leaves the queue; with nothing else waiting the Desk is all clear
-  await expect(page.locator('#main section.card.clear')).toBeVisible();
-  await expect(page.locator('#main section.card.clear').getByRole('heading', { level: 2, name: 'Nothing needs you right now.' })).toBeVisible();
-  await expect(page.locator('#main .qhead')).toHaveCount(0);
+  expect(declined, 'declined at least this spec\'s own run').toBeGreaterThanOrEqual(1);
+  // the items leave the queue: all clear if nothing else is pending, else exactly the declined count fewer
+  await expect.poll(attentionCount, { timeout: 20_000, ...SERVER_POLL }).toBe(before - declined);
+  if (before - declined === 0) {
+    await expect(page.locator('#main section.card.clear')).toBeVisible();
+    // Ennead_10: with an empty queue the Desk shows the autonomous panel for the selected run (the one just declined);
+    // the old all-clear heading is only the fallback for a book with no run at all
+    await expect(page.locator('#main section.card.clear').getByRole('heading', { level: 2, name: /^No trade was placed on [A-Z.]+\.$/ })).toBeVisible();
+    await expect(page.locator('#main .qhead')).toHaveCount(0);
+  } else {
+    await expect(deskQueueCount(page)).toHaveText(new RegExp(`^Needs you · \\d+ of ${before - declined}$`));
+  }
 
   await expect.poll(async () => (await get(page, `/v1/runs/${seeded.runId}`)).status, { timeout: 20_000, ...SERVER_POLL }).toBe('Declined');
   await nav(page, 'room');
@@ -344,9 +377,13 @@ test('[T1][R-05] run to Closed: Story, Crew and Evidence on real data; the T2 ne
   expect(statText, 'Recorded so far shows {n} only').toMatch(/Recorded so far\s*\d+$/i);
   expect(statText).not.toMatch(/ of \d+/);
   await expect(page.locator('#main')).not.toContainText(/\d+ of \d+ recorded/);
-  const ev = await get(page, `/v1/runs/${first!.runId}/evidence`);
-  const cards = ((ev.cards ?? ev.items ?? []) as any[]);
-  await expect(stat.locator('b')).toHaveText(String(cards.length));
+  // The count is the server's, read again on each poll: cards recorded after the run closed (the outcome review, a late
+  // fee) are published after the view's last read, so a single early read of either side can differ by the late cards.
+  const serverCards = async () => {
+    const ev = await get(page, `/v1/runs/${first!.runId}/evidence`);
+    return ((ev.cards ?? ev.items ?? []) as any[]).length;
+  };
+  await expect.poll(async () => Number(await stat.locator('b').innerText()) === (await serverCards()), { timeout: 30_000, ...SERVER_POLL }).toBe(true);
   // fixture evidence carries the synthetic source line
   await expect(page.locator('#main').getByText('synthetic feed').first()).toBeVisible();
   await expect(page.locator('#main')).not.toContainText('confirmed');

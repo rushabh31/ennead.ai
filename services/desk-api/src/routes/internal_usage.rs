@@ -62,17 +62,38 @@ async fn start_usage_attempt(
     Ok((StatusCode::CREATED, Json(json!({ "attempt_id": attempt }))))
 }
 
+/// `UsageSettle` plus the optional `cost_basis`.
+#[derive(Deserialize)]
+struct SettleBody {
+    #[serde(flatten)]
+    settle: AttemptSettle,
+    /// `upper_bound`: the reconciler could not learn the billing of a pending attempt and
+    /// settles it at the reserved worst case (R-F F10). The server takes the amount from the
+    /// reservation, never from the request.
+    #[serde(default)]
+    cost_basis: Option<String>,
+}
+
 /// settleUsageAttempt
 async fn settle_usage_attempt(
     State(state): State<AppState>,
     service: ServicePrincipal,
     Path(attempt): Path<String>,
-    ApiJson(settle): ApiJson<AttemptSettle>,
+    ApiJson(body): ApiJson<SettleBody>,
 ) -> ApiResult<Json<SettleDto>> {
     let attempt: AttemptId = path_id(&attempt, "usage attempt")?;
-    Ok(Json(
-        usage::settle_attempt(&state.pool, service.tenant, attempt, settle).await?,
-    ))
+    let settled = match body.cost_basis.as_deref() {
+        None => usage::settle_attempt(&state.pool, service.tenant, attempt, body.settle).await?,
+        Some(usage::UPPER_BOUND) if body.settle.finality == usage::Finality::Final => {
+            usage::cap_pending(&state.pool, service.tenant, attempt).await?
+        }
+        Some(_) => {
+            return Err(invalid(
+                "cost_basis must be 'upper_bound' with finality 'final'.",
+            ));
+        }
+    };
+    Ok(Json(settled))
 }
 
 #[derive(Deserialize)]

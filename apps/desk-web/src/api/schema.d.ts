@@ -408,7 +408,12 @@ export interface paths {
          * @description SSE: `id: <seq>`, `event: trace` (data = EventEnvelope JSON), `event: clock` (data = RunClock JSON, sent on every bar change),
          *     `event: run` (data = Run JSON on status change), keep-alive comment every 15 s. Resume with `Last-Event-ID` or `after`.
          *     For fixture runs an event is delivered only when display.bar <= clock.bar (events without display are delivered immediately).
-         *     A cursor older than retained history returns 410 with `{snapshot_url}`. Only strictly increasing seq are ever sent.
+         *     Only strictly increasing seq are ever sent.
+         *     `event: end` (data = `{}`, with `retry: 300000`) is sent once a terminal run has been silent for 120 s, and the
+         *     server then closes the stream: the client should not reconnect for 300 s. The stream does not end at the first
+         *     terminal status, because the outcome review, the settled usage and the final receipt revision follow it.
+         *     SSE only: 429 RATE_LIMITED "Too many open event streams for this session." when the session already holds
+         *     16 open event streams (the `format=json` page is not counted).
          */
         get: operations["streamRunEvents"];
         put?: never;
@@ -429,6 +434,54 @@ export interface paths {
         get: operations["getRunOpportunities"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runs/{runId}/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Questions the autonomous team asked on this run, oldest first (needs research:read).
+         * @description Paper book only (a team question never exists for a live run). An unanswered question past its deadline is
+         *     reported as answered with the default and answered_by 'timeout' (no write needed; the worker resumes the team
+         *     from the timeout job). 404 for an unknown run.
+         */
+        get: operations["listRunQuestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runs/{runId}/questions/{questionId}/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Answer one team question with one of its options (needs trade:approve, a signed-in person).
+         * @description Answered exactly once. In the same transaction the answer is stored and the question's waiting run.answer
+         *     job is released, which resumes the paused research thread with it. A question only resumes the thread with
+         *     one of its listed options: it never unlocks live, changes limits or widens authority. 401 without a signed-in
+         *     person; 403 without trade:approve, or LIVE_DISABLED for a run that is not in the paper book; 404 unknown run
+         *     or question; 409 CONFLICT with a message starting 'ALREADY_ANSWERED' when the question is answered or past
+         *     its deadline, or 'RUN_ENDED' when the run is Closed, Declined or Abstained; 422 VALIDATION when the answer is
+         *     not one of the options.
+         */
+        post: operations["answerRunQuestion"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1002,7 +1055,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** @description 422 'Retain models assigned to published agent profiles.' when removing a model used by a published profile. */
+        /** @description 422 'Retain models assigned to published agent profiles.' when removing a model used by a published profile. 409 CONFLICT 'Published agent profiles use this connection: <profile ids>. …' when the type, endpoint or credential method changes while the connection is in use: a published profile revision routes to it (primary or fallback), or a run that has not ended pins a revision that does. The message names those profiles. A name, model list or vault reference change stays possible. */
         put: operations["updateProvider"];
         post?: never;
         delete?: never;
@@ -1885,7 +1938,7 @@ export interface components {
             daily_loss: components["schemas"]["Decimal"];
             daily_model_budget: components["schemas"]["Decimal"];
             /**
-             * @description Maps to event-continuation@3 | range-breakout@2 | trend-following@4.
+             * @description Maps to event-continuation@5 | range-breakout@2 | trend-following@4 for a new or edited mandate. An existing mandate keeps the version it pinned (for example event-continuation@3) until it is edited.
              * @enum {string}
              */
             strategy: "Event continuation" | "Range breakout" | "Trend following";
@@ -1991,6 +2044,8 @@ export interface components {
             /** Format: uuid */
             decision_id: string | null;
             reason: string | null;
+            /** @description Present on getRun, listRuns, the stream's `run` event and a Market startRun response (a fixture startRun response is the stored idempotent body and does not carry it) when the run ended with a reason code (desk.workflow_run.terminal_reason_code): a policy gate code (defs.v1.json GateCode, e.g. SPREAD_LIMIT), a research abstention code (BUDGET_EXHAUSTED, HARD_OBJECTION, STALE_SNAPSHOT, SCHEMA_FAILURE, DEADLINE, NO_ELIGIBLE_SCORE, PROFILE_REVOKED, PROVIDER_OUTAGE, POLICY_REJECTED, TERMS_INVALID) or a Market-run code (NOT_IN_UNIVERSE, NO_MODEL_SUPPORT, NO_RELATIVE_EXIT, EXIT_UNRESOLVED, NO_EXECUTABLE_QUOTE, ...). Open vocabulary: a reader must treat an unknown code as 'other'. `reason` stays the text to show. */
+            terminal_reason_code?: string;
             shares_held?: number;
             profile_pins: components["schemas"]["ProfilePin"][];
         };
@@ -2418,6 +2473,25 @@ export interface components {
                 /** @description Per-pair reason line ('Other strategies' rows); the gate message for a rejected pair, else null when there is no copy. */
                 note?: string | null;
             }[];
+        };
+        TeamQuestion: {
+            /** @description "q-" + 16 hex, made by the research worker. */
+            question_id: string;
+            /** @enum {string} */
+            kind: "question" | "budget" | "off_top_strategy" | "override_objection" | "lesson";
+            question: string;
+            options: string[];
+            /** @description One of options; applied when nobody answers by deadline_at. */
+            default: string;
+            /** Format: date-time */
+            asked_at: string;
+            /** Format: date-time */
+            deadline_at: string;
+            /** @enum {string} */
+            status: "open" | "answered";
+            answer: string | null;
+            /** @enum {string|null} */
+            answered_by: "user" | "timeout" | null;
         };
         Opportunities: {
             /** Format: uuid */
@@ -3039,7 +3113,7 @@ export interface components {
                 ok?: boolean;
             }[];
             /**
-             * @description DESK_MODE of the process; both books are readable either way.
+             * @description The configured mode (DESK_MODE of this API process), not a statement about what is routed; both books are readable either way.
              * @enum {string}
              */
             mode: "paper" | "live";
@@ -3051,9 +3125,18 @@ export interface components {
                 writer_epoch?: number;
             };
             time_skew_ms: number;
+            /** @description The API's own view of market data, read from stored data; it does not read the worker's market-data setting. */
             feed: {
-                /** @constant */
-                kind?: "fixture";
+                /**
+                 * @description market only when the account worker recorded a successful quotes, trades or bars poll (desk.market_feed_status) for one of the workspace's listed connections (the listConnections set; a poll recorded only under a connection outside that list is not seen and reads as fixture) within the last 5 minutes; otherwise fixture, whatever the worker is configured to do. A failed or missing read is fixture.
+                 * @enum {string}
+                 */
+                kind?: "fixture" | "market";
+                /** @description kind = market only: the data feed of that connection's universe (iex | sip). */
+                name?: string;
+                /** @description kind = market only: the newest successful poll. */
+                last_success_at?: components["schemas"]["Timestamp"];
+                /** @description fixture: every fixture session parses. market: the newest attempt of the feed that last succeeded did not fail. */
                 healthy?: boolean;
             };
             stream_lag_ms: number;
@@ -3077,6 +3160,23 @@ export interface components {
                  */
                 live?: "disabled" | "enabled";
                 paper_broker?: string;
+            };
+            /** @description The live book state as the server reads it now. Absent when it could not be read (unknown: a reader must not treat that as healthy). Fields the server cannot state (worker_healthy, venue_break, build) are omitted rather than guessed. */
+            live?: {
+                /**
+                 * @description full = operator flag on; exits_only = flag off but the live account holds exposure; off = flag off, nothing exposed.
+                 * @enum {string}
+                 */
+                mode: "full" | "exits_only" | "off";
+                operator_enabled: boolean;
+                live_ready: boolean;
+                blocked_reason?: string | null;
+                authority_expires_at?: string | null;
+                revoked_at?: string | null;
+                worker_healthy?: boolean;
+                venue_break?: Record<string, never> | null;
+                /** @enum {string} */
+                build?: "release" | "testkit";
             };
         };
         ReconcileReport: {
@@ -3520,7 +3620,7 @@ export interface components {
         /** @description Prototype role index 0..8 in RoleKey order; -1 = Paper gateway (broker/simulator; Broker gateway in the live book); -2 = You (the signed-in user: approve, decline, flatten, cancel). */
         RoleIndex: number;
         /**
-         * @description Plan = a trade plan revision (Portfolio planner); Dissent = a Challenger objection; Asked = an approval request to the user; Answered = the user's reply (role -2).
+         * @description All eleven kinds of the projected transcript and tape. Plan = a trade plan revision (Portfolio planner); Dissent = a Challenger objection; Asked = an approval request to the user; Answered = the user's reply (role -2). Stored role events carry seven (Observe, Decision, Order, Buy, Sell, Gate, Review); Plan, Dissent, Asked and Answered exist only in the projection. A role output (role-outputs.v1.json display.kind) may carry only Observe, Decision or Review.
          * @enum {string}
          */
         TapeKind: "Observe" | "Decision" | "Order" | "Buy" | "Sell" | "Gate" | "Review" | "Plan" | "Dissent" | "Asked" | "Answered";
@@ -3769,6 +3869,11 @@ export interface components {
                 finality: string;
                 model: string;
                 profile_revision: number;
+                /**
+                 * @description Present only on a row whose billing stayed unknown and was charged at the reserved worst case; absent on every other row.
+                 * @enum {string}
+                 */
+                cost_basis?: "upper_bound";
             }[];
             adjustments?: Record<string, never>[];
             journal_watermark?: string;
@@ -4512,7 +4617,8 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
-            410: components["responses"]["Error"];
+            /** @description RATE_LIMITED: too many open event streams for this session (limit 16). */
+            429: components["responses"]["Error"];
         };
     };
     getRunOpportunities: {
@@ -4539,6 +4645,65 @@ export interface operations {
                     "application/json": components["schemas"]["Opportunities"];
                 };
             };
+        };
+    };
+    listRunQuestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                runId: components["parameters"]["RunId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["TeamQuestion"][];
+                    };
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    answerRunQuestion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                runId: components["parameters"]["RunId"];
+                questionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    answer: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The answered question */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TeamQuestion"];
+                };
+            };
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
         };
     };
     controlRunClock: {
@@ -4674,6 +4839,8 @@ export interface operations {
                     "application/json": components["schemas"]["Disposition"];
                 };
             };
+            /** @description LIVE_DISABLED: a live account whose live access is not ready (conditions (a)-(d)), or a fixture-derived run. FORBIDDEN: the trade:approve scope is missing. */
+            403: components["responses"]["Error"];
             409: components["responses"]["Error"];
             410: components["responses"]["Error"];
             412: components["responses"]["Error"];
@@ -5065,6 +5232,8 @@ export interface operations {
     getTradeReceipt: {
         parameters: {
             query?: {
+                /** @description Book of the request; when omitted, the API process mode (DESK_MODE, paper by default). 404 NOT_FOUND when the run belongs to the other book (no cross-mode leakage). */
+                environment?: components["parameters"]["BookEnvironment"];
                 revision?: number;
             };
             header?: never;
@@ -5084,6 +5253,7 @@ export interface operations {
                     "application/json": components["schemas"]["receipt.v1"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     getPerformance: {
@@ -5386,6 +5556,7 @@ export interface operations {
                     "application/json": components["schemas"]["Provider"];
                 };
             };
+            409: components["responses"]["Error"];
             422: components["responses"]["Error"];
         };
     };

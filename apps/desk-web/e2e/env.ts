@@ -5,7 +5,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const WEB_DIR = resolve(here, '..');
 export const ROOT = resolve(here, '../../..');
 export const RESULTS = resolve(ROOT, 'tests/ui-parity/results');
-export const REFERENCE_HTML = resolve(ROOT, 'docs/design/ennead-v8-reference.html');
+export const REFERENCE_HTML = resolve(ROOT, 'docs/design/ennead-v10-reference.html');
 
 /**
  * Which build is compared with the reference.

@@ -239,6 +239,15 @@ impl RoleOutput {
         if self.summary.chars().count() > 400 {
             return Err("summary is longer than 400 characters");
         }
+        if !matches!(
+            self.display.kind,
+            TapeKind::Observe | TapeKind::Decision | TapeKind::Review
+        ) {
+            return Err(
+                "display.kind must be one of Observe, Decision, Review (a role may not emit \
+                 Order, Buy, Sell, Gate, Plan, Dissent, Asked or Answered)",
+            );
+        }
         if self.display.bar > if wall_clock { 389 } else { 23 } {
             return Err("display.bar is outside the session");
         }
@@ -275,5 +284,33 @@ mod research_role_output_bar_tests {
         assert!(news(run, 389).validate_on_clock(run, true).is_ok());
         assert!(news(run, 390).validate_on_clock(run, true).is_err());
         assert!(news(run, 24).validate_on_clock(run, false).is_err());
+    }
+
+    fn with_kind(run: Uuid, kind: &str) -> RoleOutput {
+        RoleOutput::deserialize(json!({
+            "schema_version": 1, "role": "news_analyst", "run_id": run,
+            "logical_invocation": "news_analyst:collect:1", "summary": "s",
+            "display": {"bar": 1, "kind": kind, "title": "News", "detail": "d"},
+            "output": {"kind": "news_analyst", "claim": "c", "novelty": "ambiguous",
+                       "evidence_ids": ["N-1@1"], "observed_at": "2026-12-01T15:00:00Z",
+                       "contradiction_ids": [], "missing_inputs": []},
+        }))
+        .unwrap()
+    }
+
+    /// G2 / R-F F6: a role event may carry only Observe, Decision or Review; every other kind
+    /// (execution kinds, the projected-only kinds, Gate) is a validation error, not a DB 500.
+    #[test]
+    fn research_display_kind_is_limited_to_what_a_role_may_store() {
+        let run = Uuid::new_v4();
+        for ok in ["Observe", "Decision", "Review"] {
+            assert!(with_kind(run, ok).validate(run).is_ok(), "{ok}");
+        }
+        for bad in [
+            "Buy", "Sell", "Order", "Gate", "Plan", "Dissent", "Asked", "Answered",
+        ] {
+            let e = with_kind(run, bad).validate(run).unwrap_err();
+            assert!(e.contains("display.kind"), "{bad}: {e}");
+        }
     }
 }

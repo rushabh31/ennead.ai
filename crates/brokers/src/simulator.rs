@@ -297,6 +297,7 @@ fn broker_order(s: SimOrderStatus) -> BrokerOrder {
         filled_qty: s.filled_qty,
         stop_price: None,
         limit_price: None,
+        symbol: None,
     }
 }
 
@@ -341,6 +342,7 @@ impl BrokerAdapter for SimulatorAdapter {
             cash: inner.exchange.cash(),
             buying_power: inner.exchange.buying_power(),
             read_at: bar_time(self.session_start, inner.bar),
+            no_shorting: None,
         })
     }
 
@@ -358,6 +360,7 @@ impl BrokerAdapter for SimulatorAdapter {
                     .to_string(),
                 instrument_id,
                 qty,
+                venue_symbol: None,
             })
             .collect())
     }

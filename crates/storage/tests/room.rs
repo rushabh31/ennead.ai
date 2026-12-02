@@ -1062,4 +1062,35 @@ mod room {
             .iter()
             .all(|t| t["bar"].as_u64().unwrap() <= 10));
     }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn an_automatic_approval_reads_the_limits_it_rechecked(owner: PgPool) {
+        let s = scene(owner).await;
+        // Automatic execution: the grant carries no human disposition and no tape display.
+        let mut granted = s.event(
+            EventType::ApprovalGranted,
+            "account.admission",
+            "granted",
+            10,
+        );
+        granted.payload = json!({"decision_id": s.run.decision});
+        s.append(granted).await;
+        s.sql("UPDATE desk.decision SET status = 'approved' WHERE run_id = $1")
+            .await;
+        s.at_bar(10, "Accepted").await;
+        let snap = s.snapshot().await;
+        let row = snap["transcript"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "Decision" && r["role"] == RoleKey::PortfolioPlanner.index())
+            .filter(|r| r["title"] == "Cleared to trade")
+            .expect("the automatic approval row")
+            .clone();
+        assert_eq!(
+            row["detail"],
+            "Every limit you set was rechecked: $24.80 planned loss against $25.00, \
+             $46.60 gap case against $55.00. No approval is needed under this mandate."
+        );
+    }
 }

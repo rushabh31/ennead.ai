@@ -113,6 +113,18 @@ impl Api {
         self.call(Method::PUT, path, Some(body), &[]).await
     }
 
+    /// Live accounts of the book (any state): `reconcile` never touches them.
+    async fn live_accounts(&self) -> anyhow::Result<Vec<String>> {
+        let me = self.get("/v1/me").await?;
+        Ok(me["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["environment"] == "live")
+            .filter_map(|a| a["account_id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     async fn paper_accounts(&self) -> anyhow::Result<Vec<String>> {
         let me = self.get("/v1/me").await?;
         let accounts: Vec<String> = me["accounts"]
@@ -173,9 +185,14 @@ pub fn checks(report: &Value) -> Vec<Check> {
         }
         None => add("fixtures".into(), false, "none available".into()),
     }
+    // R-G 4: live is judged for consistency, never against fixed "paper" values: an unlocked live
+    // installation is healthy when the report agrees with itself. Anything missing or unreadable
+    // is a failed check.
+    let operator = report["live_trading"].as_bool();
     add(
         "mode".into(),
-        report["mode"] == "paper",
+        // `mode` is the configured DESK_MODE; a live-mode API needs the operator flag.
+        report["mode"] == "paper" || (report["mode"] == "live" && operator == Some(true)),
         word(&report["mode"]),
     );
     let gateway = &report["gateway"];
@@ -230,9 +247,45 @@ pub fn checks(report: &Value) -> Vec<Check> {
             ),
         );
     }
+    // The live mode is stated as it is (off, exits_only or full). It is consistent when the block
+    // repeats the operator flag and says `full` exactly when the flag is on (flag off: `off`, or
+    // `exits_only` while live exposure remains).
+    let live = &report["live"];
+    let live_mode = live["mode"].as_str();
+    let ready = live["live_ready"].as_bool();
+    let mode_agrees = match (operator, live["operator_enabled"].as_bool(), live_mode) {
+        (Some(flag), Some(stated), Some(mode)) if flag == stated => match mode {
+            "full" => flag,
+            "exits_only" | "off" => !flag,
+            _ => false,
+        },
+        _ => false,
+    };
+    let state = |v: Option<bool>, yes: &str, no: &str| match v {
+        Some(true) => yes.to_owned(),
+        Some(false) => no.to_owned(),
+        None => "missing".to_owned(),
+    };
+    add(
+        "live mode".into(),
+        mode_agrees && ready.is_some(),
+        format!(
+            "{}, operator flag {}, live access {}",
+            word(&live["mode"]),
+            state(operator, "on", "off"),
+            state(ready, "ready", "not ready"),
+        ),
+    );
+    // Egress to the live venue is enabled exactly when the flag is on and live access is ready.
+    let egress = report["egress"]["live"].as_str();
+    let egress_agrees = match (egress, operator, ready) {
+        (Some("enabled"), Some(flag), Some(ready)) => flag && ready,
+        (Some("disabled"), Some(flag), Some(ready)) => !(flag && ready),
+        _ => false,
+    };
     add(
         "live egress".into(),
-        report["egress"]["live"] == "disabled",
+        egress_agrees,
         word(&report["egress"]["live"]),
     );
     out
@@ -496,6 +549,20 @@ async fn approve_with_plan(
     Ok(digest)
 }
 
+/// R-H 10: a replay creates a mandate and a run on the paper account. It must never send orders
+/// to a real venue, so it runs only while the account's worker is the simulator. A report that
+/// does not name the gateway refuses (fail closed).
+fn require_simulator(report: &Value) -> anyhow::Result<()> {
+    match report["gateway"]["kind"].as_str() {
+        Some("simulator") => Ok(()),
+        Some(other) => bail!(
+            "replay needs the account to route to the simulator, but its gateway is {other}: \
+             switch with `deskctl connection switch --to simulator`"
+        ),
+        None => bail!("replay refused: the health report does not name the account's gateway"),
+    }
+}
+
 pub async fn replay(
     api: &Api,
     fixture_dir: &Path,
@@ -516,6 +583,7 @@ pub async fn replay(
         )
     );
     let report = api.get("/v1/admin/health-report").await?;
+    require_simulator(&report)?;
     let installed = report["fixtures"]
         .as_array()
         .into_iter()
@@ -611,10 +679,7 @@ pub async fn replay(
     for line in &lines {
         println!("{line}");
     }
-    println!(
-        "receipt: {}",
-        economics(&receipt).unwrap_or(Value::Null)
-    );
+    println!("receipt: {}", economics(&receipt).unwrap_or(Value::Null));
     println!("economic digest: {digest}");
     Ok(())
 }
@@ -697,7 +762,39 @@ pub async fn reconcile(api: &Api, confirm: bool) -> anyhow::Result<bool> {
     if !confirm {
         eprintln!("egress unchanged; pass --confirm to enable it");
     }
+    // R-B 1 / R-H 6: this command reconciles and enables the PAPER account only. Never a
+    // real-money venue as a side effect of a restore.
+    match api.live_accounts().await {
+        Ok(accounts) => {
+            for account in accounts {
+                eprintln!("{}", live_skipped_notice(&account));
+            }
+        }
+        // Silence here would hide that a live account may exist and stay without egress.
+        Err(error) => eprintln!("{}", live_read_failed_notice(&error)),
+    }
     Ok(ok)
+}
+
+/// What the operator is told when the live accounts could not be listed after `reconcile`.
+fn live_read_failed_notice(error: &dyn std::fmt::Display) -> String {
+    format!(
+        "warning: the live accounts could not be read ({error}): any live account was left \
+         alone, its broker egress stays disabled and no live order leaves. Check the live \
+         accounts yourself before enabling anything."
+    )
+}
+
+/// What the operator is told about a live account that `reconcile` left alone.
+fn live_skipped_notice(account: &str) -> String {
+    format!(
+        "live account {account} was skipped: its broker egress stays disabled, so no live \
+         order leaves, exits and stops included. After a restore, compare the books with the \
+         broker (`deskctl live-check` when available, or the broker's own statement), then enable \
+         risk-reducing exits yourself: POST /v1/admin/accounts/{account}/reconcile, then \
+         POST /v1/admin/accounts/{account}/egress with {{\"enable\": true, \"disposition\": \
+         \"<what you compared>\"}} (needs admin:operate). New live entries need GO LIVE again."
+    )
 }
 
 /// Lifts the pause of one account. The API refuses while egress is disabled, a critical break is
@@ -894,6 +991,43 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_live_account_is_named_with_the_way_to_enable_exits() {
+        let notice = live_skipped_notice("acct-1");
+        assert!(
+            notice.contains("acct-1") && notice.contains("skipped"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("/v1/admin/accounts/acct-1/egress"),
+            "{notice}"
+        );
+        assert!(notice.contains("exits"), "{notice}");
+    }
+
+    #[test]
+    fn an_unreadable_live_account_list_is_warned_about_not_skipped_silently() {
+        let notice = live_read_failed_notice(&"503 from /v1/me");
+        assert!(
+            notice.starts_with("warning:") && notice.contains("503 from /v1/me"),
+            "{notice}"
+        );
+        assert!(notice.contains("egress stays disabled"), "{notice}");
+    }
+
+    #[test]
+    fn replay_runs_only_against_the_simulator() {
+        assert!(require_simulator(&json!({"gateway": {"kind": "simulator"}})).is_ok());
+        for report in [
+            json!({"gateway": {"kind": "alpaca_paper"}}),
+            json!({"gateway": {"kind": "alpaca_live"}}),
+            json!({"gateway": {}}),
+            json!({}),
+        ] {
+            assert!(require_simulator(&report).is_err(), "{report}");
+        }
+    }
+
+    #[test]
     fn plan_point_is_the_exact_grid_point() {
         let o = options(true);
         let choice = PlanChoice {
@@ -981,7 +1115,8 @@ mod tests {
         json!({
             "schema_version": 6, "migrations_applied": true,
             "fixtures": [{"fixture": "earnings-session", "digest": "sha256:ab", "ok": true}],
-            "mode": "paper",
+            "mode": "paper", "live_trading": false,
+            "live": {"mode": "off", "operator_enabled": false, "live_ready": false},
             "gateway": {"kind": "simulator", "capabilities_ok": true, "writer_epoch": 2},
             "time_skew_ms": 3, "feed": {"kind": "fixture", "healthy": true}, "stream_lag_ms": 0,
             "model_routes": [{"provider": "OpenAI fixture", "healthy": true, "reason": ""}],
@@ -1005,7 +1140,16 @@ mod tests {
             ),
             ("/account_worker/healthy", json!(false), "account worker"),
             ("/research_worker/healthy", json!(false), "research worker"),
+            // Paper installation: live egress cannot be enabled, the flag and the live block
+            // must agree, and `full` needs the flag.
             ("/egress/live", json!("enabled"), "live egress"),
+            ("/egress/live", json!("on"), "live egress"),
+            ("/mode", json!("live"), "mode"),
+            ("/mode", json!("sandbox"), "mode"),
+            ("/live_trading", json!(true), "live mode"),
+            ("/live/mode", json!("full"), "live mode"),
+            ("/live/mode", json!("armed"), "live mode"),
+            ("/live/operator_enabled", json!(true), "live mode"),
         ] {
             let mut report = healthy();
             *report.pointer_mut(pointer).unwrap() = value;
@@ -1017,6 +1161,81 @@ mod tests {
             assert_eq!(bad, [name], "{pointer}");
         }
         assert!(checks(&json!({})).iter().all(|c| !c.healthy));
+    }
+
+    /// The health report of an installation whose operator set `DESK_LIVE_TRADING=enabled`.
+    fn live(ready: bool, egress: &str) -> Value {
+        let mut report = healthy();
+        report["live_trading"] = json!(true);
+        report["live"] = json!({"mode": "full", "operator_enabled": true, "live_ready": ready,
+                                "blocked_reason": null});
+        report["egress"]["live"] = json!(egress);
+        report
+    }
+
+    fn unhealthy(report: &Value) -> Vec<String> {
+        checks(report)
+            .into_iter()
+            .filter(|c| !c.healthy)
+            .map(|c| c.name)
+            .collect()
+    }
+
+    #[test]
+    fn a_consistent_live_installation_is_healthy_and_its_mode_is_stated() {
+        // Unlocked: the flag is on, live access is ready and live egress is enabled.
+        let unlocked = live(true, "enabled");
+        assert_eq!(unhealthy(&unlocked), [""; 0]);
+        let row = |report: &Value| {
+            checks(report)
+                .into_iter()
+                .find(|c| c.name == "live mode")
+                .expect("live mode row")
+                .detail
+        };
+        assert_eq!(row(&unlocked), "full, operator flag on, live access ready");
+        // The flag is on but GO LIVE has not happened (or expired): egress stays disabled.
+        assert_eq!(unhealthy(&live(false, "disabled")), [""; 0]);
+        // Flag off with live exposure left: the exits-only supervisor.
+        let mut exits_only = healthy();
+        exits_only["live"]["mode"] = json!("exits_only");
+        assert_eq!(unhealthy(&exits_only), [""; 0]);
+        assert_eq!(
+            row(&exits_only),
+            "exits_only, operator flag off, live access not ready"
+        );
+        assert_eq!(
+            row(&healthy()),
+            "off, operator flag off, live access not ready"
+        );
+    }
+
+    #[test]
+    fn an_inconsistent_or_unreadable_live_state_fails_closed() {
+        // Egress that does not follow the flag and live access.
+        assert_eq!(unhealthy(&live(true, "disabled")), ["live egress"]);
+        assert_eq!(unhealthy(&live(false, "enabled")), ["live egress"]);
+        // The flag is on but the live block says otherwise.
+        for mode in ["off", "exits_only"] {
+            let mut report = live(true, "enabled");
+            report["live"]["mode"] = json!(mode);
+            assert_eq!(unhealthy(&report), ["live mode"], "{mode}");
+        }
+        // The server could not read the live state: the block is left out.
+        let mut unknown = live(true, "enabled");
+        unknown.as_object_mut().unwrap().remove("live");
+        assert_eq!(unhealthy(&unknown), ["live mode", "live egress"]);
+        let mut unknown = healthy();
+        unknown.as_object_mut().unwrap().remove("live");
+        assert_eq!(unhealthy(&unknown), ["live mode", "live egress"]);
+        // An older API without the operator flag.
+        let mut old = healthy();
+        old.as_object_mut().unwrap().remove("live_trading");
+        assert_eq!(unhealthy(&old), ["live mode", "live egress"]);
+        // Readiness that cannot be read.
+        let mut report = live(true, "enabled");
+        report["live"]["live_ready"] = json!("yes");
+        assert_eq!(unhealthy(&report), ["live mode", "live egress"]);
     }
 
     fn event(id: &str, price: &str) -> Value {

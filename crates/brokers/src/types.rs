@@ -57,6 +57,11 @@ pub struct BrokerOrder {
     /// The limit the venue works (a stop-limit's limit), when it reports one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_price: Option<Decimal>,
+    /// The desk symbol of the order's instrument (after the symbol map), when the venue reports
+    /// the order's symbol. The reconciler uses it to tell a foreign order on a held instrument
+    /// from one on an instrument the desk never touched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +127,11 @@ pub struct BrokerFeeCorrection {
     /// The venue canceled this fee activity: a booked charge is reversed, never charged anew.
     #[serde(default)]
     pub canceled: bool,
+    /// The venue's own instant of the activity, when it gives one. Preferred over the stamp in
+    /// the activity id for dating the fee. NEEDS VERIFICATION against the real API: Alpaca
+    /// documents `transaction_time` on trade activities; a FEE activity may carry a `date` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_time: Option<DateTime<Utc>>,
 }
 
 impl BrokerFeeCorrection {
@@ -141,13 +151,32 @@ pub struct AccountSnapshot {
     pub cash: Decimal,
     pub buying_power: Decimal,
     pub read_at: DateTime<Utc>,
+    /// Whether the venue account refuses short sales, when the adapter reads it (Alpaca paper).
+    /// `Some(false)` is a condition the worker warns about; `None` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_shorting: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrokerPosition {
+    /// The desk instrument (or desk symbol) the adapter attributes the position to. On a venue
+    /// with a symbol map this is a guess after a restart (R-A 2): comparisons use
+    /// [`Self::venue_key`].
     pub instrument_id: String,
     pub symbol: String,
     pub qty: i64,
+    /// The symbol exactly as the venue reports the position, never renamed. `None` for a venue
+    /// that holds desk instruments (the simulator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_symbol: Option<String>,
+}
+
+impl BrokerPosition {
+    /// What the position is compared under: the venue's own symbol when the adapter gives it,
+    /// else the instrument id.
+    pub fn venue_key(&self) -> &str {
+        self.venue_symbol.as_deref().unwrap_or(&self.instrument_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

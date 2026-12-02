@@ -203,8 +203,36 @@ async fn economics_usage_review_and_receipt_flow(pool: PgPool) {
         app.get(&format!("{receipt}?revision=0")).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    // R-G 11: the declared `environment` is honoured; this paper run is not found in the live book.
+    assert_eq!(
+        app.get(&format!("{receipt}?environment=live")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.get(&format!("{receipt}/export?environment=live"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.get(&format!("{receipt}?environment=paper")).await.0,
+        StatusCode::OK
+    );
     let (status, by_trade) = app.get(&format!("/v1/trades/{episode}/receipt")).await;
     assert_eq!((status, by_trade), (StatusCode::OK, latest));
+    // the trade receipt of the other book is not found either (no cross-mode reads)
+    assert_eq!(
+        app.get(&format!("/v1/trades/{episode}/receipt?environment=live"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.get(&format!("/v1/trades/{episode}/receipt?environment=paper"))
+            .await
+            .0,
+        StatusCode::OK
+    );
     assert_eq!(
         app.get(&format!("/v1/trades/{}/receipt", Uuid::new_v4()))
             .await

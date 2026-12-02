@@ -485,6 +485,38 @@ async fn latch_after_fill(
     }
 }
 
+/// The cash a venue execution moved that the desk does not book as its own trade (an order it
+/// never sent, or a fill that failed its booking checks): journalled once as external activity,
+/// keyed by the inbox key, so the ledger matches the venue while a critical break stays open.
+async fn journal_unbooked_cash(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    env: Environment,
+    key: &str,
+    symbol: &str,
+    fill: &brokers::BrokerFill,
+) -> Result<(), StorageError> {
+    let journal = ::ledger::external_activity(
+        format!("external:{key}"),
+        symbol,
+        fill.side,
+        fill.qty,
+        fill.price,
+        fill.fee,
+        fill.venue_time,
+    );
+    if insert_journal(tx, tenant, account, env, &journal).await? {
+        let gross = Decimal::from(fill.qty) * fill.price;
+        let cash = match fill.side {
+            Side::Buy => -gross,
+            Side::Sell => gross,
+        };
+        move_cash(tx, account, None, cash - fill.fee, Decimal::ZERO).await?;
+    }
+    Ok(())
+}
+
 async fn book_tx(
     tx: &mut Tx<'_>,
     tenant: TenantId,
@@ -550,23 +582,16 @@ async fn book_tx(
     let Some(intent) = intent else {
         // An order the desk never sent: journal the cash it moved, then leave a critical break so
         // that an operator dispositions it before new exposure.
-        let journal = ::ledger::external_activity(
-            format!("external:{key}"),
+        journal_unbooked_cash(
+            tx,
+            tenant,
+            account,
+            env,
+            &key,
             fill.symbol.as_deref().unwrap_or("unknown"),
-            fill.side,
-            fill.qty,
-            fill.price,
-            fill.fee,
-            fill.venue_time,
-        );
-        if insert_journal(tx, tenant, account, env, &journal).await? {
-            let gross = Decimal::from(fill.qty) * fill.price;
-            let cash = match fill.side {
-                Side::Buy => -gross,
-                Side::Sell => gross,
-            };
-            move_cash(tx, account, None, cash - fill.fee, Decimal::ZERO).await?;
-        }
+            fill,
+        )
+        .await?;
         receive(
             tx,
             tenant,
@@ -653,9 +678,18 @@ async fn book_tx(
         None => None,
     };
     let oversold = match (fill.side, &run) {
-        (Side::Sell, Some(r)) => positions::load_episode(tx, r.run)
-            .await?
-            .is_none_or(|e| fill.qty > e.held),
+        // R-C 3: a sell before its run has an episode is early, not wrong. Nothing is received,
+        // so the sync offers it again once the entry is booked (`note_unbooked_fill`).
+        (Side::Sell, Some(r)) => match positions::load_episode(tx, r.run).await? {
+            None => {
+                return Err(StorageError::Conflict(format!(
+                    "Execution {} sells before run {} has an open position; it is offered again \
+                     at the next sync.",
+                    fill.execution_id, r.run
+                )))
+            }
+            Some(e) => fill.qty > e.held,
+        },
         _ => false,
     };
     let applied = apply(&intent.view, &OrderEvent::Fill(fact));
@@ -669,6 +703,18 @@ async fn book_tx(
                 &key,
                 &digest,
                 json!({ "outcome": "conflict" }),
+            )
+            .await?;
+            // R-C 3: the venue moved real cash. Journal it (the break stays open) so the ledger
+            // is never short of it; a second offer is a duplicate by the inbox row above.
+            journal_unbooked_cash(
+                tx,
+                tenant,
+                account,
+                env,
+                &key,
+                fill.symbol.as_deref().unwrap_or(&intent.instrument),
+                fill,
             )
             .await?;
             positions::open_break(
@@ -692,6 +738,7 @@ async fn book_tx(
                 "An execution does not fit its order and was quarantined.",
             )
             .await?;
+            check_cash(tx, tenant, account, env).await?;
             return Ok(BookOutcome::Conflict);
         }
     };
@@ -850,7 +897,8 @@ pub async fn book_fee_correction_fenced(
 /// Where its venue date falls against the day the account was opened (US Eastern) decides:
 /// - later: expensed at account level, once per activity id, and any earlier flag is resolved;
 /// - earlier: it is part of the opening cash, so nothing is booked or flagged;
-/// - the opening day itself, or no date: flagged once with a warning break for an operator.
+/// - the opening day itself: booked when the activity id's own time is after the opening instant,
+///   else flagged once with a warning break for an operator (so is a fee with no date).
 ///
 /// Returns `false` when nothing new was booked or flagged, including a fee whose execution is not
 /// booked yet.
@@ -893,9 +941,10 @@ pub async fn note_unattributed_fee_fenced(
                 .ok_or(StorageError::NotFound("account"))?;
                 // A live account opens at its first GO LIVE; never unlocked, it books no venue
                 // fee: every one of them is part of the cash its first unlock will read.
-                let Some(opened) = opened_at(tx, tenant, account).await? else {
+                let Some(opened_instant) = opened_at(tx, tenant, account).await? else {
                     return Ok(false);
                 };
+                let opened = opened_instant;
                 let opened: NaiveDate = sqlx::query_scalar(
                     "SELECT ($1::timestamptz AT TIME ZONE 'America/New_York')::date",
                 )
@@ -913,9 +962,22 @@ pub async fn note_unattributed_fee_fenced(
                     .await?;
                     return Ok(false);
                 }
-                if date > opened {
+                // R-C 5: on the opening day the activity's own time (the venue's `transaction_time`
+                // when sent, else the id stamp read as New York time) tells whether the fee came
+                // after the opening instant, so after the opening cash was read.
+                let stamp = activity_instant(tx, c.transaction_time, activity)
+                    .await?
+                    .filter(|t| *t > opened_instant);
+                if date > opened || (date == opened && stamp.is_some()) {
+                    // The venue gives a day only: noon UTC falls on it in New York too.
+                    let day_at = date.and_time(NaiveTime::MIN).and_utc() + TimeDelta::hours(12);
+                    let at = if date > opened {
+                        day_at
+                    } else {
+                        stamp.unwrap_or(day_at)
+                    };
                     let booked =
-                        book_account_fee(tx, tenant, account, env, activity, c.fee, date).await?;
+                        book_account_fee(tx, tenant, account, env, activity, c.fee, at).await?;
                     if booked && !correction_seen(tx, tenant, &key).await? {
                         receive_correction(tx, tenant, &key, c.fee, "booked").await?;
                     }
@@ -1710,6 +1772,43 @@ async fn receive_correction(
     .await
 }
 
+/// When a venue fee activity happened: the venue's own `transaction_time` when it sent one
+/// (`BrokerFeeCorrection::transaction_time`), else the instant stamped in the activity id
+/// `YYYYMMDDHHMMSSmmm::<unique>`. The stamp is read as America/New_York wall time (Alpaca's
+/// documented example: id `20190524113406977::...` with `transaction_time` 15:34:06.977Z),
+/// converted by the database's own time zone data so that daylight saving is right. NEEDS
+/// VERIFICATION against the real API: no test here reaches Alpaca; whether a FEE activity
+/// carries `transaction_time`, and the zone of the id stamp, are unconfirmed.
+async fn activity_instant(
+    tx: &mut Tx<'_>,
+    transaction_time: Option<chrono::DateTime<chrono::Utc>>,
+    activity: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
+    if transaction_time.is_some() {
+        return Ok(transaction_time);
+    }
+    let Some((stamp, _)) = activity.split_once("::") else {
+        return Ok(None);
+    };
+    if stamp.len() != 17 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let Some(time) = chrono::NaiveDateTime::parse_from_str(&stamp[..14], "%Y%m%d%H%M%S").ok()
+    else {
+        return Ok(None);
+    };
+    let Ok(millis) = stamp[14..].parse::<i64>() else {
+        return Ok(None);
+    };
+    let local = time + TimeDelta::milliseconds(millis);
+    Ok(Some(
+        sqlx::query_scalar("SELECT $1::timestamp AT TIME ZONE 'America/New_York'")
+            .bind(local)
+            .fetch_one(&mut **tx)
+            .await?,
+    ))
+}
+
 /// The journal and cash of a fee no run is charged with. Returns `false` when the venue activity is
 /// already in the books, whether at account level or on an execution.
 async fn book_account_fee(
@@ -1719,10 +1818,8 @@ async fn book_account_fee(
     env: Environment,
     activity: &str,
     fee: Decimal,
-    date: NaiveDate,
+    at: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool, StorageError> {
-    // The venue gives a day only: noon UTC falls on it in New York too.
-    let at = date.and_time(NaiveTime::MIN).and_utc() + TimeDelta::hours(12);
     let Some(journal) = ::ledger::venue_fee(account, activity, fee, at) else {
         return Ok(false);
     };

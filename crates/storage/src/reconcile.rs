@@ -17,6 +17,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// OpenAPI `ReconcileReport`.
@@ -380,8 +381,9 @@ pub async fn compare_venue(
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedVenueReading {
     pub cash: Decimal,
-    /// Venue positions keyed as the adapter reports them: the desk instrument id or desk symbol
-    /// when the symbol map names one, else the venue symbol.
+    /// Venue positions keyed by the venue's own symbol (`BrokerPosition::venue_key`, R-A 2): the
+    /// comparison goes forward from each desk instrument to the venue symbol it maps to. A
+    /// position keyed by a desk instrument id is still read for that instrument.
     pub positions: Vec<(String, i64)>,
     /// Client order ids (the original ones) of every order open at the venue.
     pub open_orders: Vec<String>,
@@ -435,15 +437,60 @@ async fn accepted_since(
     .await?)
 }
 
-/// The venue quantity of a desk instrument: positions keyed by its id, or by its symbol (the part
-/// after the venue prefix, `SYN:KITE` -> `KITE`).
-fn venue_qty(positions: &[(String, i64)], instrument: &str) -> i64 {
+/// The venue symbols a desk instrument's shares are held under (R-A 2), going forward through the
+/// desk -> venue symbol `map`: a mapped instrument is held under its venue symbol; any other
+/// under its own id or its symbol (the part after the venue prefix, `SYN:KITE` -> `KITE`; a plain
+/// ticker is itself). A position keyed by the instrument id itself is always read too.
+fn venue_keys(map: &BTreeMap<String, String>, instrument: &str) -> Vec<String> {
     let symbol = instrument.rsplit(':').next().unwrap_or(instrument);
-    positions
+    let mut keys = vec![instrument.to_owned()];
+    match map.get(instrument).or_else(|| map.get(symbol)) {
+        Some(venue) => keys.push(venue.clone()),
+        None => keys.push(symbol.to_owned()),
+    }
+    keys.dedup();
+    keys
+}
+
+/// The one venue symbol the orders of a desk instrument are sent under, going forward through the
+/// desk -> venue symbol `map` the way [`venue_keys`] does (and the Alpaca adapter): the mapped
+/// symbol of the instrument id or of its ticker, else the ticker itself.
+pub(crate) fn venue_symbol(map: &BTreeMap<String, String>, instrument: &str) -> String {
+    let symbol = instrument.rsplit(':').next().unwrap_or(instrument);
+    map.get(instrument)
+        .or_else(|| map.get(symbol))
+        .cloned()
+        .unwrap_or_else(|| symbol.to_owned())
+}
+
+/// The venue quantity of a desk instrument: the positions under its [`venue_keys`]. When another
+/// desk instrument of `held` is held under one of the same venue symbols (a mapped fixture
+/// instrument and the plain ticker it maps to; an entry that would hold both at once is refused
+/// as `venue_symbol_taken`), the venue's shares are attributed to the books first: this
+/// instrument sees what the others' open lots leave, never less than nothing.
+fn venue_qty(
+    positions: &[(String, i64)],
+    map: &BTreeMap<String, String>,
+    held: &[(String, i64)],
+    instrument: &str,
+) -> i64 {
+    let keys = venue_keys(map, instrument);
+    let total: i64 = positions
         .iter()
-        .filter(|(key, _)| key == instrument || key == symbol)
+        .filter(|(key, _)| keys.contains(key))
         .map(|(_, qty)| qty)
-        .sum()
+        .sum();
+    let others: i64 = held
+        .iter()
+        .filter(|(other, _)| other != instrument)
+        .filter(|(other, _)| venue_keys(map, other).iter().any(|k| keys.contains(k)))
+        .map(|(_, qty)| (*qty).max(0))
+        .sum();
+    if others == 0 {
+        total
+    } else {
+        (total - others).max(0)
+    }
 }
 
 /// R2-7: compares a shared broker account with the books of the desk account it serves, and
@@ -465,10 +512,66 @@ pub async fn compare_shared_venue(
     account: AccountId,
     reading: &SharedVenueReading,
 ) -> Result<bool, StorageError> {
+    compare_shared_venue_with(pool, tenant, account, reading, &[]).await
+}
+
+/// [`compare_shared_venue_with`] for a worker whose adapter sends under `sent_under`, its own
+/// desk -> venue symbol map (the configured one extended by the connection's, read at start).
+/// The comparison goes forward through it. Where it and the connection's current map disagree
+/// it wins: the shares are under the symbol the adapter sent the orders with. The connection's
+/// map only fills in what it does not name.
+pub async fn compare_shared_venue_mapped(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    reading: &SharedVenueReading,
+    order_symbols: &[(String, String)],
+    sent_under: &BTreeMap<String, String>,
+) -> Result<bool, StorageError> {
     let reading = reading.clone();
+    let order_symbols = order_symbols.to_vec();
+    let sent_under = sent_under.clone();
     tx::with_retry(pool, tenant, move |tx| {
         let reading = reading.clone();
-        async move { compare_shared_tx(tx, tenant, account, &reading).await }.boxed()
+        let order_symbols = order_symbols.clone();
+        let sent_under = sent_under.clone();
+        async move {
+            compare_shared_tx(tx, tenant, account, &reading, &order_symbols, &sent_under).await
+        }
+        .boxed()
+    })
+    .await
+}
+
+/// [`compare_shared_venue`] with the venue symbol of each open order, `(client order id, symbol)`.
+/// R-A 6, paper accounts only: a foreign open order is a critical break (it blocks entries) only
+/// when it carries the desk's `desk-` client id prefix or is on an instrument the desk holds or
+/// works; any other is a warning. An order whose symbol is not given is treated as on such an
+/// instrument: failing closed. On a live account every foreign open order is critical (M1).
+pub async fn compare_shared_venue_with(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    reading: &SharedVenueReading,
+    order_symbols: &[(String, String)],
+) -> Result<bool, StorageError> {
+    let reading = reading.clone();
+    let order_symbols = order_symbols.to_vec();
+    tx::with_retry(pool, tenant, move |tx| {
+        let reading = reading.clone();
+        let order_symbols = order_symbols.clone();
+        async move {
+            compare_shared_tx(
+                tx,
+                tenant,
+                account,
+                &reading,
+                &order_symbols,
+                &BTreeMap::new(),
+            )
+            .await
+        }
+        .boxed()
     })
     .await
 }
@@ -478,6 +581,8 @@ async fn compare_shared_tx(
     tenant: TenantId,
     account: AccountId,
     reading: &SharedVenueReading,
+    order_symbols: &[(String, String)],
+    sent_under: &BTreeMap<String, String>,
 ) -> Result<bool, StorageError> {
     let env: String = sqlx::query_scalar(
         "SELECT environment::text FROM desk.account
@@ -548,10 +653,23 @@ async fn compare_shared_tx(
         }
     }
     let cash_off = cash_confirmed && cash_diff.abs() > tolerance;
+    // The desk -> venue symbol map (R-A 2): the connection's own, overridden by the one the
+    // worker's adapter actually sends under (read at its start: the shares are where it sent
+    // the orders, whatever the connection says now). A venue position is reported under the venue's symbol, and a
+    // foreign order under the venue's own symbol (a mapped fixture instrument, SYN:KITE -> SLB)
+    // can sell the desk's shares as well as one reported under the instrument id. A connection
+    // map that cannot be read leaves every foreign order critical (when in doubt, critical); the
+    // positions are then compared through the worker's map alone.
+    let (mut venue_symbols, map_readable) =
+        match crate::connections::alpaca_symbol_map(tx, account, env).await {
+            Ok(map) => (map, true),
+            Err(_) => (BTreeMap::new(), false),
+        };
+    venue_symbols.extend(sent_under.clone());
     // Positions.
     let mut position_diffs = serde_json::Map::new();
     for (instrument, desk_qty) in &held {
-        let venue = venue_qty(&reading.positions, instrument);
+        let venue = venue_qty(&reading.positions, &venue_symbols, &held, instrument);
         let reference = shared_position_ref(instrument);
         let seen = &baseline[instrument.as_str()];
         let since = seen["at"]
@@ -681,17 +799,72 @@ async fn compare_shared_tx(
         .as_array()
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    // Instruments the desk holds or works: a foreign order there could sell or buy its shares.
+    let worked: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT DISTINCT instrument_id FROM desk.order_intent
+          WHERE tenant_id = $1 AND account_id = $2 AND state IN {}",
+        positions::LIVE_STATES
+    ))
+    .bind(tenant.as_uuid())
+    .bind(account.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    let ours = |instrument: &str| {
+        if !map_readable {
+            return true;
+        }
+        let bare = |i: &str| i.rsplit(':').next().unwrap_or(i).to_owned();
+        let wanted = [instrument.to_owned(), bare(instrument)];
+        held.iter()
+            .filter(|(_, qty)| *qty > 0)
+            .map(|(i, _)| i)
+            .chain(worked.iter())
+            .any(|i| {
+                let names = [
+                    Some(i.clone()),
+                    Some(bare(i)),
+                    venue_symbols.get(i).cloned(),
+                    venue_symbols.get(&bare(i)).cloned(),
+                ];
+                names.iter().flatten().any(|n| wanted.contains(n))
+            })
+    };
     for client in leftovers
         .iter()
         .filter(|c| seen_before.contains(&c.as_str()))
     {
+        // M1: only an account that is explicitly paper has the relaxed rule. On a live account
+        // (or any environment that is not paper) every foreign open order is critical, as it
+        // always was: it blocks entries until an operator has looked at it.
+        let severity = if env != Environment::Paper || client.starts_with("desk-") {
+            "critical"
+        } else {
+            match order_symbols.iter().find(|(c, _)| c == client) {
+                Some((_, symbol)) if !ours(symbol) => "warning",
+                _ => "critical",
+            }
+        };
+        if severity == "critical" {
+            // The desk may have come to hold or work the instrument since a warning was raised.
+            sqlx::query(
+                "UPDATE desk.reconciliation_break SET severity = 'critical'
+                  WHERE tenant_id = $1 AND account_id = $2 AND status = 'open'
+                    AND kind = 'external_activity' AND severity <> 'critical'
+                    AND details->>'ref' = $3",
+            )
+            .bind(tenant.as_uuid())
+            .bind(account.as_uuid())
+            .bind(venue_order_ref(client))
+            .execute(&mut **tx)
+            .await?;
+        }
         positions::open_break(
             tx,
             tenant,
             account,
             env,
             "external_activity",
-            "critical",
+            severity,
             &venue_order_ref(client),
             json!({ "open_venue_order": client,
                     "problem": "An order is open at the venue that is not a live desk order." }),
@@ -920,6 +1093,63 @@ pub async fn record_broker_read(
             .execute(&mut **tx)
             .await?;
             Ok(())
+        }
+        .boxed()
+    })
+    .await
+}
+
+/// The reference of the warning [`note_paper_shorting`] keeps. Not under `venue:shared:` or
+/// `venue:order:`, which the venue comparison resolves by itself.
+pub const PAPER_SHORTING_REF: &str = "venue:config:no_shorting";
+
+/// R-A 10: what the paper account's configuration says about short sales. `Some(false)` (the
+/// venue would accept a short sale, so a sell beyond the shares held opens a short instead of
+/// being refused) keeps a warning `external_activity` break open; `Some(true)` resolves it;
+/// `None` (not read) changes nothing. A warning only: it is never critical and blocks nothing.
+/// Returns whether a break was opened.
+pub async fn note_paper_shorting(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    no_shorting: Option<bool>,
+) -> Result<bool, StorageError> {
+    let Some(no_shorting) = no_shorting else {
+        return Ok(false);
+    };
+    tx::with_retry(pool, tenant, move |tx| {
+        async move {
+            if no_shorting {
+                positions::resolve_break(
+                    tx,
+                    account,
+                    "external_activity",
+                    PAPER_SHORTING_REF,
+                    "The venue account refuses short sales again.",
+                )
+                .await?;
+                return Ok(false);
+            }
+            let env: String = sqlx::query_scalar(
+                "SELECT environment::text FROM desk.account
+                  WHERE tenant_id = $1 AND account_id = $2",
+            )
+            .bind(tenant.as_uuid())
+            .bind(account.as_uuid())
+            .fetch_one(&mut **tx)
+            .await?;
+            positions::open_break(
+                tx,
+                tenant,
+                account,
+                env.parse()?,
+                "external_activity",
+                "warning",
+                PAPER_SHORTING_REF,
+                json!({ "detail": "The venue account allows short selling (no_shorting is off): \
+                                   set no_shorting on the Alpaca account." }),
+            )
+            .await
         }
         .boxed()
     })

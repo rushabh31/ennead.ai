@@ -16,7 +16,7 @@
       "type": "object", "required": ["bar", "kind", "title", "detail"], "additionalProperties": false,
       "properties": {
         "bar": { "type": "integer", "minimum": 0, "maximum": 389, "description": "0..23 on a fixture (simulated) clock; 0..389 (minute of the regular session) on a market run's wall clock." },
-        "kind": { "$ref": "defs.v1.json#/$defs/TapeKind" },
+        "kind": { "type": "string", "enum": ["Observe", "Decision", "Review"], "description": "The TapeKind values a role may emit. Any other TapeKind is refused by appendRoleEvent with 422 VALIDATION." },
         "title": { "type": "string" },
         "detail": { "type": "string" },
         "tape": { "type": "boolean", "default": true }

@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod extract;
 pub mod models;
+pub mod origin;
 pub mod ratelimit;
 pub mod routes;
 pub mod sse;
@@ -86,6 +87,10 @@ pub fn router(state: AppState) -> Router {
     let app = routes::routes()
         .fallback(move |req: Request| fallback(web_dir.clone(), req))
         .with_state(state.clone());
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        origin::check,
+    ));
     ratelimit::apply(app, &state).layer(axum::middleware::from_fn(error::correlation))
 }
 

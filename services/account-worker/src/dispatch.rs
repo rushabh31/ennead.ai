@@ -12,7 +12,8 @@ use storage::clock::RunState;
 use storage::dispatch::{ClaimedIntent, Recheck};
 use storage::StorageError;
 
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const SEND_DEADLINE: Duration = Duration::from_secs(10);
+const DEADLINE: Duration = SEND_DEADLINE;
 /// Bounds one drain; whatever is left is picked up by the next one.
 const MAX_COMMANDS: usize = 32;
 /// How long a command refused here is left alone, so that it is not claimed in a tight loop.
@@ -63,31 +64,6 @@ async fn preflight(
         }
         _ => RunSource::Fixture,
     };
-    // Alpaca live: the live gate, read fresh for every command (never cached). Whether a
-    // human approved the entry is read from the persisted approval (R1-4c).
-    if refusal.is_none() && claimed.gateway == GatewayKind::AlpacaLive {
-        let automatic = new_risk
-            && storage::dispatch::entry_is_automatic(&ctx.pool, tenant, claimed.intent_id).await?;
-        let action = live_action_for(
-            &claimed.event_type,
-            &claimed.kind,
-            claimed.request.side,
-            run_source,
-            automatic,
-        );
-        refusal = live_refusal(ctx, tenant, claimed.account_id, claimed.intent_id, action).await?;
-        // Review B: an entry goes out only while the binding still names the venue account the
-        // live keys were verified to reach (a database read; exits never ask).
-        if refusal.is_none()
-            && matches!(action, LiveAction::Entry { .. })
-            && !storage::booking::live_verified_matches(&ctx.pool, tenant, claimed.account_id)
-                .await?
-        {
-            tracing::error!(account = %claimed.account_id,
-                "live entry refused: the binding no longer names the verified venue account");
-            refusal = Some("local:live_disabled");
-        }
-    }
     // A Market entry needs fresh market data at send time too. Exits, protective orders,
     // cancels and flattens are never held back by stale data.
     if refusal.is_none() && run_source == RunSource::Market && new_risk {
@@ -114,6 +90,52 @@ async fn preflight(
     // Also for a refused command: an expired or revoked entry is disposed of here.
     if storage::dispatch::recheck(&ctx.pool, tenant, claimed).await? != Recheck::Proceed {
         return Ok(Preflight::Settled);
+    }
+    // Alpaca live: the live gate, read fresh for every command (never cached), and last: after
+    // the market-data reads, the run state and the recheck, immediately before the send, so the
+    // window between the gate and the venue call is as short as it can be (R-B 6). Whether a
+    // human approved the entry is read from the persisted approval (R1-4c).
+    if ready.is_some() && claimed.gateway == GatewayKind::AlpacaLive {
+        let automatic = new_risk
+            && storage::dispatch::entry_is_automatic(&ctx.pool, tenant, claimed.intent_id).await?;
+        let action = live_action_for(
+            &claimed.event_type,
+            &claimed.kind,
+            claimed.request.side,
+            run_source,
+            automatic,
+        );
+        // User decision D3: a worker without DESK_LIVE_TRADING runs exits-only. It never sends
+        // a non-exit command, whatever the database would say.
+        let mut live = if !ctx.cfg.live_trading && matches!(action, LiveAction::Entry { .. }) {
+            tracing::error!(intent = %claimed.intent_id,
+                "live entry refused: DESK_LIVE_TRADING is off (exits only)");
+            Some("local:live_disabled")
+        } else {
+            live_refusal(
+                ctx,
+                tenant,
+                claimed.account_id,
+                claimed.intent_id,
+                action,
+                Some(outgoing(claimed)),
+            )
+            .await?
+        };
+        // Review B: an entry goes out only while the binding still names the venue account the
+        // live keys were verified to reach (a database read; exits never ask).
+        if live.is_none()
+            && matches!(action, LiveAction::Entry { .. })
+            && !storage::booking::live_verified_matches(&ctx.pool, tenant, claimed.account_id)
+                .await?
+        {
+            tracing::error!(account = %claimed.account_id,
+                "live entry refused: the binding no longer names the verified venue account");
+            live = Some("local:live_disabled");
+        }
+        if let Some(code) = live {
+            return Ok(Preflight::Refuse(code));
+        }
     }
     Ok(match ready {
         Some((run, adapter)) => Preflight::Send(run, adapter),
@@ -186,9 +208,21 @@ async fn market_data_refusal(
     Ok(None)
 }
 
-/// `Some("local:live_disabled")` unless the live gate lets `action` go to Alpaca live now. Only a
-/// worker started with `DESK_LIVE_TRADING=enabled` has the Alpaca live gateway, so the operator
-/// flag is that. A read error is an error: nothing is sent.
+/// The claimed command as the venue will see it: a cancel, or an order of its side and the
+/// quantity it asks the venue to work (a replace's new quantity). Exits-only bounds it by the
+/// position, never by the intent's label (user decision D3).
+pub(crate) fn outgoing(claimed: &ClaimedIntent) -> domain::live::OutgoingCommand {
+    domain::live::OutgoingCommand {
+        cancel: claimed.event_type == "cancel.requested",
+        sell: claimed.request.side == execution::Side::Sell,
+        qty: claimed.request.qty,
+    }
+}
+
+/// `Some("local:live_disabled")` unless the live gate lets `action` go to Alpaca live now. The
+/// operator flag is this worker's `DESK_LIVE_TRADING` (`cfg.live_trading`) and only for its
+/// Alpaca live gateway: an `alpaca-live` worker without it is exits-only (user decision D3).
+/// A read error is an error: nothing is sent.
 /// The live gate of the claimed command of `intent`: for an entry, its own decision's strategy
 /// approval is checked too (review E). Exits never read it.
 pub(crate) async fn live_refusal(
@@ -197,10 +231,11 @@ pub(crate) async fn live_refusal(
     account: AccountId,
     intent: IntentId,
     action: LiveAction,
+    command: Option<domain::live::OutgoingCommand>,
 ) -> anyhow::Result<Option<&'static str>> {
-    let operator_enabled = ctx.cfg.gateway == GatewayKind::AlpacaLive;
+    let operator_enabled = ctx.cfg.live_trading && ctx.cfg.gateway == GatewayKind::AlpacaLive;
     let now = ctx.clock.now();
-    let checked = storage::live_access::check_send_intent(
+    let checked = storage::live_access::check_send_command(
         &ctx.pool,
         tenant,
         account,
@@ -208,6 +243,7 @@ pub(crate) async fn live_refusal(
         operator_enabled,
         now,
         action,
+        command,
     )
     .await;
     match checked {
@@ -401,9 +437,20 @@ pub(crate) async fn drain(
     tenant: TenantId,
     account: AccountId,
 ) -> anyhow::Result<usize> {
+    drain_with(ctx, tenant, account, true).await
+}
+
+/// [`drain`]; `stop_on_shutdown: false` keeps sending after the shutdown token fired (the
+/// shutdown cancels of working entries; the caller bounds it by a deadline).
+pub(crate) async fn drain_with(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    account: AccountId,
+    stop_on_shutdown: bool,
+) -> anyhow::Result<usize> {
     let epoch = crate::held_epoch(ctx, account).await?;
     let mut claimed_count = 0;
-    while claimed_count < MAX_COMMANDS && !ctx.shutdown.is_cancelled() {
+    while claimed_count < MAX_COMMANDS && !(stop_on_shutdown && ctx.shutdown.is_cancelled()) {
         let Some(claimed) = storage::dispatch::claim_next_skipping(
             &ctx.pool,
             tenant,
@@ -418,9 +465,13 @@ pub(crate) async fn drain(
         };
         claimed_count += 1;
         // On shutdown the call is dropped; the attempt stays in flight and is marked unknown.
-        tokio::select! {
-            done = execute(ctx, tenant, &claimed) => done?,
-            () = ctx.shutdown.cancelled() => break,
+        if stop_on_shutdown {
+            tokio::select! {
+                done = execute(ctx, tenant, &claimed) => done?,
+                () = ctx.shutdown.cancelled() => break,
+            }
+        } else {
+            execute(ctx, tenant, &claimed).await?;
         }
     }
     Ok(claimed_count)
@@ -535,6 +586,7 @@ mod tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: gateway == GatewayKind::AlpacaLive,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter,

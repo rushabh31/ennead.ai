@@ -233,6 +233,49 @@ pub fn backup(compose: &Compose, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run in one transaction right after the dump is loaded. Nothing leaves until an operator
+/// reconciles, and a backup never brings back an unlocked live account (R-B 1 / R-H 6):
+///  * every account: egress off, every earlier writer fenced (epoch bump, leases expired);
+///  * every live account: entries off with a disabled reason, the unlock cleared and the live
+///    authority revoked ("restored from backup"), with an audit event. A person unlocks again
+///    with GO LIVE after the books are compared with the broker.
+///
+/// `egress_enabled` stays false for the live account too: see `reconcile` for how exits resume.
+const POST_RESTORE_FIXUP: &str = "BEGIN;
+    UPDATE desk.account SET egress_enabled = false, writer_epoch = writer_epoch + 1;
+    UPDATE desk.account_writer_lease SET lease_expires_at = clock_timestamp();
+    UPDATE desk.account
+       SET entry_enabled = false, live_unlocked_at = NULL,
+           live_disabled_reason = 'Restored from backup: live access was revoked. Compare the books with the broker, then unlock again.'
+     WHERE environment = 'live';
+    INSERT INTO desk.live_access_event (tenant_id, account_id, step, actor_user_id, revision, detail)
+         SELECT tenant_id, account_id, 'revoke', unlocked_by, revision + 1,
+                '{\"reason\": \"restored from backup\"}'::jsonb
+           FROM desk.live_access WHERE unlocked_at IS NOT NULL;
+    UPDATE desk.live_access
+       SET revoked_at = clock_timestamp(), revoked_by = unlocked_by,
+           revoke_reason = 'restored from backup',
+           unlocked_at = NULL, unlocked_by = NULL,
+           revision = revision + 1, updated_at = now()
+     WHERE unlocked_at IS NOT NULL;
+    COMMIT;";
+
+/// Restore needs an empty project: any container of it, in any overlay, is a reason to stop.
+fn refuse_while_running(container_ids: &str) -> anyhow::Result<()> {
+    let running = container_ids
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if running > 0 {
+        bail!(
+            "the desk is running ({running} container{} of this compose project, overlays \
+             included): restore needs a new stack (docker compose down -v)",
+            if running == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
+}
+
 pub fn restore(compose: &Compose, dir: &Path) -> anyhow::Result<()> {
     let supported = storage::MIGRATOR
         .iter()
@@ -245,10 +288,8 @@ pub fn restore(compose: &Compose, dir: &Path) -> anyhow::Result<()> {
     if !env.is_file() {
         bail!("{} is missing: run deskctl init first", env.display());
     }
-    let running = compose.output(&["ps", "--services", "--status", "running"])?;
-    if running.lines().any(|s| WRITERS.contains(&s.trim())) {
-        bail!("the desk is running: restore needs a new stack (docker compose down -v)");
-    }
+    // Every container of the project (all services and overlays, not just the writers).
+    refuse_while_running(&compose.output(&["ps", "-q"])?)?;
     compose.run(&["up", "-d", "--wait", "postgres"])?;
     let fresh = compose.psql(
         "SELECT to_regclass('desk.account') IS NULL AND to_regclass('public._sqlx_migrations') IS NULL",
@@ -281,13 +322,9 @@ pub fn restore(compose: &Compose, dir: &Path) -> anyhow::Result<()> {
         ],
         &dir.join(DUMP),
     )?;
-    // Nothing leaves until an operator reconciles; every earlier writer is fenced.
-    compose.psql(
-        "BEGIN;
-         UPDATE desk.account SET egress_enabled = false, writer_epoch = writer_epoch + 1;
-         UPDATE desk.account_writer_lease SET lease_expires_at = clock_timestamp();
-         COMMIT;",
-    )?;
+    // Nothing leaves until an operator reconciles; every earlier writer is fenced; live access
+    // is revoked.
+    compose.psql(POST_RESTORE_FIXUP)?;
     for (name, mounted) in VOLUMES {
         compose.feed(
             &[
@@ -317,7 +354,8 @@ pub fn restore(compose: &Compose, dir: &Path) -> anyhow::Result<()> {
     ])?;
     compose.run(&["up", "-d", "--wait"])?;
     println!("restored. Broker egress is disabled on every account.");
-    println!("Next: deskctl reconcile --confirm");
+    println!("Live access was revoked (restored from backup): unlock again with GO LIVE after the books are compared with the broker.");
+    println!("Next: deskctl reconcile --confirm (paper). A live account's exits stay without egress until you enable them; reconcile prints how.");
     Ok(())
 }
 
@@ -333,6 +371,117 @@ mod tests {
         }
         write_manifest(dir.path(), 6).unwrap();
         dir
+    }
+
+    #[test]
+    fn restore_refuses_while_any_container_runs() {
+        assert!(refuse_while_running("").is_ok());
+        assert!(refuse_while_running("\n  \n").is_ok());
+        let error = refuse_while_running("abc123\n").unwrap_err().to_string();
+        assert!(error.contains("running"), "{error}");
+        assert!(refuse_while_running("abc\ndef\n").is_err());
+    }
+
+    /// R-B 1: the fix-up revokes an unlocked live account and keeps egress off, against the real
+    /// schema (its CHECKs and triggers).
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn restore_fixup_revokes_a_live_unlock_and_keeps_egress_off(pool: sqlx::PgPool) {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let strategies = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../strategies");
+        storage::reference::load(&pool, &fixtures, &strategies)
+            .await
+            .unwrap();
+        crate::migrate::seed_demo(&pool, &fixtures, &strategies, None)
+            .await
+            .unwrap();
+        let (tenant, live, user): (uuid::Uuid, uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+            "SELECT a.tenant_id, a.account_id, m.user_id
+               FROM desk.account a JOIN desk.membership m USING (tenant_id)
+              WHERE a.environment = 'live' LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let connection = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO desk.broker_connection (tenant_id, connection_id, account_id, environment,
+               broker, display_name, external_account_ref, alias, credential_ref, support_status)
+             VALUES ($1,$2,$3,'live','alpaca','Alpaca','pending:test','Main','vault:test','draft')",
+        )
+        .bind(tenant)
+        .bind(connection)
+        .bind(live)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.live_access (tenant_id, account_id, connection_id, broker_saved_at,
+               capital_usd, planned_loss_usd, stress_limit_usd, daily_loss_usd, limits_saved_at,
+               authority, expiry_choice, authority_expires_at, unlocked_at, unlocked_by,
+               opening_cash_usd)
+             VALUES ($1,$2,$3,now(),1000,10,20,10,now(),'review','7d',now() + interval '7 days',
+                     now(),$4,1000)",
+        )
+        .bind(tenant)
+        .bind(live)
+        .bind(connection)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE desk.account SET entry_enabled = true, live_disabled_reason = NULL,
+                    live_unlocked_at = now(), egress_enabled = true WHERE account_id = $1",
+        )
+        .bind(live)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(POST_RESTORE_FIXUP)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (entry, egress, reason, unlocked): (
+            bool,
+            bool,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT entry_enabled, egress_enabled, live_disabled_reason, live_unlocked_at
+                   FROM desk.account WHERE account_id = $1",
+        )
+        .bind(live)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!entry && !egress && reason.is_some() && unlocked.is_none());
+        #[allow(clippy::type_complexity)]
+        let (unlocked_at, unlocked_by, revoked_at, revoke_reason, events): (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<uuid::Uuid>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT unlocked_at, unlocked_by, revoked_at, revoke_reason,
+                    (SELECT count(*) FROM desk.live_access_event WHERE step = 'revoke')
+               FROM desk.live_access WHERE account_id = $1",
+        )
+        .bind(live)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(unlocked_at.is_none() && unlocked_by.is_none());
+        assert!(revoked_at.is_some());
+        assert_eq!(revoke_reason.as_deref(), Some("restored from backup"));
+        assert_eq!(events, 1);
+        let paper_egress: bool = sqlx::query_scalar(
+            "SELECT egress_enabled FROM desk.account WHERE environment = 'paper' LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!paper_egress);
     }
 
     #[test]

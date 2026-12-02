@@ -77,7 +77,7 @@ async fn desk(owner: PgPool) -> Desk {
              SELECT tenant_id, '{mandate}', 1, 'active', 'Live market', capital_usd,
                planned_loss_usd, stress_limit_usd, daily_loss_usd, daily_model_budget_usd,
                'review', ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
-               policy, policy_digest
+               jsonb_set(policy, '{{allowed_symbols}}', '[\"AAPL\"]'), policy_digest
                FROM desk.mandate_version WHERE mandate_id = '{paper}' AND revision = 1"
         ),
         format!(
@@ -454,6 +454,65 @@ mod trading_market_live {
                 .await,
             0
         );
+    }
+
+    /// M1 (round-4 invariants review): on a live account every foreign open order at the venue
+    /// is a critical break, also one on a symbol the desk neither holds nor works (the paper
+    /// rule makes that a warning: `fix_r3_dsp::foreign_orders`), and the break refuses the live
+    /// entry. The control without the foreign order is the test above, which is admitted.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_foreign_order_on_an_unrelated_symbol_is_critical_and_refuses_the_live_entry(
+        pool: PgPool,
+    ) {
+        use storage::reconcile::{compare_shared_venue_with, SharedVenueReading};
+        let d = desk(pool).await;
+        d.all_steps(LiveAuthority::Review, dec!(1000)).await;
+        d.approve_strategy().await;
+        let out = d.start("live-market-m1", true).await.unwrap();
+        assert_eq!(out.status, "Review ready", "{out:?}");
+        let worker = role_pool(&d.owner, "desk_worker").await;
+        let reading = SharedVenueReading {
+            cash: dec!(5000),
+            positions: vec![],
+            open_orders: vec!["manual-1".into()],
+        };
+        let symbols = vec![("manual-1".to_string(), "ZZZZ".to_string())];
+        // Two readings: a break opens only when the previous comparison saw the order too.
+        for _ in 0..2 {
+            compare_shared_venue_with(
+                &worker,
+                d.t.ids.tenant,
+                d.t.ids.live_account,
+                &reading,
+                &symbols,
+            )
+            .await
+            .unwrap();
+        }
+        let breaks: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, severity FROM desk.reconciliation_break
+              WHERE environment = 'live' AND status = 'open'",
+        )
+        .fetch_all(&d.owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            breaks,
+            vec![("external_activity".to_string(), "critical".to_string())]
+        );
+        let refused = d
+            .approve(&out, "approve-live-m1", on(now() + Duration::seconds(10)))
+            .await;
+        let e = match refused {
+            Err(e) => ApiError::from(e),
+            Ok(v) => panic!("expected a refusal, got {v:?}"),
+        };
+        assert_eq!(e.code, ErrorCode::Paused, "{e:?}");
+        assert_eq!(
+            e.message,
+            "A critical reconciliation break is open. New exposure is blocked."
+        );
+        assert_eq!(d.count(LIVE_INTENTS).await, 0);
     }
 
     #[sqlx::test(migrator = "storage::MIGRATOR")]

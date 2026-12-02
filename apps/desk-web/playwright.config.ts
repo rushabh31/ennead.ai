@@ -1,5 +1,5 @@
 /**
- * Ennead UI parity (reference: docs/design/ennead-v8-reference.html, served unmodified).
+ * Ennead UI parity (reference: docs/design/ennead-v10-reference.html, served unmodified).
  *
  *   pnpm exec playwright test --project=normalizer                 pure helpers
  *   pnpm exec playwright test --project=structure                  reference vs app, 17 routes x 2 themes x 2 envs x 6 widths

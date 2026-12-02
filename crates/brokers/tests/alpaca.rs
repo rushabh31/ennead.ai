@@ -588,15 +588,15 @@ async fn probe_reads_the_account_and_nothing_else() {
 async fn probe_classifies_forbidden_answers() {
     use wiremock::matchers::any;
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    for (message, expired) in [
-        ("insufficient buying power", false),
-        ("request is not authorized", true),
+    // R-A 8: only Alpaca's authentication code is a credential failure.
+    for (code, message, expired) in [
+        (40310000, "insufficient buying power", false),
+        (40110000, "request is not authorized", true),
     ] {
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(
-                ResponseTemplate::new(403)
-                    .set_body_json(json!({"code": 40310000, "message": message})),
+                ResponseTemplate::new(403).set_body_json(json!({"code": code, "message": message})),
             )
             .mount(&server)
             .await;
@@ -620,11 +620,22 @@ async fn a_streamed_fill_and_its_recorded_activity_share_one_execution_id() {
     let mut stream = a.subscribe_events(None).await.unwrap();
     let activity = recorded(include_str!("../testdata/alpaca/activity_fill.json"));
     let mut order = recorded(include_str!("../testdata/alpaca/order.json"));
+    mock.venue.lock().unwrap().orders.push(order.clone());
+    // W9: a streamed fill is reported before its FILL activity is listed only when it can be
+    // derived, which the first fill of an order the stream saw `new` can (the event's own qty
+    // and price are never booked unchecked: they may be cumulative). A fill carries the order's
+    // average price, as the venue sends it.
+    mock.send(&update("new", &order));
+    assert!(matches!(
+        next_event(&mut stream).await,
+        BrokerEvent::Ack { .. }
+    ));
     order["filled_qty"] = json!("16");
+    order["filled_avg_price"] = json!("50.00");
     order["status"] = json!("partially_filled");
     let mut message = recorded(include_str!("../testdata/alpaca/trade_update.json"));
     message["data"]["order"] = order.clone();
-    mock.venue.lock().unwrap().orders.push(order);
+    *mock.venue.lock().unwrap().orders.last_mut().unwrap() = order;
     mock.send(&message);
     let BrokerEvent::Fill(streamed) = next_event(&mut stream).await else {
         panic!("expected a fill");

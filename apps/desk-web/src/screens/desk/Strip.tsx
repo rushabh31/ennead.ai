@@ -1,6 +1,5 @@
 /** Mock `desk()` strip: five account stats and "New research run" (v8 addendum #4 keeps stats → `.grow` → button). */
 import { useStore } from '../../state/store';
-import { useBook } from '../../theme/book';
 import { moneyStr, smoney } from '../../ui/format';
 import { Btn, Empty, Notice } from '../../ui/primitives';
 import { isNeg, startRun } from './data';
@@ -20,8 +19,9 @@ const Stat = ({ label, children }: { label: string; children: React.ReactNode })
 const plural = (n: number, word: string) => n + ' ' + word + (n === 1 ? '' : 's');
 
 export function Strip() {
-  const { summary, errors, liveAccess } = useStore();
-  const { env } = useBook();
+  // R-H 9: the book named here is the store's (`mode`), the one `summary` was read for. The Paper / Live switch
+  // (theme/book) can be a frame ahead of the store, and a label taken from it would put "Live equity" over paper figures.
+  const { summary, errors, liveAccess, mode: env } = useStore();
   if (!summary)
     return (
       <section className="card strip" aria-label="Account at a glance">

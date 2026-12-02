@@ -369,6 +369,9 @@ for name, body in expected.items():
     if name in PENDING_MIGRATIONS and not path.exists():
         continue
     check(path.exists() and path.read_bytes() == body, f"db/migrations/{name} differs from schema.sql")
+# Every migration file has a section: a missing one must fail, not pass silently.
+for path in sorted((ROOT / "db" / "migrations").glob("*.sql")):
+    check(path.name in expected, f"db/migrations/{path.name} has no section in contracts/db/schema.sql")
 check((ROOT / "db" / "reference" / "core.sql").read_bytes() == (appendix / "core.sql").read_bytes(),
       "db/reference/core.sql differs from the appendix")
 

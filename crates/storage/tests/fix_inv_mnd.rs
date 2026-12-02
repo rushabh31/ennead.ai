@@ -37,11 +37,23 @@ mod platform_mandate_strategy_move {
         .unwrap()
     }
 
-    async fn save(api: &PgPool, t: &storage::testkit::SeededTenant, from: &MandateDto, i: &MandateInput) -> MandateDto {
+    async fn save(
+        api: &PgPool,
+        t: &storage::testkit::SeededTenant,
+        from: &MandateDto,
+        i: &MandateInput,
+    ) -> MandateDto {
         let mut tr = tx::scoped(api, t.ids.tenant).await.unwrap();
-        let out = mandates::patch(&mut tr, t.ids.tenant, t.ids.user, t.ids.mandate, Some(from.revision), i)
-            .await
-            .unwrap();
+        let out = mandates::patch(
+            &mut tr,
+            t.ids.tenant,
+            t.ids.user,
+            t.ids.mandate,
+            Some(from.revision),
+            i,
+        )
+        .await
+        .unwrap();
         tr.commit().await.unwrap();
         out
     }
@@ -62,7 +74,11 @@ mod platform_mandate_strategy_move {
         let kept = save(&api, &t, &at3, &seed_input()).await;
         assert_eq!(kept.strategy_version_ids, ["event-continuation@3"]);
         assert_eq!(kept.policy_digest, at3.policy_digest);
-        assert_eq!(activity(&owner).await, 0, "no change, no Mandate edited row");
+        assert_eq!(
+            activity(&owner).await,
+            0,
+            "no change, no Mandate edited row"
+        );
         // The market sibling stays @4 and fixtures follow the pin.
         assert_eq!(
             domain::policy::market_strategies_for(&kept.strategy_version_ids),
@@ -75,9 +91,16 @@ mod platform_mandate_strategy_move {
         assert_eq!(ids, ["earnings-session", "wide-spread-session"]);
 
         let mut tr = tx::scoped(&api, t.ids.tenant).await.unwrap();
-        let active = mandates::activate(&mut tr, t.ids.tenant, t.ids.mandate, Some(kept.revision), &kept.policy_digest, None)
-            .await
-            .unwrap();
+        let active = mandates::activate(
+            &mut tr,
+            t.ids.tenant,
+            t.ids.mandate,
+            Some(kept.revision),
+            &kept.policy_digest,
+            None,
+        )
+        .await
+        .unwrap();
         tr.commit().await.unwrap();
         assert_eq!(active.strategy_version_ids, ["event-continuation@3"]);
     }
@@ -110,11 +133,12 @@ mod platform_mandate_strategy_move {
         let t = seeded(&owner).await;
         let api = role_pool(&owner, "desk_api").await;
         let mut tr = tx::scoped(&api, t.ids.tenant).await.unwrap();
-        let account: uuid::Uuid = sqlx::query_scalar("SELECT account_id FROM desk.mandate WHERE mandate_id = $1")
-            .bind(t.ids.mandate.as_uuid())
-            .fetch_one(&mut *tr)
-            .await
-            .unwrap();
+        let account: uuid::Uuid =
+            sqlx::query_scalar("SELECT account_id FROM desk.mandate WHERE mandate_id = $1")
+                .bind(t.ids.mandate.as_uuid())
+                .fetch_one(&mut *tr)
+                .await
+                .unwrap();
         let m = mandates::create(
             &mut tr,
             t.ids.tenant,

@@ -54,7 +54,7 @@ export function eventTypeOf(e: Row): EventType {
     case 'Gate':
       return e.title === 'Entry blocked' ? EVENT.runAbstained : e.title === 'Order cancelled' ? EVENT.orderCanceled : EVENT.approvalDeclined;
     case 'Decision':
-      if (e.role === 6) return e.title === 'Authorized under mandate' ? EVENT.approvalGranted : EVENT.proposalCreated;
+      if (e.role === 6) return (e.title === 'Cleared to trade' || e.title === 'Authorized under mandate') ? EVENT.approvalGranted : EVENT.proposalCreated;
       if (e.role === 7) return EVENT.exitTriggered; // Target 1 reached, Stop triggered
       return ROLE_EVENT[e.role]!;
     default:

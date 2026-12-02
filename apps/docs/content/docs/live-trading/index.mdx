@@ -59,7 +59,7 @@ The gate treats new risk and risk reduction differently, on purpose.
 | **Entry** (entry, requote, auto-authorised run) | (a) to (d), an unrevoked and unexpired authority, `account.entry_enabled`, a Market run, and for automatic entries authority `auto` |
 | **Exit** (protective stop, exit, cancel, user flatten) | Only the operator flag and a live account |
 
-So revoking or expiring authority, re-choosing the step-1 connection, or a failed paper-proof read never strands an open position without its protection. With the flag **off**, the live worker does not run at all, and an open live position relies on the stop resting at the broker. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
+So revoking or expiring authority, re-choosing the step-1 connection, or a failed paper-proof read never strands an open position without its protection. With the flag **off**, the live worker runs exits-only (stops, exits, cancels and flatten for existing exposure, never an entry); the hard stop is stopping the live worker, after which an open live position relies on the stop resting at the broker. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
 
 ## What the UI shows
 

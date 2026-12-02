@@ -251,3 +251,94 @@ async fn a_revoked_session_ends_the_stream(pool: PgPool) {
     .await;
     assert!(end.is_ok(), "stream stayed open after revocation");
 }
+
+/// R-G 10: a terminal run's stream ends once everything is delivered, and says so.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_terminal_run_ends_its_stream(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let run = insert_run(&app, &app.seeded, &RunSpec::r1042(&app.seeded)).await;
+    owner_sql(
+        &app,
+        "UPDATE desk.workflow_run SET status = 'Closed' WHERE tenant_id = $1",
+    )
+    .await;
+    let mut stream = Stream::open(&app, &format!("/v1/runs/{run}/events"), &[]).await;
+    stream.until("end").await;
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        while stream.body.frame().await.is_some() {}
+    })
+    .await;
+    assert!(end.is_ok(), "stream stayed open on a terminal run");
+}
+
+/// What follows a close (the review, the settled usage, the final receipt) still reaches an open
+/// page: the stream ends only after the terminal run has been silent, not at the first terminal
+/// status. Found by the real-backend suite: receipts stayed "Provisional" until a reload.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn an_event_after_the_close_is_delivered_before_the_stream_ends(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let run = seed_r1042(&app).await;
+    owner_sql(
+        &app,
+        "UPDATE desk.workflow_run SET status = 'Closed' WHERE tenant_id = $1",
+    )
+    .await;
+    let mut stream = Stream::open(&app, &format!("/v1/runs/{run}/events"), &[]).await;
+    assert_eq!(stream.until("run").await.1["status"], "Closed");
+    append(
+        &app,
+        run,
+        "after-close",
+        EventType::UsageRecorded,
+        "api",
+        None,
+    )
+    .await;
+    let mut seen = Vec::new();
+    loop {
+        let (event, id, _) = stream.next().await;
+        match event.as_str() {
+            "trace" => seen.extend(id),
+            "end" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        1,
+        "the event appended after the close was not streamed: {seen:?}"
+    );
+}
+
+/// R-G 10: one session may hold at most MAX_STREAMS_PER_SESSION streams; the next is a 429, and
+/// closing one frees a slot.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_session_has_a_stream_cap(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let run = insert_run(&app, &app.seeded, &RunSpec::r1042(&app.seeded)).await;
+    let path = format!("/v1/runs/{run}/events");
+    let mut open = Vec::new();
+    for _ in 0..crate::routes::sse::MAX_STREAMS_PER_SESSION {
+        open.push(Stream::open(&app, &path, &[]).await);
+    }
+    let auth = format!("Bearer {}", app.seeded.token);
+    let res = app
+        .send(
+            Method::GET,
+            &path,
+            None,
+            &[("authorization", auth.as_str())],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(open.pop());
+    let res = app
+        .send(
+            Method::GET,
+            &path,
+            None,
+            &[("authorization", auth.as_str())],
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}

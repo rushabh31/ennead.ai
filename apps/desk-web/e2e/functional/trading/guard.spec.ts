@@ -117,7 +117,7 @@ test.describe('[trading][guard] cancel working order', () => {
     await go(page, 'guard');
     await expect(cancelBtn(page)).toBeEnabled();
     await cancelBtn(page).click();
-    await expect(toast(page)).toHaveText('Working order cancelled');
+    await expect(toast(page)).toHaveText('Cancel requested for 1 working order.');
     await expect(cancelBtn(page)).toBeDisabled();
     await go(page, 'room');
     expect(await pickerLabel(page)).toMatch(/R-1042 · (Declined|Canceled|Cancelled)$/);
@@ -134,7 +134,7 @@ test.describe('[trading][guard] cancel working order', () => {
     await expect(page.locator('[aria-label="Account at a glance"] .stat', { hasText: 'Reserved' }).locator('b')).toHaveText('$2,003.00');
     await go(page, 'guard');
     await cancelBtn(page).click();
-    await expect(toast(page)).toHaveText('Working order cancelled');
+    await expect(toast(page)).toHaveText('Cancel requested for 1 working order.');
     await go(page, 'orders');
     await expect(main(page).locator('tbody tr')).toHaveCount(0);
     await go(page, 'desk');
@@ -149,7 +149,7 @@ test.describe('[trading][guard] cancel working order', () => {
     await pauseAtStatus(page, 'Accepted');
     await go(page, 'guard');
     await cancelBtn(page).click();
-    await expect(toast(page)).toHaveText('Working order cancelled');
+    await expect(toast(page)).toHaveText('Cancel requested for 1 working order.');
     await go(page, 'receipts');
     const row = main(page).locator('tbody tr').first();
     await expect(row).toContainText('R-1042');
@@ -175,7 +175,7 @@ test.describe('[trading][guard] cancel working order', () => {
     await pauseAtStatus(page, 'Accepted');
     await go(page, 'guard');
     await cancelBtn(page).click();
-    await expect(toast(page)).toHaveText('Working order cancelled');
+    await expect(toast(page)).toHaveText('Cancel requested for 1 working order.');
     await page.reload();
     await expect(cancelBtn(page)).toBeDisabled();
     await go(page, 'room');

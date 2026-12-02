@@ -32,12 +32,23 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// R-D 9: the lease owner id of this process. A configured `DESK_WORKER_ID` gets a per-process
+/// suffix, because the lease treats its owner's own id as free: two processes started with the
+/// same id would otherwise both take the lease and fence each other in a loop.
+fn worker_id_from(configured: Option<String>) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    match configured {
+        Some(id) => format!("{id}-{}", &nonce[..8]),
+        None => format!("worker-{}", uuid::Uuid::new_v4()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub database_url: String,
-    /// `DESK_WORKER_ID`, else a random id per process. The writer lease is held under this id, so
-    /// a restarted worker with a random id waits for its predecessor's lease to lapse (up to
-    /// 30 s) before it writes; one restarted under the same id takes over at once.
+    /// `DESK_WORKER_ID` plus a per-process suffix, else a random id per process. The writer lease
+    /// is held under this id, so a restarted worker waits for its predecessor's lease to lapse
+    /// (up to 30 s) before it writes.
     pub worker_id: String,
     pub gateway: GatewayKind,
     pub sim_state_dir: PathBuf,
@@ -50,6 +61,11 @@ pub struct WorkerConfig {
     pub sim_faults: sim::SimFaults,
     /// `DESK_DECISION_DEADLINE_SECS`, default 345.
     pub decision_deadline: Duration,
+    /// `DESK_LIVE_TRADING=enabled` on this process: the operator flag, gate (a). An `alpaca-live`
+    /// worker without it runs exits-only while its live account has exposure and idles
+    /// otherwise (user decision D3, `LiveMode::ExitsOnly`). Never true for any other gateway's
+    /// orders to matter: the live gate is consulted for Alpaca live intents only.
+    pub live_trading: bool,
 }
 
 const PAPER_API: &str = "https://paper-api.alpaca.markets";
@@ -98,6 +114,21 @@ fn secret(var_name: &str, default: &str) -> anyhow::Result<String> {
         .with_context(|| format!("read secret file {path}"))?
         .trim()
         .to_owned())
+}
+
+/// The live key id must differ from the paper one. The comparison must run: a paper key id that
+/// cannot be read, or is empty, refuses the start rather than skipping the check.
+fn live_key_differs_from_paper(paper: anyhow::Result<String>, live: &str) -> anyhow::Result<()> {
+    let paper = paper.context(
+        "the paper key id file must be readable, so that the live key can be checked against it",
+    )?;
+    if paper.is_empty() {
+        bail!("the paper key id file is empty: the live key cannot be checked against it");
+    }
+    if paper == live {
+        bail!("the Alpaca live key id must not be the paper key id");
+    }
+    Ok(())
 }
 
 fn seconds(name: &str, default: u64) -> anyhow::Result<Duration> {
@@ -177,20 +208,20 @@ fn allowed_gateway(name: &str, read_only: bool) -> anyhow::Result<GatewayKind> {
     }
 }
 
-/// [`allowed_gateway`] plus Alpaca live, which needs `DESK_LIVE_TRADING=enabled`. Starting it says
-/// nothing about whether an order may go out: every live command passes the live gate at send.
+/// [`allowed_gateway`] plus Alpaca live. Starting it says nothing about whether an order may go
+/// out: every live command passes the live gate at send. With `DESK_LIVE_TRADING=enabled` it is
+/// the full live worker. Without it (user decision D3, 2026-12-01) it may still start, but
+/// [`start`] lets it run only exits-only while the live account has exposure, and otherwise
+/// exits cleanly; it never routes an entry. Never with `DESK_READ_ONLY=1`.
 fn allowed_gateway_with(
     name: &str,
     read_only: bool,
-    live_trading: bool,
+    _live_trading: bool,
 ) -> anyhow::Result<GatewayKind> {
     match name {
-        "alpaca-live" | "alpaca_live" if live_trading && !read_only => Ok(GatewayKind::AlpacaLive),
-        "alpaca-live" | "alpaca_live" if live_trading => {
-            bail!("the alpaca-live gateway cannot run with DESK_READ_ONLY=1")
-        }
+        "alpaca-live" | "alpaca_live" if !read_only => Ok(GatewayKind::AlpacaLive),
         "alpaca-live" | "alpaca_live" => {
-            bail!("the alpaca-live gateway needs DESK_LIVE_TRADING=enabled")
+            bail!("the alpaca-live gateway cannot run with DESK_READ_ONLY=1")
         }
         other => allowed_gateway(other, read_only),
     }
@@ -228,7 +259,8 @@ impl WorkerConfig {
             .or_else(|| var("DESK_GATEWAY"))
             .unwrap_or_else(|| "simulator".into());
         let read_only = var("DESK_READ_ONLY").as_deref() == Some("1");
-        let gateway = allowed_gateway_with(&name, read_only, live_trading_enabled())?;
+        let live_trading = live_trading_enabled();
+        let gateway = allowed_gateway_with(&name, read_only, live_trading)?;
         // The Alpaca hosts are fixed: no variable can point the worker anywhere else.
         let alpaca = (gateway == GatewayKind::AlpacaPaper)
             .then(|| {
@@ -253,10 +285,10 @@ impl WorkerConfig {
                     "DESK_ALPACA_LIVE_KEY_ID_FILE",
                     "/run/secrets/alpaca_live_key_id",
                 )?;
-                let paper_key = secret("DESK_ALPACA_KEY_ID_FILE", "/run/secrets/alpaca_key_id");
-                if paper_key.is_ok_and(|paper| paper == key_id) {
-                    bail!("the Alpaca live key id must not be the paper key id");
-                }
+                live_key_differs_from_paper(
+                    secret("DESK_ALPACA_KEY_ID_FILE", "/run/secrets/alpaca_key_id"),
+                    &key_id,
+                )?;
                 Some(AlpacaConfig {
                     base_url: LIVE_API.into(),
                     stream_url: LIVE_STREAM.into(),
@@ -275,8 +307,7 @@ impl WorkerConfig {
         };
         Ok(Self {
             database_url: database_url()?,
-            worker_id: var("DESK_WORKER_ID")
-                .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4())),
+            worker_id: worker_id_from(var("DESK_WORKER_ID")),
             gateway,
             sim_state_dir: var("DESK_SIM_STATE_DIR")
                 .unwrap_or_else(|| "var/sim".into())
@@ -291,6 +322,7 @@ impl WorkerConfig {
             reconcile_interval: seconds("DESK_RECONCILE_SECS", 30)?,
             sim_faults: parse_faults(&var("DESK_SIM_FAULTS").unwrap_or_default())?,
             decision_deadline: seconds("DESK_DECISION_DEADLINE_SECS", 345)?,
+            live_trading,
         })
     }
 }
@@ -390,6 +422,7 @@ async fn serving(
     })
 }
 
+#[cfg(test)]
 async fn serves(
     ctx: &WorkerCtx,
     tenant: TenantId,
@@ -613,8 +646,14 @@ async fn ensure_account(
     if ctx.epochs.lock().await.contains_key(&account) {
         return Ok(true);
     }
-    if !serves(ctx, tenant, account, env).await? {
-        return Ok(false);
+    match serving(ctx, tenant, account, env).await? {
+        Serving::Yes => {}
+        // R-D 12: after a restart under an ambiguous binding the paper worker serves an account
+        // with exposure behind the critical binding break, as a running one keeps it.
+        Serving::Ambiguous
+            if ctx.cfg.gateway == GatewayKind::AlpacaPaper
+                && keep_exposed(ctx, tenant, account, Serving::Ambiguous).await => {}
+        _ => return Ok(false),
     }
     // Before the live lease: the live keys must reach the account GO LIVE read (V-1: an
     // unready venue is still served while the account has exposure).
@@ -646,7 +685,9 @@ async fn ensure_account(
             .await?;
         }
         storage::dispatch::abandon_in_flight(&ctx.pool, tenant, account, epoch - 1).await?;
-        reconcile::venue(ctx, tenant, account).await?;
+        // R-D 7: from here the epoch is kept. A venue that cannot be read now must not stop the
+        // stops, exits, cancels and flattens of this account: the sweep is best-effort.
+        sweep_best_effort(ctx, tenant, account).await?;
         Ok(())
     }
     .await;
@@ -655,6 +696,57 @@ async fn ensure_account(
         ctx.epochs.lock().await.remove(&account);
     }
     recovered.map(|()| true)
+}
+
+/// The reference of the break a failed venue sweep holds open until a sweep succeeds.
+pub(crate) const SWEEP_FAILED_REF: &str = "venue:sweep_failed";
+
+/// A venue sweep whose failure does not end the pass: the failure is logged and held as a
+/// critical break (new exposure blocked; risk-reducing orders unaffected), and the pass goes on
+/// to its run steps and the drain. A later sweep that succeeds resolves the break. A fence, or a
+/// lease the sweep itself released (live keys reaching another account), still ends the pass.
+async fn sweep_best_effort(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    match reconcile::venue(ctx, tenant, account).await {
+        Ok(_) => {
+            let resolved = storage::booking::resolve_venue_break(
+                &ctx.pool,
+                tenant,
+                account,
+                SWEEP_FAILED_REF,
+                "The venue sweep succeeded again.",
+            )
+            .await;
+            if let Err(error) = resolved {
+                tracing::error!(%error, %account, "venue sweep break not resolved");
+            }
+            Ok(())
+        }
+        Err(error) if is_fenced(&error) => Err(error),
+        Err(error) if held_epoch(ctx, account).await.is_err() => Err(error),
+        Err(error) => {
+            let problem = format!(
+                "The venue sweep of this account failed: {error:#}. Stops, exits and cancels go \
+                 on; new exposure waits for a sweep that succeeds."
+            );
+            tracing::error!(%account, %problem, "venue sweep failed: carrying on");
+            let opened = storage::booking::open_venue_break(
+                &ctx.pool,
+                tenant,
+                account,
+                SWEEP_FAILED_REF,
+                &problem,
+            )
+            .await;
+            // Neither a reconcile nor a break: never serve the account like that. The error ends
+            // the pass, the epoch is given up and the takeover retried.
+            opened.context("venue sweep failed and its break could not be recorded")?;
+            Ok(())
+        }
+    }
 }
 
 /// Gives up an account that another writer has taken. Cached simulators may now be behind their
@@ -907,6 +999,23 @@ async fn pass(ctx: &WorkerCtx, schedule: &mut Schedule) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// R-D 3: a command of this writer whose outcome was never recorded (the venue answered but the
+/// write failed) becomes unknown once the send deadline and a margin have passed; the sweep that
+/// follows then reconciles the order. Best effort: a failure is logged and the next tick retries.
+async fn abandon_stale_attempts(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) {
+    let Ok(epoch) = held_epoch(ctx, account).await else {
+        return;
+    };
+    let older_than = dispatch::SEND_DEADLINE + Duration::from_secs(20);
+    match storage::dispatch::abandon_stale_in_flight(&ctx.pool, tenant, account, epoch, older_than)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(%account, n, "commands with no recorded outcome marked unknown"),
+        Err(error) => tracing::error!(%error, %account, "stale in-flight commands not swept"),
+    }
+}
+
 /// The periodic venue sweep of a held account.
 async fn reconcile_if_due(
     ctx: &WorkerCtx,
@@ -920,7 +1029,8 @@ async fn reconcile_if_due(
         .or_insert_with(|| Instant::now() + ctx.cfg.reconcile_interval);
     if Instant::now() >= *due {
         *due = Instant::now() + ctx.cfg.reconcile_interval;
-        reconcile::venue(ctx, tenant, account).await?;
+        abandon_stale_attempts(ctx, tenant, account).await;
+        sweep_best_effort(ctx, tenant, account).await?;
     }
     Ok(())
 }
@@ -1014,15 +1124,20 @@ async fn look_for_paper_binding(
     // Adoption needs the venue's account id; the refusal below does not. An unreadable venue
     // must not turn "the set-up account routes elsewhere" into a worker that silently serves
     // nothing, so a failed read skips adoption and still checks the placeholders.
+    // R-G 2: the read is recorded for the switch only when the venue answered it.
+    let mut read_ok = false;
     match tokio::time::timeout(PROBE_DEADLINE, probe_account(cfg)).await {
-        Ok(Ok(read)) => match storage::booking::adopt_paper_account(pool, &read.account_id).await {
-            Ok(Some((tenant, account))) => {
-                tracing::info!(%tenant, %account, "Alpaca paper account bound");
-                return None;
+        Ok(Ok(read)) => {
+            read_ok = true;
+            match storage::booking::adopt_paper_account(pool, &read.account_id).await {
+                Ok(Some((tenant, account))) => {
+                    tracing::info!(%tenant, %account, "Alpaca paper account bound");
+                    return None;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::error!(%error, "Alpaca paper account not bound"),
             }
-            Ok(None) => {}
-            Err(error) => tracing::error!(%error, "Alpaca paper account not bound"),
-        },
+        }
         Ok(Err(error)) => tracing::warn!(%error, "the Alpaca paper account could not be read"),
         Err(_) => tracing::warn!("the Alpaca paper account did not answer in time"),
     }
@@ -1037,19 +1152,23 @@ async fn look_for_paper_binding(
     // start on it (configured or not: a fresh install routes to the simulator). Its read is
     // recorded for the switch only once its setup draft is saved.
     let waiting: Vec<_> = placeholders.iter().filter(|p| !p.routed).collect();
+    // R-D 10: with several tenants set up, every one of them whose setup draft is saved gets the
+    // read (the switch of each asks for it); which one the worker refuses to start on is only
+    // decided when exactly one waits.
+    if read_ok {
+        for one in waiting.iter().filter(|p| p.configured) {
+            let gateway = GatewayKind::AlpacaPaper;
+            if let Err(error) =
+                storage::reconcile::record_broker_read(pool, one.tenant, one.account, gateway).await
+            {
+                tracing::error!(%error, account = %one.account, "paper account read not recorded");
+            }
+        }
+    }
     let [one] = waiting.as_slice() else {
         return None;
     };
-    let (tenant, account) = (one.tenant, one.account);
-    let gateway = GatewayKind::AlpacaPaper;
-    if one.configured {
-        if let Err(error) =
-            storage::reconcile::record_broker_read(pool, tenant, account, gateway).await
-        {
-            tracing::error!(%error, %account, "paper account read not recorded");
-        }
-    }
-    Some((tenant, account))
+    Some((one.tenant, one.account))
 }
 
 /// The reference of the break on a desk account routed to Alpaca paper that this install's
@@ -1197,9 +1316,10 @@ pub fn market_ingest_plan(
 async fn start_market_ingest(
     pool: &sqlx::PgPool,
     gateway: GatewayKind,
+    live_data: bool,
     shutdown: &CancellationToken,
 ) {
-    if let Err(error) = try_start_market_ingest(pool, gateway, shutdown).await {
+    if let Err(error) = try_start_market_ingest(pool, gateway, live_data, shutdown).await {
         tracing::error!(%error, "market data ingest not started");
     }
 }
@@ -1210,6 +1330,8 @@ struct IngestSetup {
     /// Data clients by feed (`iex`, `sip`): a connection is read from the feed its universe
     /// names (0019, default IEX; SIP is never assumed).
     data: BTreeMap<&'static str, Arc<dyn market::MarketDataSource>>,
+    /// The quote condition codes of each feed's data client (R-E 9).
+    conditions: BTreeMap<&'static str, ingest::QuoteConditionSource>,
     news: Arc<dyn market::NewsSource>,
     clock: Arc<dyn domain::time::Clock>,
     tenant: TenantId,
@@ -1224,6 +1346,16 @@ impl IngestSetup {
             .or_else(|| self.data.get("iex"))
             .cloned()
             .expect("an IEX data client")
+    }
+
+    /// The quote condition codes of the client [`Self::source`] returns for `feed` (R-E 9).
+    fn quote_conditions(&self, feed: &str) -> ingest::QuoteConditionSource {
+        let feed = if self.data.contains_key(feed) {
+            feed
+        } else {
+            "iex"
+        };
+        self.conditions.get(feed).cloned().unwrap_or_default()
     }
 
     /// The account's market connections now, each with its feed.
@@ -1242,12 +1374,15 @@ impl IngestSetup {
     }
 }
 
+/// `live_data`: live market data may be read: the operator flag, or (user decision D3) an
+/// exits-only live worker supervising existing exposure, whose targets and time stops need it.
 async fn market_ingest_setup(
     pool: &sqlx::PgPool,
     gateway: GatewayKind,
+    live_data: bool,
 ) -> anyhow::Result<Option<IngestSetup>> {
     use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue, DataFeed};
-    let Some(plan) = market_ingest_plan(var, gateway, live_trading_enabled())? else {
+    let Some(plan) = market_ingest_plan(var, gateway, live_data)? else {
         return Ok(None);
     };
     let files = plan.venue.credential_files();
@@ -1258,13 +1393,16 @@ async fn market_ingest_setup(
     );
     let clock: Arc<dyn domain::time::Clock> = Arc::new(SystemClock);
     let mut data: BTreeMap<&'static str, Arc<dyn market::MarketDataSource>> = BTreeMap::new();
+    let mut conditions = BTreeMap::new();
     for feed in [DataFeed::Iex, DataFeed::Sip] {
         let mut c = cfg.clone();
         c.feed = feed;
-        data.insert(
+        let client = Arc::new(AlpacaDataClient::new(c, clock.clone())?);
+        conditions.insert(
             feed.as_str(),
-            Arc::new(AlpacaDataClient::new(c, clock.clone())?),
+            ingest::QuoteConditionSource::alpaca(client.clone()),
         );
+        data.insert(feed.as_str(), client);
     }
     let news: Arc<dyn market::NewsSource> = Arc::new(brokers::alpaca_news::AlpacaNewsClient::new(
         cfg,
@@ -1278,6 +1416,7 @@ async fn market_ingest_setup(
     Ok(Some(IngestSetup {
         plan,
         data,
+        conditions,
         news,
         clock,
         tenant,
@@ -1293,9 +1432,10 @@ const INGEST_REFRESH: Duration = Duration::from_secs(60);
 async fn try_start_market_ingest(
     pool: &sqlx::PgPool,
     gateway: GatewayKind,
+    live_data: bool,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let Some(setup) = market_ingest_setup(pool, gateway).await? else {
+    let Some(setup) = market_ingest_setup(pool, gateway, live_data).await? else {
         return Ok(());
     };
     let (pool, shutdown) = (pool.clone(), shutdown.clone());
@@ -1339,6 +1479,7 @@ fn refresh_ingest(
         }
         let mut icfg = ingest::IngestConfig::new(setup.tenant, connection);
         icfg.poll_every = setup.plan.poll_every;
+        icfg.quote_conditions = setup.quote_conditions(&feed);
         let (pool, data, news, clock) = (
             pool.clone(),
             setup.source(&feed),
@@ -1365,12 +1506,13 @@ pub async fn market_poll_once(
     cfg: &WorkerConfig,
 ) -> anyhow::Result<Vec<(domain::ids::ConnectionId, ingest::PollReport)>> {
     let pool = storage::connect(&cfg.database_url, 2).await?;
-    let Some(setup) = market_ingest_setup(&pool, cfg.gateway).await? else {
+    let Some(setup) = market_ingest_setup(&pool, cfg.gateway, cfg.live_trading).await? else {
         bail!("market data ingest is off: set DESK_MARKET_DATA=paper or live");
     };
     let mut reports = Vec::new();
     for (connection, feed) in setup.connections(&pool).await? {
-        let icfg = ingest::IngestConfig::new(setup.tenant, connection);
+        let mut icfg = ingest::IngestConfig::new(setup.tenant, connection);
+        icfg.quote_conditions = setup.quote_conditions(&feed);
         let data = setup.source(&feed);
         let report = ingest::poll_once(
             &pool,
@@ -1394,6 +1536,15 @@ pub async fn run(cfg: WorkerConfig, shutdown: CancellationToken) -> anyhow::Resu
     loop {
         match start(cfg.clone(), pool.clone(), shutdown.clone()).await? {
             Exit::Shutdown => return Ok(()),
+            // Nothing to supervise now: stay up (a clean exit would restart-loop under
+            // `restart: unless-stopped`) and look again, so that exposure that appears later
+            // (a stop resting at the venue, a fill of an old order) is served.
+            Exit::NoLiveExposure => {
+                tokio::select! {
+                    () = tokio::time::sleep(NO_EXPOSURE_RECHECK) => {}
+                    () = shutdown.cancelled() => return Ok(()),
+                }
+            }
             Exit::Bound => {
                 tracing::info!("an Alpaca paper binding appeared: the worker starts over");
                 tokio::select! {
@@ -1405,12 +1556,60 @@ pub async fn run(cfg: WorkerConfig, shutdown: CancellationToken) -> anyhow::Resu
     }
 }
 
+/// How long an `alpaca-live` worker without `DESK_LIVE_TRADING` and without exposure idles before
+/// it looks at the account again.
+const NO_EXPOSURE_RECHECK: Duration = Duration::from_secs(30);
+
+/// User decision D3 (2026-12-01): the start of an `alpaca-live` worker without
+/// `DESK_LIVE_TRADING`. `Ok(true)`: the live account has exposure, so the worker runs exits-only
+/// (its working live entries are cancelled first). `Ok(false)`: nothing is exposed, so it exits
+/// (the worker idles and looks again). Read fresh from the database; a read error refuses the start.
+pub(crate) async fn exits_only_start(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    account: AccountId,
+) -> anyhow::Result<bool> {
+    match storage::live_access::live_mode(pool, tenant, account, false).await? {
+        domain::live::LiveMode::ExitsOnly => {
+            tracing::warn!(%account, mode = "exits_only",
+                "DESK_LIVE_TRADING is off: the live worker supervises existing live exposure, exits only");
+            let n =
+                storage::live_access::withdraw_entries_exits_only(pool, tenant, account).await?;
+            if n > 0 {
+                tracing::info!(%account, n, "exits-only: working live entries cancelled");
+            }
+            Ok(true)
+        }
+        mode => {
+            tracing::info!(%account, mode = mode.as_str(),
+                "DESK_LIVE_TRADING is off and the live account has no exposure: the live worker idles");
+            Ok(false)
+        }
+    }
+}
+
 /// Why [`run_worker`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Shutdown,
     /// A paper worker that started without a binding now has one (see [`run`]).
     Bound,
+    /// An `alpaca-live` worker without `DESK_LIVE_TRADING` whose live account has no exposure:
+    /// nothing to supervise (user decision D3).
+    NoLiveExposure,
+}
+
+/// The bound connection's symbol map of one account.
+async fn exposed_symbols(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    env: Environment,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut tx = storage::tx::scoped_read(pool, tenant).await?;
+    let symbols = storage::connections::alpaca_symbol_map(&mut tx, account, env).await?;
+    tx.commit().await?;
+    Ok(symbols)
 }
 
 /// The start checks, then the worker loop.
@@ -1420,6 +1619,7 @@ async fn start(
     shutdown: CancellationToken,
 ) -> anyhow::Result<Exit> {
     let mut cfg = cfg;
+    let mut exits_only = false;
     if shared(cfg.gateway) {
         let (venue, env) = match cfg.gateway {
             GatewayKind::AlpacaLive => ("Alpaca live", Environment::Live),
@@ -1446,7 +1646,34 @@ async fn start(
                         routed.as_str()
                     );
                 }
-                tracing::warn!(%why, "the Alpaca paper worker serves no account until one is bound");
+                // R-D 12: several desk accounts claim the broker account. Those with exposure
+                // are still served, behind a critical break, as at runtime (see
+                // `keep_exposed`): their stops and exits must go out after a restart too.
+                let mut exposed_candidates = Vec::new();
+                for row in storage::booking::binding_rows(&pool, cfg.gateway).await? {
+                    if exposed(&pool, row.tenant, row.account).await {
+                        exposed_candidates.push((row.tenant, row.account));
+                    }
+                }
+                for (tenant, account) in &exposed_candidates {
+                    match exposed_symbols(&pool, *tenant, *account, env).await {
+                        Ok(symbols) => {
+                            if let Some(alpaca) = cfg.alpaca.as_mut() {
+                                alpaca.symbol_map.extend(symbols);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, %account, "symbol map not read");
+                        }
+                    }
+                }
+                if exposed_candidates.is_empty() {
+                    tracing::warn!(%why, "the Alpaca paper worker serves no account until one is bound");
+                } else {
+                    tracing::error!(%why, accounts = exposed_candidates.len(),
+                        "the Alpaca paper account is bound to several desk accounts: serving \
+                         those with exposure behind a critical break");
+                }
                 return run_worker(cfg, pool, shutdown, true).await;
             }
             Err(error) => return Err(error).with_context(cannot),
@@ -1459,6 +1686,19 @@ async fn start(
                 "the {venue} worker cannot start: account {account} routes to {}",
                 routed.as_str()
             );
+        }
+        // User decision D3 (2026-12-01): without DESK_LIVE_TRADING the live worker runs
+        // exits-only while the live account has exposure (positions, working orders or unknown
+        // submissions), and otherwise exits cleanly. Exits-only cancels working live entries;
+        // every command is still checked at send (dispatch: entries never route).
+        if cfg.gateway == GatewayKind::AlpacaLive && !cfg.live_trading {
+            if !exits_only_start(&pool, tenant, account)
+                .await
+                .with_context(cannot)?
+            {
+                return Ok(Exit::NoLiveExposure);
+            }
+            exits_only = true;
         }
         // R1-6: the live keys must reach the venue account GO LIVE read. V-1: a venue that is
         // not ACTIVE or not readable, or allows shorts, still starts while the account has
@@ -1479,7 +1719,13 @@ async fn start(
         }
     }
     if shared(cfg.gateway) {
-        start_market_ingest(&pool, cfg.gateway, &shutdown).await;
+        start_market_ingest(
+            &pool,
+            cfg.gateway,
+            cfg.live_trading || exits_only,
+            &shutdown,
+        )
+        .await;
     }
     run_worker(cfg, pool, shutdown, false).await
 }
@@ -1528,8 +1774,62 @@ async fn run_worker(
             () = ctx.shutdown.cancelled() => {}
         }
     }
+    cancel_working_entries_on_shutdown(&ctx).await;
     mark_in_flight_unknown(&ctx).await;
     Ok(Exit::Shutdown)
+}
+
+/// Partly filled entry window (by design on a real venue: a stop cannot rest while the entry buy
+/// works). A worker that stops must not leave a buy working with shares unprotected: before the
+/// lease is released, the cancel of every unsent or working entry of the accounts it holds is
+/// queued (reason "worker stopping") and sent, bounded by the send deadline. What the venue
+/// filled meanwhile is booked and protected by the next writer's supervisor. Alpaca paper and
+/// Alpaca live alike, by gateway; the simulator cancels nothing at shutdown (its sessions are
+/// replayed deterministically), and no other gateway sends orders.
+async fn cancel_working_entries_on_shutdown(ctx: &WorkerCtx) {
+    let env = match ctx.cfg.gateway {
+        GatewayKind::AlpacaLive => Environment::Live,
+        GatewayKind::AlpacaPaper => Environment::Paper,
+        _ => return,
+    };
+    let held: Vec<AccountId> = ctx.epochs.lock().await.keys().copied().collect();
+    let tenants = match storage::clock::tenants_with_work(&ctx.pool).await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            tracing::error!(%error, "working entries not canceled at shutdown");
+            return;
+        }
+    };
+    let bound = dispatch::SEND_DEADLINE + Duration::from_secs(5);
+    for tenant in tenants {
+        for account in &held {
+            // Row-level security makes this a no-op under any other tenant.
+            let queued = storage::live_access::withdraw_entries_worker_stopping(
+                &ctx.pool, tenant, *account, env,
+            )
+            .await;
+            match queued {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::warn!(%account, n, env = env.as_str(),
+                        "shutdown: working entries are canceled");
+                    let sent = tokio::time::timeout(
+                        bound,
+                        dispatch::drain_with(ctx, tenant, *account, false),
+                    )
+                    .await;
+                    match sent {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            tracing::error!(%error, %account, "shutdown cancels not sent");
+                        }
+                        Err(_) => tracing::error!(%account, "shutdown cancels hit the deadline"),
+                    }
+                }
+                Err(error) => tracing::error!(%error, %account, "shutdown cancels not queued"),
+            }
+        }
+    }
 }
 
 /// SIGTERM: whatever this process still had in flight is now unknown.
@@ -1575,6 +1875,59 @@ mod live_entry;
 mod tests {
     use super::*;
 
+    /// R-D 3: the reconciler tick marks a command with no recorded outcome unknown once it is
+    /// older than the send deadline plus a margin; a young one is left alone.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn the_reconciler_tick_abandons_a_stale_in_flight_attempt(owner: sqlx::PgPool) {
+        let w = test_support::world(owner.clone()).await;
+        let epoch = storage::lease::acquire(
+            &w.pool,
+            w.tenant(),
+            w.account(),
+            "paper".parse().unwrap(),
+            "w1",
+        )
+        .await
+        .expect("lease");
+        let run = w.run(2001, 11, "approved").await;
+        w.entry(&run).await;
+        storage::dispatch::claim_next(&w.pool, w.tenant(), w.account(), "w1", epoch)
+            .await
+            .expect("claim")
+            .expect("an entry to claim");
+        let ctx = WorkerCtx {
+            pool: w.pool.clone(),
+            cfg: Arc::new(WorkerConfig {
+                database_url: String::new(),
+                worker_id: "w".into(),
+                gateway: GatewayKind::Simulator,
+                sim_state_dir: PathBuf::new(),
+                fixtures_dir: PathBuf::new(),
+                strategies_dir: PathBuf::new(),
+                alpaca: None,
+                reconcile_interval: Duration::from_secs(30),
+                sim_faults: sim::SimFaults::default(),
+                decision_deadline: Duration::from_secs(345),
+                live_trading: false,
+            }),
+            clock: Arc::new(SystemClock),
+            adapter: Arc::new(gateway::Unavailable(GatewayKind::Simulator)),
+            sims: Arc::default(),
+            epochs: Arc::default(),
+            shutdown: Default::default(),
+        };
+        ctx.epochs.lock().await.insert(w.account(), epoch);
+        let outcome = "SELECT outcome FROM desk.dispatch_attempt";
+        abandon_stale_attempts(&ctx, w.tenant(), w.account()).await;
+        assert_eq!(w.text(outcome).await, "in_flight", "young: left alone");
+        sqlx::query("UPDATE desk.dispatch_attempt SET started_at = started_at - interval '1 hour'")
+            .execute(&owner)
+            .await
+            .expect("age");
+        abandon_stale_attempts(&ctx, w.tenant(), w.account()).await;
+        assert_eq!(w.text(outcome).await, "unknown");
+    }
+
     #[test]
     fn only_paper_and_read_only_gateways_start() {
         assert_eq!(
@@ -1596,9 +1949,16 @@ mod tests {
     }
 
     #[test]
-    fn alpaca_live_starts_only_with_the_operator_flag() {
+    fn alpaca_live_starts_with_or_without_the_operator_flag_never_read_only() {
         for name in ["alpaca-live", "alpaca_live"] {
-            assert!(allowed_gateway_with(name, false, false).is_err(), "{name}");
+            // Flipped for user decision D3 (2026-12-01, exits-only supervisor): without the flag
+            // the live worker may start; `start` keeps it exits-only while the live account has
+            // exposure and exits otherwise, and dispatch never sends an entry.
+            assert_eq!(
+                allowed_gateway_with(name, false, false).unwrap(),
+                GatewayKind::AlpacaLive
+            );
+            assert!(allowed_gateway_with(name, true, false).is_err(), "{name}");
             assert_eq!(
                 allowed_gateway_with(name, false, true).unwrap(),
                 GatewayKind::AlpacaLive
@@ -1641,6 +2001,7 @@ mod tests {
             reconcile_interval: Duration::from_secs(30),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: true,
         };
         let live = adapter(&cfg(LIVE_API)).expect("live host");
         assert_eq!(live.kind(), GatewayKind::AlpacaLive);
@@ -1672,8 +2033,18 @@ mod tests {
         }
     }
 
-    /// A worker of `gateway` against the seeded workspace, after `sql` has run.
+    /// A worker of `gateway` against the seeded workspace, after `sql` has run. An Alpaca live
+    /// worker has the operator flag.
     async fn context(owner: &sqlx::PgPool, gateway: GatewayKind, sql: &str) -> WorkerCtx {
+        context_flag(owner, gateway, gateway == GatewayKind::AlpacaLive, sql).await
+    }
+
+    async fn context_flag(
+        owner: &sqlx::PgPool,
+        gateway: GatewayKind,
+        live_trading: bool,
+        sql: &str,
+    ) -> WorkerCtx {
         sqlx::query(sql).execute(owner).await.expect(sql);
         let cfg = WorkerConfig {
             database_url: String::new(),
@@ -1686,6 +2057,7 @@ mod tests {
             reconcile_interval: Duration::from_secs(30),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading,
         };
         WorkerCtx {
             pool: storage::testkit::role_pool(owner, "desk_worker").await,
@@ -1901,7 +2273,7 @@ mod tests {
             intent: domain::ids::IntentId,
             action: LiveAction,
         ) -> anyhow::Result<Option<&'static str>> {
-            dispatch::live_refusal(ctx, tenant, account, intent, action).await
+            dispatch::live_refusal(ctx, tenant, account, intent, action, None).await
         }
         let intent = std::cell::Cell::new(crate::live_entry::any_intent());
         let refusal = |ctx, action| refusal_of(ctx, tenant, account, intent.get(), action);
@@ -1955,6 +2327,127 @@ mod tests {
             Some("local:live_disabled")
         );
         assert_eq!(refusal(&live, LiveAction::Exit).await.unwrap(), None);
+    }
+
+    /// User decision D3 (2026-12-01): an `alpaca-live` worker without DESK_LIVE_TRADING exits
+    /// cleanly with no live exposure, and with exposure runs exits-only: it cancels working live
+    /// entries, sends sells within the position and cancels, and never an entry or a buy.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn an_exits_only_worker_sends_exits_within_the_position_and_never_entries(
+        owner: sqlx::PgPool,
+    ) {
+        use domain::live::{LiveAction, OutgoingCommand, RunSource};
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let ctx = context_flag(&owner, GatewayKind::AlpacaLive, false, "SELECT 1").await;
+        // No exposure: the start says exit.
+        assert!(!exits_only_start(&ctx.pool, tenant, account).await.unwrap());
+        let sell = |qty| OutgoingCommand {
+            cancel: false,
+            sell: true,
+            qty,
+        };
+        let exit = crate::live_entry::any_intent();
+        assert_eq!(
+            dispatch::live_refusal(&ctx, tenant, account, exit, LiveAction::Exit, Some(sell(1)))
+                .await
+                .unwrap(),
+            Some("local:live_disabled"),
+            "Off: nothing goes out"
+        );
+        // A working live entry (unlocked earlier), then the flag goes off with a live position.
+        unlock_live(&owner, &seed).await;
+        let entry = crate::live_entry::approved_live_entry(
+            &owner,
+            tenant,
+            seed.ids.user,
+            seed.ids.paper_account,
+            seed.ids.mandate,
+            account,
+            SystemClock.now(),
+        )
+        .await;
+        let exit = uuid::Uuid::new_v4();
+        sqlx::raw_sql(&format!(
+            "INSERT INTO desk.position_episode (tenant_id, episode_id, account_id, environment,
+               mandate_id, run_id, instrument_id, strategy_version_id, exit_policy, held_qty,
+               desired_protective_qty, confirmed_protective_qty, state, opened_at)
+             VALUES ('{t}', gen_random_uuid(), '{a}', 'live', '{m}', gen_random_uuid(), 'AAPL',
+               'event-continuation@6', '{{}}', 10, 10, 0, 'open', now());
+             INSERT INTO desk.order_intent (tenant_id, account_id, environment, intent_id,
+               client_order_id, kind, side, order_type, decision_digest, strategy_digest,
+               instrument_id, quantity, fee_cap_usd, expires_at, state, leaves_qty, gateway)
+             VALUES ('{t}', '{a}', 'live', '{exit}', 'desk-x-{s}', 'exit', 'sell', 'market',
+               'sha256:d', 'sha256:s', 'AAPL', 6, 1, now() + interval '1 day', 'submitting', 6,
+               'alpaca_live');",
+            t = tenant.as_uuid(),
+            a = account.as_uuid(),
+            m = seed.ids.mandate.as_uuid(),
+            s = exit.simple(),
+        ))
+        .execute(&owner)
+        .await
+        .unwrap();
+        let exit = domain::ids::IntentId::from_uuid(exit);
+        assert!(exits_only_start(&ctx.pool, tenant, account).await.unwrap());
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM desk.order_intent WHERE intent_id = $1")
+                .bind(entry.as_uuid())
+                .fetch_one(&owner)
+                .await
+                .unwrap();
+        assert_eq!(
+            state, "cancel_pending",
+            "working live entries are cancelled"
+        );
+        let refusal = |intent, action, cmd| {
+            let ctx = &ctx;
+            async move {
+                dispatch::live_refusal(ctx, tenant, account, intent, action, cmd)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Within the position: goes out. Beyond it, a buy, or no command: refused.
+        assert_eq!(refusal(exit, LiveAction::Exit, Some(sell(6))).await, None);
+        for cmd in [
+            Some(sell(11)),
+            Some(OutgoingCommand {
+                cancel: false,
+                sell: false,
+                qty: 1,
+            }),
+            None,
+        ] {
+            assert_eq!(
+                refusal(exit, LiveAction::Exit, cmd).await,
+                Some("local:live_disabled"),
+                "{cmd:?}"
+            );
+        }
+        // The entry's cancel goes out; the entry itself never does.
+        let cancel = OutgoingCommand {
+            cancel: true,
+            sell: false,
+            qty: 1,
+        };
+        assert_eq!(refusal(entry, LiveAction::Exit, Some(cancel)).await, None);
+        let market = LiveAction::Entry {
+            run_source: RunSource::Market,
+            automatic: false,
+        };
+        assert_eq!(
+            refusal(entry, market, Some(sell(1))).await,
+            Some("local:live_disabled")
+        );
+        // The same account with the flag on: Full, as before.
+        let full = context(&owner, GatewayKind::AlpacaLive, "SELECT 1").await;
+        assert_eq!(
+            dispatch::live_refusal(&full, tenant, account, exit, LiveAction::Exit, None)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[sqlx::test(migrator = "storage::MIGRATOR")]
@@ -2290,14 +2783,14 @@ mod tests {
         let closed = live_venue("LIVE-1", "ACCOUNT_CLOSED").await;
         let ctx = with_live_venue(base().await, &closed);
         // The lease is taken; the recovery sweep then needs a venue adapter, which this test
-        // context does not have (the takeover is retried; the venue check is what is proved).
+        // context does not have: R-D 7, the failed sweep is held as a break and the account is
+        // still served (the venue check is what is proved here).
         let taken = ensure_account(&ctx, tenant, live, Environment::Live).await;
         assert!(
-            taken
-                .as_ref()
-                .is_err_and(|e| e.to_string().contains("no shared alpaca_live adapter")),
+            taken.as_ref().is_ok_and(|served| *served),
             "an exposed account passes the venue check: {taken:?}"
         );
+        assert_eq!(breaks(&owner, SWEEP_FAILED_REF).await, ["critical"]);
         assert_eq!(leases(&owner).await, 1, "the live lease is taken");
         let open: Vec<_> = live_venue_breaks(&owner)
             .await
@@ -2883,5 +3376,571 @@ mod tests {
         assert_eq!(f.disconnect_at_bar, Some(20));
         assert_eq!(parse_faults("").unwrap(), sim::SimFaults::default());
         assert!(parse_faults("drop_acks").is_err());
+    }
+
+    async fn reads_recorded(owner: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM desk.broker_cursor WHERE stream = 'reconcile'")
+            .fetch_one(owner)
+            .await
+            .unwrap()
+    }
+
+    /// A loopback paper venue answering `GET /v2/account` with `status`.
+    async fn paper_venue(status: u16) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        let answer = if status == 200 {
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "PA-VENUE-1", "status": "ACTIVE", "currency": "USD"
+            }))
+        } else {
+            wiremock::ResponseTemplate::new(status)
+        };
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v2/account"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn paper_keys(venue: &wiremock::MockServer) -> AlpacaConfig {
+        AlpacaConfig {
+            base_url: venue.uri(),
+            stream_url: "ws://127.0.0.1:9/stream".into(),
+            key_id: "k".into(),
+            secret: "s".into(),
+            allow_non_paper_host_for_tests: true,
+            symbol_map: Default::default(),
+        }
+    }
+
+    const SAVE_DRAFT: &str = r#"UPDATE desk.broker_connection SET config = jsonb_set(config, '{draft}',
+        '{"environment":"Paper","alias":"a","ref":"vault:x","endpoint":"https://paper-api.alpaca.markets"}')
+        WHERE broker = 'alpaca'"#;
+
+    /// R-G 2: keys that fail the read must not stamp the broker read the routing switch asks for.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_failed_paper_probe_records_no_broker_read(owner: sqlx::PgPool) {
+        storage::testkit::seeded(&owner).await;
+        sqlx::query(SAVE_DRAFT).execute(&owner).await.unwrap();
+        let pool = storage::testkit::role_pool(&owner, "desk_worker").await;
+        let venue = paper_venue(401).await;
+        let waiting = look_for_paper_binding(&pool, Some(&paper_keys(&venue))).await;
+        assert!(waiting.is_some(), "the set-up account is still named");
+        assert_eq!(
+            reads_recorded(&owner).await,
+            0,
+            "a failed read is not a read"
+        );
+        // The same keys answering: the read is recorded.
+        let venue = paper_venue(200).await;
+        look_for_paper_binding(&pool, Some(&paper_keys(&venue))).await;
+        assert_eq!(reads_recorded(&owner).await, 1);
+    }
+
+    /// R-D 10: with two tenants set up, each one's switch gets its read.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn every_configured_waiting_account_gets_the_paper_read(owner: sqlx::PgPool) {
+        storage::testkit::seeded(&owner).await;
+        storage::testkit::second_tenant(&owner).await;
+        sqlx::query(SAVE_DRAFT).execute(&owner).await.unwrap();
+        let pool = storage::testkit::role_pool(&owner, "desk_worker").await;
+        let venue = paper_venue(200).await;
+        let waiting = look_for_paper_binding(&pool, Some(&paper_keys(&venue))).await;
+        assert!(
+            waiting.is_none(),
+            "two waiting accounts: none is singled out"
+        );
+        assert_eq!(reads_recorded(&owner).await, 2);
+    }
+
+    /// Partly filled entry window: a stopping live worker cancels the working live entries of the
+    /// accounts it holds (queued and sent past the shutdown token) before it lets go.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_stopping_live_worker_cancels_working_entries(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.live_account);
+        let ctx = context_flag(&owner, GatewayKind::AlpacaLive, true, "SELECT 1").await;
+        unlock_live(&owner, &seed).await;
+        let entry = crate::live_entry::approved_live_entry(
+            &owner,
+            tenant,
+            seed.ids.user,
+            seed.ids.paper_account,
+            seed.ids.mandate,
+            account,
+            SystemClock.now(),
+        )
+        .await;
+        let epoch = storage::lease::acquire(&ctx.pool, tenant, account, Environment::Live, "w")
+            .await
+            .unwrap();
+        ctx.epochs.lock().await.insert(account, epoch);
+        ctx.shutdown.cancel();
+        cancel_working_entries_on_shutdown(&ctx).await;
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM desk.order_intent WHERE intent_id = $1")
+                .bind(entry.as_uuid())
+                .fetch_one(&owner)
+                .await
+                .unwrap();
+        assert_eq!(
+            state, "canceled",
+            "queued, sent and resolved after shutdown"
+        );
+    }
+
+    /// An unsent paper entry of the seeded paper account (inserted as the superuser), routed to
+    /// `gateway`.
+    async fn paper_entry(
+        owner: &sqlx::PgPool,
+        seed: &storage::testkit::SeededTenant,
+        gateway: &str,
+    ) -> uuid::Uuid {
+        let (run, decision, intent) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let (tenant, account) = (seed.ids.tenant, seed.ids.paper_account);
+        sqlx::query(
+            "INSERT INTO desk.workflow_run (tenant_id, run_id, display_id, account_id, environment,
+               mandate_id, mandate_revision, variant, fixture, trigger, status, profile_pins,
+               idempotency_key, request_hash, created_at)
+             VALUES ($1, $2, 'R-9100', $3, 'paper', $4, 1, 'full_team', 'earnings-session', 'test',
+               'Accepted', '[]', 'paper-entry', 'h', now())",
+        )
+        .bind(tenant.as_uuid())
+        .bind(run)
+        .bind(account.as_uuid())
+        .bind(seed.ids.mandate.as_uuid())
+        .execute(owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.decision (tenant_id, decision_id, run_id, account_id, environment,
+               mandate_id, mandate_revision, proposal, proposal_digest, authority, status,
+               expires_at, created_at)
+             VALUES ($1, $2, $3, $4, 'paper', $5, 1, '{}', 'sha256:p', 'approval_required',
+               'approved', now() + interval '1 day', now())",
+        )
+        .bind(tenant.as_uuid())
+        .bind(decision)
+        .bind(run)
+        .bind(account.as_uuid())
+        .bind(seed.ids.mandate.as_uuid())
+        .execute(owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.order_intent (tenant_id, account_id, environment, intent_id,
+               client_order_id, kind, side, order_type, decision_id, decision_digest,
+               strategy_digest, instrument_id, quantity, limit_usd, fee_cap_usd, expires_at, state,
+               leaves_qty, gateway)
+             VALUES ($1, $2, 'paper', $3, $4, 'entry', 'buy', 'limit', $5, 'sha256:d', 'sha256:s',
+               'AAPL', 1, 189.40, 1, now() + interval '1 day', 'ready', 1, $6)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(account.as_uuid())
+        .bind(intent)
+        .bind(format!("desk-{}", intent.simple()))
+        .bind(decision)
+        .bind(gateway)
+        .execute(owner)
+        .await
+        .unwrap();
+        intent
+    }
+
+    async fn intent_state(owner: &sqlx::PgPool, intent: uuid::Uuid) -> String {
+        sqlx::query_scalar("SELECT state FROM desk.order_intent WHERE intent_id = $1")
+            .bind(intent)
+            .fetch_one(owner)
+            .await
+            .unwrap()
+    }
+
+    /// R-A 2 and R-A 10 at the worker: SYN:KITE maps to AAPL, the desk holds plain AAPL, and a
+    /// fresh adapter (as after a restart) attributes the venue position to SYN:KITE. The
+    /// comparison still reads it under the venue's symbol: AAPL's baseline offset is 0 (a
+    /// negative one would cap its sells and stops), nothing is flagged for either instrument, and
+    /// the account that allows shorts is a warning only.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_restarted_paper_worker_compares_a_plain_position_under_the_venue_symbol(
+        owner: sqlx::PgPool,
+    ) {
+        use wiremock::matchers::{method, path};
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.paper_account);
+        let venue = wiremock::MockServer::start().await;
+        for (at, body) in [
+            (
+                "/v2/account",
+                serde_json::json!({ "cash": "1000.00", "buying_power": "1000.00" }),
+            ),
+            (
+                "/v2/account/configurations",
+                serde_json::json!({ "no_shorting": false }),
+            ),
+            (
+                "/v2/positions",
+                serde_json::json!([{ "symbol": "AAPL", "qty": "10" }]),
+            ),
+            ("/v2/orders", serde_json::json!([])),
+        ] {
+            wiremock::Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(&venue)
+                .await;
+        }
+        let alpaca = AlpacaConfig {
+            symbol_map: [("SYN:KITE".to_string(), "AAPL".to_string())].into(),
+            ..paper_keys(&venue)
+        };
+        let adapter = brokers::alpaca::AlpacaPaperAdapter::new(alpaca.clone()).unwrap();
+        let guess = adapter.list_positions().await.unwrap().remove(0);
+        assert_eq!(
+            (guess.instrument_id.as_str(), guess.venue_key()),
+            ("SYN:KITE", "AAPL")
+        );
+        let ctx = context_flag(&owner, GatewayKind::AlpacaPaper, false, "SELECT 1").await;
+        let mut cfg = (*ctx.cfg).clone();
+        cfg.alpaca = Some(alpaca);
+        let ctx = WorkerCtx {
+            cfg: Arc::new(cfg),
+            adapter: Arc::new(adapter),
+            ..ctx
+        };
+        // The desk worked SYN:KITE before (nothing held now) and holds 10 plain AAPL.
+        paper_entry(&owner, &seed, "alpaca_paper").await;
+        for sql in [
+            "UPDATE desk.order_intent SET instrument_id = 'SYN:KITE', state = 'canceled'",
+            "INSERT INTO desk.dispatch_attempt (tenant_id, account_id, environment, intent_id,
+               event_type, attempt_no, worker_id, writer_epoch, client_order_id, outcome)
+             SELECT tenant_id, account_id, environment, intent_id, 'order.requested', 1, 'w', 1,
+                    client_order_id, 'accepted' FROM desk.order_intent",
+        ] {
+            sqlx::query(sql).execute(&owner).await.expect(sql);
+        }
+        let worked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM desk.dispatch_attempt a JOIN desk.order_intent i USING (intent_id)
+              WHERE i.instrument_id = 'SYN:KITE'",
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(worked, 1, "SYN:KITE is an instrument the desk traded");
+        sqlx::query(
+            "INSERT INTO desk.lot (tenant_id, lot_id, account_id, environment, mandate_id,
+               instrument_id, open_execution_id, opened_at, quantity_initial, quantity_open,
+               unit_cost_usd)
+             VALUES ($1, gen_random_uuid(), $2, 'paper', $3, 'AAPL', 'x-aapl-1', now(), 10, 10,
+               190)",
+        )
+        .bind(tenant.as_uuid())
+        .bind(account.as_uuid())
+        .bind(seed.ids.mandate.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                reconcile::compare_shared(&ctx, tenant, account)
+                    .await
+                    .ok()
+                    .as_deref(),
+                Some("1000.00")
+            );
+        }
+        let offset: Option<String> = sqlx::query_scalar(
+            "SELECT position_baseline->'AAPL'->>'offset' FROM desk.venue_comparison",
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            offset.as_deref(),
+            Some("0"),
+            "venue quantity = desk quantity"
+        );
+        let pending: String =
+            sqlx::query_scalar("SELECT (pending->'positions')::text FROM desk.venue_comparison")
+                .fetch_one(&owner)
+                .await
+                .unwrap();
+        assert_eq!(pending, "{}");
+        let breaks: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT kind, severity, details->>'ref' FROM desk.reconciliation_break
+              WHERE status = 'open'",
+        )
+        .fetch_all(&owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            breaks,
+            vec![(
+                "external_activity".to_string(),
+                "warning".to_string(),
+                storage::reconcile::PAPER_SHORTING_REF.to_string()
+            )]
+        );
+    }
+
+    /// The shutdown cancel covers Alpaca paper too: a stopping paper worker cancels the entries
+    /// of the paper accounts it holds (the neutral reason is asserted in storage's
+    /// `fix_w3_venue`: these intents have no run to write a trace event to).
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_stopping_paper_worker_cancels_working_entries(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.paper_account);
+        let ctx = context_flag(&owner, GatewayKind::AlpacaPaper, false, "SELECT 1").await;
+        let entry = paper_entry(&owner, &seed, "alpaca_paper").await;
+        let epoch = storage::lease::acquire(&ctx.pool, tenant, account, Environment::Paper, "w")
+            .await
+            .unwrap();
+        ctx.epochs.lock().await.insert(account, epoch);
+        ctx.shutdown.cancel();
+        cancel_working_entries_on_shutdown(&ctx).await;
+        assert_eq!(intent_state(&owner, entry).await, "canceled");
+    }
+
+    /// The simulator cancels nothing at shutdown: its sessions replay deterministically.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_stopping_simulator_worker_cancels_nothing(owner: sqlx::PgPool) {
+        let seed = storage::testkit::seeded(&owner).await;
+        let (tenant, account) = (seed.ids.tenant, seed.ids.paper_account);
+        let ctx = context_flag(&owner, GatewayKind::Simulator, false, "SELECT 1").await;
+        let entry = paper_entry(&owner, &seed, "simulator").await;
+        let epoch = storage::lease::acquire(&ctx.pool, tenant, account, Environment::Paper, "w")
+            .await
+            .unwrap();
+        ctx.epochs.lock().await.insert(account, epoch);
+        ctx.shutdown.cancel();
+        cancel_working_entries_on_shutdown(&ctx).await;
+        assert_eq!(intent_state(&owner, entry).await, "ready");
+        let outbox: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM desk.outbox WHERE event_type = 'cancel.requested'",
+        )
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(outbox, 0);
+    }
+
+    /// The live key must be checked against the paper key id: unreadable or empty refuses.
+    #[test]
+    fn the_live_key_check_needs_a_readable_nonempty_paper_key_id() {
+        assert!(live_key_differs_from_paper(Err(anyhow::anyhow!("no file")), "L").is_err());
+        assert!(live_key_differs_from_paper(Ok(String::new()), "L").is_err());
+        assert!(live_key_differs_from_paper(Ok("P".into()), "P").is_err());
+        assert!(live_key_differs_from_paper(Ok("P".into()), "L").is_ok());
+    }
+
+    /// R-D 9: two processes configured with the same `DESK_WORKER_ID` hold different lease owners.
+    #[test]
+    fn a_configured_worker_id_gets_a_per_process_suffix() {
+        let a = worker_id_from(Some("account-worker".into()));
+        let b = worker_id_from(Some("account-worker".into()));
+        assert_ne!(a, b);
+        assert!(a.starts_with("account-worker-"));
+        assert_ne!(worker_id_from(None), worker_id_from(None));
+    }
+
+    async fn bind_paper(owner: &sqlx::PgPool, tenant: TenantId) {
+        sqlx::query(
+            "UPDATE desk.broker_connection SET external_account_ref = 'PA-1'
+              WHERE tenant_id = $1 AND broker = 'alpaca' AND environment = 'paper'",
+        )
+        .bind(tenant.as_uuid())
+        .execute(owner)
+        .await
+        .unwrap();
+    }
+
+    /// R-D 7: a takeover whose venue sweep fails still keeps the lease (the stops, exits and
+    /// cancels of the account go out), holds a critical break, and records no broker read.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_takeover_with_an_unreadable_venue_keeps_the_account(owner: sqlx::PgPool) {
+        let w = support::world(owner.clone()).await;
+        let (tenant, account) = (w.tenant(), w.account());
+        let ctx = context(
+            &owner,
+            GatewayKind::AlpacaPaper,
+            "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+              WHERE broker = 'simulator'",
+        )
+        .await;
+        bind_paper(&owner, tenant).await;
+        // The test venue answers nothing: every read fails.
+        let held = ensure_account(&ctx, tenant, account, Environment::Paper).await;
+        assert!(
+            held.unwrap(),
+            "the account is served although the sweep failed"
+        );
+        assert!(ctx.epochs.lock().await.contains_key(&account));
+        assert_eq!(breaks(&owner, SWEEP_FAILED_REF).await, ["critical"]);
+        assert_eq!(reads_recorded(&owner).await, 0);
+        // Later sweeps that fail again keep the one break; the pass goes on.
+        sweep_best_effort(&ctx, tenant, account).await.unwrap();
+        assert_eq!(breaks(&owner, SWEEP_FAILED_REF).await, ["critical"]);
+    }
+
+    /// W10-2: the venue answers everything but its positions (HTTP 500). No comparison ran, so
+    /// the sweep failed: no broker read is stamped and the `venue:sweep_failed` break is held,
+    /// while the pass still goes on (stops, exits and cancels are dispatched after it). Once the
+    /// positions can be read again the break resolves and the read is recorded.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_sweep_that_cannot_read_the_positions_is_a_failed_sweep(owner: sqlx::PgPool) {
+        use wiremock::matchers::{method, path};
+        let w = support::world(owner.clone()).await;
+        let (tenant, account) = (w.tenant(), w.account());
+        let venue = wiremock::MockServer::start().await;
+        for (at, body) in [
+            (
+                "/v2/account",
+                serde_json::json!({ "cash": "100000.00", "buying_power": "100000.00" }),
+            ),
+            (
+                "/v2/account/configurations",
+                serde_json::json!({ "no_shorting": true }),
+            ),
+            ("/v2/orders", serde_json::json!([])),
+            ("/v2/account/activities/FILL", serde_json::json!([])),
+            ("/v2/account/activities/FEE", serde_json::json!([])),
+        ] {
+            wiremock::Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .mount(&venue)
+                .await;
+        }
+        let positions_down = wiremock::Mock::given(method("GET"))
+            .and(path("/v2/positions"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount_as_scoped(&venue)
+            .await;
+        let ctx = context(
+            &owner,
+            GatewayKind::AlpacaPaper,
+            "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+              WHERE broker = 'simulator'",
+        )
+        .await;
+        bind_paper(&owner, tenant).await;
+        let alpaca = paper_keys(&venue);
+        let adapter = brokers::alpaca::AlpacaPaperAdapter::new(alpaca.clone()).unwrap();
+        let mut cfg = (*ctx.cfg).clone();
+        cfg.alpaca = Some(alpaca);
+        let ctx = WorkerCtx {
+            cfg: Arc::new(cfg),
+            adapter: Arc::new(adapter),
+            ..ctx
+        };
+        let epoch = match storage::lease::try_acquire(
+            &ctx.pool,
+            tenant,
+            account,
+            Environment::Paper,
+            "w",
+            GatewayKind::AlpacaPaper,
+        )
+        .await
+        .unwrap()
+        {
+            storage::lease::Acquire::Acquired(epoch) => epoch,
+            busy => panic!("{busy:?}"),
+        };
+        ctx.epochs.lock().await.insert(account, epoch);
+
+        assert!(
+            reconcile::compare_shared(&ctx, tenant, account)
+                .await
+                .is_err(),
+            "positions that cannot be read are an error, not a skipped comparison"
+        );
+        assert!(
+            reconcile::venue(&ctx, tenant, account).await.is_err(),
+            "the sweep failed"
+        );
+        // The pass goes on: the failure is held as a break, never returned.
+        sweep_best_effort(&ctx, tenant, account).await.unwrap();
+        assert_eq!(breaks(&owner, SWEEP_FAILED_REF).await, ["critical"]);
+        assert_eq!(reads_recorded(&owner).await, 0, "no fresh broker read");
+
+        drop(positions_down);
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v2/positions"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&venue)
+            .await;
+        sweep_best_effort(&ctx, tenant, account).await.unwrap();
+        assert!(breaks(&owner, SWEEP_FAILED_REF).await.is_empty());
+        assert_eq!(reads_recorded(&owner).await, 1);
+    }
+
+    /// A sweep that failed and whose break cannot be recorded either never serves the account
+    /// with neither a reconcile nor a break: the pass fails, and the epoch is given up and retried.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_failed_sweep_whose_break_cannot_be_recorded_fails_the_pass(owner: sqlx::PgPool) {
+        let w = support::world(owner.clone()).await;
+        let (tenant, account) = (w.tenant(), w.account());
+        let ctx = context(
+            &owner,
+            GatewayKind::AlpacaPaper,
+            "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+              WHERE broker = 'simulator'",
+        )
+        .await;
+        bind_paper(&owner, tenant).await;
+        ctx.epochs.lock().await.insert(account, 1);
+        // The database cannot be written: the sweep fails and so does recording its break.
+        ctx.pool.close().await;
+        assert!(sweep_best_effort(&ctx, tenant, account).await.is_err());
+    }
+
+    /// R-D 12: after a restart an exposed account whose binding is ambiguous is still taken, behind
+    /// the binding break; an account without exposure is not.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn an_exposed_account_with_an_ambiguous_binding_is_taken_after_a_restart(
+        owner: sqlx::PgPool,
+    ) {
+        let w = support::world(owner.clone()).await;
+        let (tenant, account) = (w.tenant(), w.account());
+        let ctx = context(
+            &owner,
+            GatewayKind::AlpacaPaper,
+            "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+              WHERE broker = 'simulator'",
+        )
+        .await;
+        let b = storage::testkit::second_tenant(&owner).await;
+        sqlx::query(
+            "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+              WHERE tenant_id = $1 AND broker = 'simulator'",
+        )
+        .bind(b.ids.tenant.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            serving(&ctx, tenant, account, Environment::Paper)
+                .await
+                .unwrap(),
+            Serving::Ambiguous
+        );
+        assert!(
+            !ensure_account(&ctx, tenant, account, Environment::Paper)
+                .await
+                .unwrap(),
+            "nothing open: not served"
+        );
+        let run = w.run(2001, 11, "approved").await;
+        w.entry(&run).await;
+        assert!(ensure_account(&ctx, tenant, account, Environment::Paper)
+            .await
+            .unwrap());
+        assert_eq!(breaks(&owner, "binding:alpaca_paper").await, ["critical"]);
     }
 }

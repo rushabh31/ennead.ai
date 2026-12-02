@@ -9,10 +9,12 @@ dev-db:
 	scripts/dev-db.sh
 check:
 	cargo check --workspace --locked
+# Heavy: the whole workspace. This is the documented `make ci` step; use `cargo test -p <crate>`
+# while working, and run this only when you are the sole builder.
 test-rust:
 	cargo test --workspace --locked
 test-py:
-	cd services/research-worker && uv run pytest
+	cd services/research-worker && uv run --frozen pytest
 test-web:
 	cd apps/desk-web && pnpm test && pnpm typecheck
 contracts:

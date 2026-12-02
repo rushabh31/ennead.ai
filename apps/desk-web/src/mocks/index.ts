@@ -83,7 +83,7 @@ export function createMock(options: MockOptions = {}) {
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
     const { operation } = route;
     calls.push({ operation, method, url: url.pathname + url.search, headers, body });
-    const wait = limiter?.check(method, url.pathname) ?? 0;
+    const wait = limiter?.check(method, url.pathname, body) ?? 0;
     if (wait)
       return json(429, { code: 'RATE_LIMITED', message: 'Too many requests.', retry_class: 'safe' }, { 'Retry-After': String(wait) });
     inFlight++;

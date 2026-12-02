@@ -57,8 +57,14 @@ colors:
   agent-gateway: "#8FA3B8"
   agent-you: "#B5A6FA"
 typography:
+  wordmark:
+    fontFamily: "Sora, Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica Neue, sans-serif"
+    fontSize: "19px"
+    fontWeight: 700
+    lineHeight: 1
+    letterSpacing: "-0.035em"
   page-title:
-    fontFamily: "Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica Neue, sans-serif"
+    fontFamily: "Sora, Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica Neue, sans-serif"
     fontSize: "clamp(24px, 2.1vw, 30px)"
     fontWeight: 600
     lineHeight: 1.2
@@ -190,7 +196,7 @@ The shipped stylesheet is a verbatim copy of a fixed reference and is the single
 **Key Characteristics:**
 - Tonal ink on ink: surface layers are separated by 7.5% and 13% white (dark) or navy (light) hairlines, not by heavy shadow.
 - One accent at a time (violet paper, amber live), plus a fixed set of semantic tints.
-- Inter for everything including numerals; JetBrains Mono only for code blocks and model ids.
+- Inter for everything including numerals, except the wordmark and `.pagehead h1` (Sora 700 and 600); JetBrains Mono only for code blocks and model ids.
 - Pill-and-round geometry: 10px controls, 16px cards, 999px pills and tabs, circular glyphs and status dots.
 - Pulse, ring and rise are the only animations, all gated by reduced-motion.
 
@@ -252,13 +258,14 @@ The agent hues are an actor code, not a status code. Order is fixed (it drives t
 
 ## Typography
 
+**Wordmark and page title:** Sora (600 for each screen's `.pagehead h1`, 700 for the wordmark), falling back to the UI font. Nothing else uses Sora.
 **UI and numerals:** Inter (with `system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif`)
 **Code:** JetBrains Mono (with `ui-monospace, SFMono-Regular, Menlo, monospace`), used only for `pre` blocks and model-id selects.
 
-**Character:** Single-family, weight-driven hierarchy. `--mono` is defined as an alias of the UI font on purpose: money, prices, times and counts keep Inter with `font-variant-numeric: tabular-nums` (set on `body`), so figures align without a monospace face.
+**Character:** Inter for everything except the wordmark and page titles (Sora), with a weight-driven hierarchy. `--mono` is defined as an alias of the UI font on purpose: money, prices, times and counts keep Inter with `font-variant-numeric: tabular-nums` (set on `body`), so figures align without a monospace face.
 
 ### Hierarchy
-- **Page title** (600, `clamp(24px, 2.1vw, 30px)`, 1.2, -0.022em): the `h1` of each screen's page head; the Desk brief uses `clamp(24px, 2.3vw, 32px)`.
+- **Page title** (Sora 600, `clamp(24px, 2.1vw, 30px)`, 1.2, -0.022em): the `h1` of each screen's page head; the Desk brief uses `clamp(24px, 2.3vw, 32px)`.
 - **Call terms** (600, 22px, 1.25): the proposed trade statement inside the call card.
 - **Card title** (600, 14.5px): `.cardhead h2`; slab and step titles 15.5-16px; model card 15px.
 - **Body** (400, 15px, 1.5): page default. Row text 14px, feed 13.5px, forms 13px, supporting copy 12-13px in `--sub`/`--dim`.

@@ -12,6 +12,11 @@ info:
     * Money/prices are Decimal strings (defs.v1.json#/$defs/Decimal) with a sibling `currency`
       where ambiguous. Timestamps are RFC 3339 UTC.
     * Errors: `application/json` body = defs.v1.json#/$defs/Error, `X-Correlation-Id` header on every response.
+    * Same-origin writes (every operation that is not GET/HEAD/OPTIONS, whether or not it lists a 403): a request
+      authenticated by the `desk_session` cookie that carries an `Origin` header naming another origin is refused
+      403 FORBIDDEN "Cross-origin request refused: the Origin is not this app." before the handler runs. Allowed
+      origins are the request's own `Host`, the API's listen address and the optional `DESK_ALLOWED_ORIGIN`.
+      Requests with a real `Authorization: Bearer` token, and requests without an `Origin` header, are not checked.
     * Mutations that create effects accept `Idempotency-Key` (8..200 chars). Same key + same canonical
       body returns the original status/body; same key + different body returns 409 IDEMPOTENCY_CONFLICT.
     * Mutable resources return `ETag: "<revision>"`; PATCH/activate require `If-Match` (412 PRECONDITION_FAILED on stale).
@@ -361,7 +366,12 @@ paths:
         SSE: `id: <seq>`, `event: trace` (data = EventEnvelope JSON), `event: clock` (data = RunClock JSON, sent on every bar change),
         `event: run` (data = Run JSON on status change), keep-alive comment every 15 s. Resume with `Last-Event-ID` or `after`.
         For fixture runs an event is delivered only when display.bar <= clock.bar (events without display are delivered immediately).
-        A cursor older than retained history returns 410 with `{snapshot_url}`. Only strictly increasing seq are ever sent.
+        Only strictly increasing seq are ever sent.
+        `event: end` (data = `{}`, with `retry: 300000`) is sent once a terminal run has been silent for 120 s, and the
+        server then closes the stream: the client should not reconnect for 300 s. The stream does not end at the first
+        terminal status, because the outcome review, the settled usage and the final receipt revision follow it.
+        SSE only: 429 RATE_LIMITED "Too many open event streams for this session." when the session already holds
+        16 open event streams (the `format=json` page is not counted).
       parameters:
         - { $ref: '#/components/parameters/RunId' }
         - { $ref: '#/components/parameters/BookEnvironment' }
@@ -375,7 +385,7 @@ paths:
             text/event-stream: { schema: { type: string } }
             application/json: { schema: { type: object, required: [items, last_seq], properties: { items: { type: array, items: { $ref: '../schemas/event-envelope.v1.json' } }, last_seq: { type: integer } } } }
         '404': { $ref: '#/components/responses/Error' }
-        '410': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error', description: 'RATE_LIMITED: too many open event streams for this session (limit 16).' }
 
   /v1/runs/{runId}/opportunities:
     get:
@@ -388,6 +398,47 @@ paths:
         - { name: filter, in: query, required: false, schema: { type: string, enum: [all, eligible, skipped], default: all } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Opportunities' } } } }
+
+  /v1/runs/{runId}/questions:
+    get:
+      tags: [research]
+      operationId: listRunQuestions
+      x-owner: team-questions
+      summary: Questions the autonomous team asked on this run, oldest first (needs research:read).
+      description: |
+        Paper book only (a team question never exists for a live run). An unanswered question past its deadline is
+        reported as answered with the default and answered_by 'timeout' (no write needed; the worker resumes the team
+        from the timeout job). 404 for an unknown run.
+      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, additionalProperties: false, required: [items], properties: { items: { type: array, items: { $ref: '#/components/schemas/TeamQuestion' } } } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/runs/{runId}/questions/{questionId}/answer:
+    post:
+      tags: [research]
+      operationId: answerRunQuestion
+      x-owner: team-questions
+      summary: Answer one team question with one of its options (needs trade:approve, a signed-in person).
+      description: |
+        Answered exactly once. In the same transaction the answer is stored and the question's waiting run.answer
+        job is released, which resumes the paused research thread with it. A question only resumes the thread with
+        one of its listed options: it never unlocks live, changes limits or widens authority. 401 without a signed-in
+        person; 403 without trade:approve, or LIVE_DISABLED for a run that is not in the paper book; 404 unknown run
+        or question; 409 CONFLICT with a message starting 'ALREADY_ANSWERED' when the question is answered or past
+        its deadline, or 'RUN_ENDED' when the run is Closed, Declined or Abstained; 422 VALIDATION when the answer is
+        not one of the options.
+      parameters:
+        - { $ref: '#/components/parameters/RunId' }
+        - { name: questionId, in: path, required: true, schema: { type: string } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [answer], properties: { answer: { type: string } } } } } }
+      responses:
+        '200': { description: The answered question, content: { application/json: { schema: { $ref: '#/components/schemas/TeamQuestion' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
 
   /v1/runs/{runId}/clock:
     post:
@@ -462,6 +513,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ApproveRequest' } } } }
       responses:
         '200': { description: Disposition, content: { application/json: { schema: { $ref: '#/components/schemas/Disposition' } } } }
+        '403': { $ref: '#/components/responses/Error', description: 'LIVE_DISABLED: a live account whose live access is not ready (conditions (a)-(d)), or a fixture-derived run. FORBIDDEN: the trade:approve scope is missing.' }
         '409': { $ref: '#/components/responses/Error' }
         '410': { $ref: '#/components/responses/Error' }
         '412': { $ref: '#/components/responses/Error' }
@@ -648,9 +700,10 @@ paths:
       tags: [economics]
       operationId: getTradeReceipt
       x-owner: G
-      parameters: [ { name: tradeId, in: path, required: true, schema: { type: string, format: uuid } }, { name: revision, in: query, required: false, schema: { type: integer, minimum: 1 } } ]
+      parameters: [ { name: tradeId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/BookEnvironment' }, { name: revision, in: query, required: false, schema: { type: integer, minimum: 1 } } ]
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '../schemas/receipt.v1.json' } } } }
+        '404': { $ref: '#/components/responses/Error' }
 
   /v1/accounts/{accountId}/performance:
     get:
@@ -793,11 +846,17 @@ paths:
       tags: [models]
       operationId: updateProvider
       x-owner: D
-      description: 422 'Retain models assigned to published agent profiles.' when removing a model used by a published profile.
+      description: >-
+        422 'Retain models assigned to published agent profiles.' when removing a model used by a published profile.
+        409 CONFLICT 'Published agent profiles use this connection: <profile ids>. …' when the type, endpoint or
+        credential method changes while the connection is in use: a published profile revision routes to it (primary
+        or fallback), or a run that has not ended pins a revision that does. The message names those profiles. A
+        name, model list or vault reference change stays possible.
       parameters: [ { name: providerId, in: path, required: true, schema: { type: string, format: uuid } } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProviderInput' } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Provider' } } } }
+        '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
 
   /v1/providers/{providerId}/probe:
@@ -1486,7 +1545,7 @@ components:
         stress_limit: { $ref: '#/components/schemas/Decimal' }
         daily_loss: { $ref: '#/components/schemas/Decimal' }
         daily_model_budget: { $ref: '#/components/schemas/Decimal' }
-        strategy: { type: string, enum: ['Event continuation', 'Range breakout', 'Trend following'], description: 'Maps to event-continuation@3 | range-breakout@2 | trend-following@4.' }
+        strategy: { type: string, enum: ['Event continuation', 'Range breakout', 'Trend following'], description: 'Maps to event-continuation@5 | range-breakout@2 | trend-following@4 for a new or edited mandate. An existing mandate keeps the version it pinned (for example event-continuation@3) until it is edited.' }
         authority: { $ref: '../schemas/defs.v1.json#/$defs/Authority' }
         policy: { $ref: '#/components/schemas/MandatePolicy' }
     Mandate:
@@ -1572,6 +1631,7 @@ components:
         created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
         decision_id: { type: [string, 'null'], format: uuid }
         reason: { type: [string, 'null'] }
+        terminal_reason_code: { type: string, description: "Present on getRun, listRuns, the stream's `run` event and a Market startRun response (a fixture startRun response is the stored idempotent body and does not carry it) when the run ended with a reason code (desk.workflow_run.terminal_reason_code): a policy gate code (defs.v1.json GateCode, e.g. SPREAD_LIMIT), a research abstention code (BUDGET_EXHAUSTED, HARD_OBJECTION, STALE_SNAPSHOT, SCHEMA_FAILURE, DEADLINE, NO_ELIGIBLE_SCORE, PROFILE_REVOKED, PROVIDER_OUTAGE, POLICY_REJECTED, TERMS_INVALID) or a Market-run code (NOT_IN_UNIVERSE, NO_MODEL_SUPPORT, NO_RELATIVE_EXIT, EXIT_UNRESOLVED, NO_EXECUTABLE_QUOTE, ...). Open vocabulary: a reader must treat an unknown code as 'other'. `reason` stays the text to show." }
         shares_held: { type: integer }
         profile_pins: { type: array, items: { $ref: '#/components/schemas/ProfilePin' } }
     ProfilePin:
@@ -1913,6 +1973,21 @@ components:
         horizon: { type: string, examples: ['Intraday fixture'] }
         inputs: { type: object, description: 'Score inputs: lambda, reserved_capital, spread_bp, quote_age_ms, sample_size, effective_sample, as_of, units.' }
         pairs: { type: array, description: 'All strategies evaluated for this instrument, pair_rank order.', items: { type: object, required: [strategy_version, strategy, score, state, rejection_code], properties: { strategy_version: { type: string }, strategy: { type: string }, score: { type: [string, 'null'] }, state: { type: string }, rejection_code: { type: [string, 'null'] }, edge: { type: [string, 'null'] }, tail: { type: [string, 'null'] }, note: { type: [string, 'null'], description: "Per-pair reason line ('Other strategies' rows); the gate message for a rejected pair, else null when there is no copy." } } } }
+    TeamQuestion:
+      type: object
+      additionalProperties: false
+      required: [question_id, kind, question, options, default, asked_at, deadline_at, status, answer, answered_by]
+      properties:
+        question_id: { type: string, description: '"q-" + 16 hex, made by the research worker.' }
+        kind: { type: string, enum: [question, budget, off_top_strategy, override_objection, lesson] }
+        question: { type: string }
+        options: { type: array, minItems: 2, maxItems: 6, items: { type: string } }
+        default: { type: string, description: 'One of options; applied when nobody answers by deadline_at.' }
+        asked_at: { type: string, format: date-time }
+        deadline_at: { type: string, format: date-time }
+        status: { type: string, enum: [open, answered] }
+        answer: { type: [string, 'null'] }
+        answered_by: { type: [string, 'null'], enum: [user, timeout, null] }
     Opportunities:
       type: object
       required: [run_id, display_id, as_of, items, last_evaluation_at, next_trigger]
@@ -2434,16 +2509,37 @@ components:
         schema_version: { type: integer }
         migrations_applied: { type: boolean }
         fixtures: { type: array, items: { type: object, properties: { fixture: { type: string }, digest: { type: string }, ok: { type: boolean } } } }
-        mode: { type: string, enum: [paper, live], description: 'DESK_MODE of the process; both books are readable either way.' }
+        mode: { type: string, enum: [paper, live], description: 'The configured mode (DESK_MODE of this API process), not a statement about what is routed; both books are readable either way.' }
         live_trading: { type: boolean, description: 'Operator flag DESK_LIVE_TRADING=enabled on this API process (condition (a)).' }
         gateway: { type: object, properties: { kind: { type: string }, capabilities_ok: { type: boolean }, writer_epoch: { type: integer } } }
         time_skew_ms: { type: integer }
-        feed: { type: object, properties: { kind: { const: fixture }, healthy: { type: boolean } } }
+        feed:
+          type: object
+          description: "The API's own view of market data, read from stored data; it does not read the worker's market-data setting."
+          properties:
+            kind: { type: string, enum: [fixture, market], description: "market only when the account worker recorded a successful quotes, trades or bars poll (desk.market_feed_status) for one of the workspace's listed connections (the listConnections set; a poll recorded only under a connection outside that list is not seen and reads as fixture) within the last 5 minutes; otherwise fixture, whatever the worker is configured to do. A failed or missing read is fixture." }
+            name: { type: string, description: "kind = market only: the data feed of that connection's universe (iex | sip)." }
+            last_success_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp', description: 'kind = market only: the newest successful poll.' }
+            healthy: { type: boolean, description: 'fixture: every fixture session parses. market: the newest attempt of the feed that last succeeded did not fail.' }
         stream_lag_ms: { type: integer }
         model_routes: { type: array, items: { type: object, properties: { provider: { type: string }, healthy: { type: boolean }, reason: { type: string } } } }
         research_worker: { type: object, properties: { last_heartbeat_at: { type: [string, 'null'] }, healthy: { type: boolean } } }
         account_worker: { type: object, properties: { last_heartbeat_at: { type: [string, 'null'] }, healthy: { type: boolean } } }
         egress: { type: object, properties: { live: { type: string, enum: [disabled, enabled], description: "enabled only when the operator flag is on and some live account's live access is ready." }, paper_broker: { type: string } } }
+        live:
+          type: object
+          description: 'The live book state as the server reads it now. Absent when it could not be read (unknown: a reader must not treat that as healthy). Fields the server cannot state (worker_healthy, venue_break, build) are omitted rather than guessed.'
+          required: [mode, operator_enabled, live_ready]
+          properties:
+            mode: { type: string, enum: [full, exits_only, 'off'], description: 'full = operator flag on; exits_only = flag off but the live account holds exposure; off = flag off, nothing exposed.' }
+            operator_enabled: { type: boolean }
+            live_ready: { type: boolean }
+            blocked_reason: { type: [string, 'null'] }
+            authority_expires_at: { type: [string, 'null'] }
+            revoked_at: { type: [string, 'null'] }
+            worker_healthy: { type: boolean }
+            venue_break: { type: [object, 'null'] }
+            build: { type: string, enum: [release, testkit] }
     ReconcileReport:
       type: object
       required: [account_id, balanced, cash_ledger, cash_account, unknown_submissions, open_breaks, egress_enabled, checked_at]

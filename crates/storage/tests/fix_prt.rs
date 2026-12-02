@@ -68,7 +68,7 @@ async fn record(w: &World, c: &ClaimedIntent, o: CommandOutcome) {
 }
 
 async fn supervise(w: &World, run: &Run, close_of: Option<u32>) -> usize {
-    storage::positions::supervise(&w.pool, w.tenant(), run.id, close_of)
+    storage::positions::supervise_wall(&w.pool, w.tenant(), run.id, close_of, chrono::Utc::now())
         .await
         .expect("supervise")
 }
@@ -238,6 +238,7 @@ mod pending_replace {
             filled_qty: 0,
             stop_price: None,
             limit_price: None,
+            symbol: None,
         };
         storage::dispatch::apply_lookup(
             &w.pool,

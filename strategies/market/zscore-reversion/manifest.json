@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000e9",
+  "strategy_version_id": "zscore-reversion@1",
+  "name": "Z-score reversion",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "zscore_reversion",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "atr"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "zscore_period": {
+      "value": "20",
+      "min": "5",
+      "max": "100",
+      "unit": "bars"
+    },
+    "entry_z": {
+      "value": "2",
+      "min": "1",
+      "max": "4",
+      "unit": "stdev"
+    },
+    "exit_z": {
+      "value": "0.5",
+      "min": "0",
+      "max": "2",
+      "unit": "stdev"
+    }
+  },
+  "warmup_bars": 20,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "99.20",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "100.50",
+      "quantity": 250
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_close_lte": "99.50"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 75,
+    "final_target": {
+      "trigger_close_gte": "101.00"
+    }
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-80.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "50.00",
+      "fraction_of_filled": "0.5"
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_offset_bp": "-50.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 45,
+    "final_target": {
+      "trigger_offset_bp": "100.00"
+    },
+    "chandelier": {
+      "atr_period": 14,
+      "atr_mult": "2"
+    }
+  },
+  "notes": "Technical-analysis library version for Market runs only. Unvalidated: not backtested, not paper tested, no calibration artifact, so with the production scoring source (no calibration) it abstains with NO_MODEL_SUPPORT like every Market version. Entry: the close two standard deviations below its 20-bar mean (Chan, Algorithmic Trading, 2013, ch. 2). Exits (technical, relative to the average entry): native stop -80.00 bp; a chandelier trail of 2 x ATR(14) below the highest close since entry, starting at -50.00 bp and raised at every bar close, never lowered, that sells the rest on the first close at or below it (LeBeau's chandelier exit), so a pullback after a run-up keeps most of the gain; scale out 0.5 of the shares at +50.00 bp; Target 2 sells the rest at +100.00 bp; time stop 45 minutes after entry; flat before the session close. exit_policy holds reference geometry at an entry of 100.00 only; a Market run resolves relative_exit from its own fills. Never run against real Alpaca.",
+  "signature": "unsigned-local",
+  "content_digest": "sha256:93a5d9d93063dbf1d4d7c7144d9b63a4abb2237f31b88b61be551c5aca1d2838"
+}

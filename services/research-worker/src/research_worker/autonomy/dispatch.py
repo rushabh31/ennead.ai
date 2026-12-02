@@ -14,19 +14,28 @@ Model:
 - provider `fixture` (the default): a deterministic scripted desk (`fixture_script`). It makes no
   model call and costs nothing. It follows the team's fixed order: score, confirm the issuer
   release, size the top pair, have the challenger review, propose the sized plan or abstain.
-- provider `profile`/`live`: the coordinator's pinned Anthropic profile through `AnthropicTurns`
-  inside `MeteredTurns`. It needs DESK_ALLOW_MODEL_EGRESS=1, a priced model and a key. If any is
-  missing the run stays on the fixed graph. Never exercised against the real provider.
+- provider `profile`/`live`: the coordinator's pinned model through `live.build_live_model`
+  (Anthropic, or an OpenAI-compatible provider: openai, groq, openrouter, ollama, custom) inside
+  `MeteredTurns`. It needs DESK_ALLOW_MODEL_EGRESS=1, a priced model (ollama is free), one pinned
+  model for every role and a usable key and host. If any is missing the run stays on the fixed
+  graph. Never exercised against a real provider.
 
-Not built yet (disclosed, not hidden):
+Wakes and questions (all on the run's own team thread):
 - A team question is posted to the desk (`askTeamQuestion`) and the thread stays paused; a person
   answers through the public API and a `run.answer` job resumes it (`answer_run`). No answer by
   the deadline: the server queues a timeout job and the safe default applies. Only an older
   server without the channel (404/405) gets the default at once. Entry approval still happens
   on the desk for a review-authority mandate.
-- After the proposal the position monitor and outcome reviewer agents do not run. The Rust
-  supervisor still protects and exits the position. `run.review` records the outcome review with
-  no research ticket (`review_run`), so the receipt becomes final.
+- When the entry fills, `run.watch` wakes the position monitor once (`watch_run`): it holds or
+  asks the desk to exit (`requestRunExit`). A retry after the wake finished does nothing. The Rust
+  supervisor still protects and exits the position.
+- `run.review` wakes the outcome reviewer (`review_run`); the text it writes with `write_review`
+  is submitted as the research ticket, or None if it wrote none, so the receipt becomes final
+  either way. A review never reuses a monitor wake: one still open (a question, or a worker that
+  died inside it) is first finished on its safe defaults, then the reviewer runs. The ticket is
+  submitted once; a retry re-submits the stored ticket and never runs the reviewer again.
+
+Not built (disclosed, not hidden):
 - A team run writes no role events and ignores DESK_FIXTURE_FAULTS; the fixture challenger never
   objects.
 """
@@ -35,36 +44,32 @@ import json
 import logging
 import os
 import re
-from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-import httpx
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from research_worker.api_client import ApiError, InternalApi
+from research_worker.autonomy import live
 from research_worker.autonomy.backend import ApiBackend
-from research_worker.autonomy.metered import MeteredTurns
 from research_worker.autonomy.runner import TeamOutcome, run_team, thread_id, waiting
 from research_worker.autonomy.team import compiled_team
 from research_worker.autonomy.turns import (
-    EGRESS_ENV,
-    AnthropicTurns,
-    EgressDisabled,
     ScriptedTurns,
     ToolCall,
     Turn,
     TurnModel,
 )
 from research_worker.config import Settings
-from research_worker.gateway.providers import LOCAL_HOSTS
 from research_worker.gateway.registry import Gateway
-from research_worker.models import ExitPolicy, ModelProfile, RunContext
+from research_worker.models import ExitPolicy, RunContext
 
 log = logging.getLogger(__name__)
 
 FLAG = "DESK_AUTONOMOUS_TEAM"
+DRILL = "DESK_TEAM_FIXTURE_OBJECTION"  # "hard": the fixture challenger raises a hard objection
+EXIT_DRILL = "DESK_TEAM_FIXTURE_EXIT"  # "all": the fixture position monitor exits the position
 MAX_QUESTIONS = 8  # questions answered at once in one job; a run cannot ask forever
 
 
@@ -140,6 +145,9 @@ def fixture_script(backend: ApiBackend) -> dict[str, list[Any]]:
     """A deterministic desk. Each turn is a pure function of the agent's own messages, so a
     resumed run takes the same steps."""
 
+    # a drill for tests and demos: the scripted challenger objects, so the run asks a person
+    objection = os.environ.get(DRILL) == "hard"
+
     def top(messages: list[dict]) -> tuple[str, str] | None:
         scored = tool_result(messages, "screen_and_score")
         pair = (scored or {}).get("top")
@@ -200,7 +208,61 @@ def fixture_script(backend: ApiBackend) -> dict[str, list[Any]]:
         summary = f"Issuer release refs: {', '.join(refs)}" if refs else "No issuer release found."
         return call("news_analyst", 1, "finish", summary=summary)
 
+    drill_exit = os.environ.get(EXIT_DRILL) == "all"
+
+    def watch_position(messages: list[dict]) -> Turn:
+        """Hold, or (drill) ask for the whole position to be sold. The model never runs."""
+        pos = (tool_result(messages, "get_position") or {}).get("position")
+        held = pos.get("quantity") if isinstance(pos, dict) else None
+        if isinstance(held, str) and held.isdecimal():
+            held = int(held)
+        if not isinstance(held, int) or isinstance(held, bool) or held < 1:
+            return call("position_monitor", 1, "note", text="No open position to manage.")
+        if drill_exit:
+            return call(
+                "position_monitor",
+                1,
+                "request_exit",
+                quantity=held,
+                reason="Fixture drill: exit requested.",
+            )
+        return call(
+            "position_monitor",
+            1,
+            "note",
+            text=f"Holding {held} shares; the stop and the plan's exits stay in force.",
+        )
+
+    def monitor_done(messages: list[dict]) -> Turn:
+        exited = tool_result(messages, "request_exit") is not None
+        summary = (
+            "Fixture drill: an exit for the whole position was requested."
+            if exited
+            else "Holding; the desk's stop and exits stay in force."
+        )
+        return call("position_monitor", 2, "finish", summary=summary)
+
+    def review_trade(messages: list[dict]) -> Turn:
+        """One deterministic sentence from what the reviewer read; no model, no lesson."""
+        got = tool_result(messages, "get_position") or {}
+        plan, pos = got.get("plan"), got.get("position")
+        held = pos.get("quantity") if isinstance(pos, dict) else 0
+        if not isinstance(held, int) or isinstance(held, bool):
+            held = 0
+        if isinstance(plan, dict) and plan.get("instrument_id"):
+            what = f"{plan['instrument_id']} under {plan.get('strategy_version', 'the plan')}"
+        else:
+            what = "this run (no plan was recorded)"
+        text = f"Reviewed {what}: {held} shares held now; the desk's stop and exits ran the trade."
+        return call("outcome_reviewer", 1, "write_review", text=text)
+
     return {
+        "outcome_reviewer": [call("outcome_reviewer", 0, "get_position"), review_trade],
+        "position_monitor": [
+            call("position_monitor", 0, "get_position"),
+            watch_position,
+            monitor_done,
+        ],
         "coordinator": [
             call("coordinator", 0, "screen_and_score"),
             confirm,
@@ -217,8 +279,12 @@ def fixture_script(backend: ApiBackend) -> dict[str, list[Any]]:
                 "challenger",
                 1,
                 "finish",
-                summary="Fixture challenger: no model ran, so no objection was raised.",
-                severity="none",
+                summary=(
+                    "Fixture drill: a hard objection was requested for this run."
+                    if objection
+                    else "Fixture challenger: no model ran, so no objection was raised."
+                ),
+                severity="hard" if objection else "none",
             ),
         ],
     }
@@ -230,61 +296,16 @@ def fixture_script(backend: ApiBackend) -> dict[str, list[Any]]:
 ANTHROPIC_HOST = "api.anthropic.com"
 
 
-def key_may_go_to(endpoint: str) -> bool:
-    """The key goes to Anthropic's own host over https, or to a local test host. Nowhere else."""
-    try:
-        url = httpx.URL(endpoint)
-    except httpx.InvalidURL:
-        return False
-    if url.host in LOCAL_HOSTS:
-        return True
-    return url.host == ANTHROPIC_HOST and url.scheme == "https"
+def key_may_go_to(endpoint: str, provider: str = "anthropic") -> bool:
+    """The key goes to the provider's own host over https, or to a local test host. Nowhere else."""
+    return live.key_may_go_to(endpoint, provider)
 
 
 def live_model(
     api: InternalApi, gateway: Gateway, settings: Settings, ctx: RunContext, lease_epoch: int
 ) -> TurnModel | None:
-    """One pinned Anthropic model for the whole team, metered. None (the fixed graph runs
-    instead) unless every condition holds; nothing is fetched before the egress gate."""
-    if settings.provider == "fixture" or os.environ.get(EGRESS_ENV) != "1":
-        return None
-    profiles: dict[str, ModelProfile] = {str(p.role): p for p in ctx.profiles}
-    head = profiles.get("coordinator")
-    if head is None or head.provider != "anthropic":
-        return None
-    # one model serves every role, so usage is recorded against the model that was called
-    if any((p.provider, p.model_ref) != (head.provider, head.model_ref) for p in profiles.values()):
-        log.warning("run %s: roles pin different models; the team needs one", ctx.run_id)
-        return None
-    tariff = gateway._tariff(head)
-    if tariff is None:
-        return None
-    try:
-        credential = api.get_provider_credential(ctx.tenant_id, head.provider_id)
-    except ApiError as e:
-        log.warning("run %s: no credential for the team model (%s)", ctx.run_id, e)
-        return None
-    endpoint = credential.endpoint or f"https://{ANTHROPIC_HOST}"
-    if not credential.key or not key_may_go_to(endpoint):
-        log.warning("run %s: the team model's key or endpoint is not usable", ctx.run_id)
-        return None
-    try:
-        inner = AnthropicTurns(
-            head.model_ref,
-            credential.key,
-            tariff=tariff,
-            per_call_cap=Decimal(ctx.mandate.per_call_model_cap),
-            endpoint=endpoint,
-            provider="live",
-        )
-    except (EgressDisabled, ValueError) as e:
-        log.warning("run %s: no live team model (%s)", ctx.run_id, e)
-        return None
-
-    def lookup(role: str) -> ModelProfile:
-        return profiles[role]
-
-    return MeteredTurns(inner, api, ctx, lookup, lease_epoch=lease_epoch)
+    """The team's pinned model for any supported provider, metered; see `live.build_live_model`."""
+    return live.build_live_model(api, gateway, settings, ctx, lease_epoch)
 
 
 # --- entry point ---------------------------------------------------------------------------
@@ -300,16 +321,102 @@ def owns(checkpointer: BaseCheckpointSaver, ctx: RunContext) -> bool:
     return checkpointer.get_tuple(cfg) is not None
 
 
+def _wake_of(values: dict[str, Any]) -> str | None:
+    """Which wake the thread is on: "watch" (position monitor), "review" (outcome reviewer), or
+    None (the entry run's own team)."""
+    frames = values.get("frames") or []
+    role = frames[0].get("role") if frames else None
+    return {"position_monitor": "watch", "outcome_reviewer": "review"}.get(str(role))
+
+
+def _submit_review(api: InternalApi, ctx: RunContext, ticket: str | None) -> None:
+    """Record the outcome review. The ticket is the reviewer's text (data); None is an empty
+    review, which still lets the receipt become final. Only a 422 is dropped: the rest retry."""
+    try:
+        api.submit_outcome_review(ctx.tenant_id, ctx.run_id, ticket)
+    except ApiError as e:
+        if e.status != 422:
+            raise
+        log.warning("run %s: the desk refused the outcome review: %s", ctx.run_id, e)
+
+
 def review_run(
-    api: InternalApi, checkpointer: BaseCheckpointSaver, tenant_id: UUID, run_id: UUID
+    api: InternalApi,
+    gateway: Gateway,
+    settings: Settings,
+    checkpointer: BaseCheckpointSaver,
+    tenant_id: UUID,
+    run_id: UUID,
+    lease_epoch: int,
 ) -> bool:
-    """`run.review` for a run the team researched: record the outcome review (no research ticket;
-    the reviewer agent is not built yet) so the receipt can become final. False: not a team run."""
+    """`run.review` for a run the team researched: wake the outcome reviewer on the team thread
+    and submit what it wrote as the research ticket (None if it wrote nothing, or no model could
+    be built: the receipt must still become final). False: not a team run. A retry after the wake
+    finished re-submits the stored ticket and never runs the reviewer again. A person's answer
+    to a question the reviewer asked resumes it in `answer_run`, which then submits."""
     cfg: RunnableConfig = {"configurable": {"thread_id": f"{run_id}:team"}}
     if checkpointer.get_tuple(cfg) is None:
         return False
-    api.submit_outcome_review(tenant_id, run_id, None)
+    ctx = api.get_run_context(tenant_id, run_id)
+    backend, model, clock = _setup(api, gateway, settings, ctx, lease_epoch)
+    reader = compiled_team(model or ScriptedTurns({}), backend, checkpointer)
+    saved = reader.get_state(cfg)
+    wake = _wake_of(saved.values)
+    ticket: str | None = None
+    if wake == "review" and not saved.next:
+        ticket = saved.values.get("review_ticket")  # the wake finished; only the submit failed
+    elif model is None:
+        log.warning("run %s: no model for the outcome reviewer; recording an empty review", run_id)
+    else:
+        if wake == "watch" and saved.next:
+            # the monitor's wake is unfinished (a question open, or the worker died inside it).
+            # The position is closed, so its questions are moot: finish it on their defaults.
+            # Its frames are never the review; the reviewer starts only after it has ended.
+            _finish_watch(api, gateway, ctx, model, checkpointer, backend, clock)
+        out = run_team(
+            api, gateway, ctx, model, checkpointer, backend=backend, clock=clock, reviewing=True
+        )
+        out = _drive(api, gateway, ctx, model, checkpointer, backend, clock, out, reviewing=True)
+        if out.status == "awaiting_human":
+            log.info("run %s: the reviewer is waiting for a person", run_id)
+            return True
+        ticket = out.ticket
+    _submit_review(api, ctx, ticket)
     return True
+
+
+def _finish_watch(
+    api: InternalApi,
+    gateway: Gateway,
+    ctx: RunContext,
+    model: TurnModel,
+    checkpointer: BaseCheckpointSaver,
+    backend: ApiBackend,
+    clock: Any,
+) -> None:
+    """Run an unfinished position-monitor wake to its end, answering every question it asks with
+    its safe default (a timeout). Nothing is posted to the desk: the position is already closed."""
+    out = run_team(
+        api, gateway, ctx, model, checkpointer, backend=backend, clock=clock, watching=True
+    )
+    asked = 0
+    while out.status == "awaiting_human" and out.question is not None:
+        asked += 1
+        if asked > MAX_QUESTIONS:
+            raise RuntimeError(f"run {ctx.run_id} asked more than {MAX_QUESTIONS} questions")
+        reply = {"timed_out": True, "question_id": out.question.get("question_id")}
+        out = run_team(
+            api,
+            gateway,
+            ctx,
+            model,
+            checkpointer,
+            answer=reply,
+            backend=backend,
+            clock=clock,
+            watching=True,
+        )
+    log.info("run %s: the monitor's wake ended %s before the review", ctx.run_id, out.reason)
 
 
 def _setup(
@@ -373,6 +480,8 @@ def _drive(
     backend: ApiBackend,
     clock: Any,
     out: TeamOutcome,
+    watching: bool = False,
+    reviewing: bool = False,
 ) -> TeamOutcome:
     """Post each question the team pauses on. A question that is already answered (or has no
     channel) resumes the team at once; an open one ends the job and the thread stays paused."""
@@ -395,6 +504,8 @@ def _drive(
             answer=_reply(qid, stored),
             backend=backend,
             clock=clock,
+            watching=watching,
+            reviewing=reviewing,
         )
     return out
 
@@ -428,6 +539,42 @@ def start_run(
     return True
 
 
+def watch_run(
+    api: InternalApi,
+    gateway: Gateway,
+    settings: Settings,
+    checkpointer: BaseCheckpointSaver,
+    tenant_id: UUID,
+    run_id: UUID,
+    lease_epoch: int,
+) -> bool:
+    """`run.watch`: wake the position monitor on the run's team thread and run it to its end.
+    False: the run has no team thread (the fixed graph's job). A team run is decided by its
+    thread, not by the flag, like `run.review`. A server fault raises so the job retries and
+    resumes the wake; the desk's own refusals of an exit are shown to the monitor instead."""
+    cfg: RunnableConfig = {"configurable": {"thread_id": f"{run_id}:team"}}
+    if checkpointer.get_tuple(cfg) is None:
+        return False
+    ctx = api.get_run_context(tenant_id, run_id)
+    backend, model, clock = _setup(api, gateway, settings, ctx, lease_epoch)
+    saved = compiled_team(model or ScriptedTurns({}), backend, checkpointer).get_state(cfg)
+    wake = _wake_of(saved.values)
+    if wake == "review" or (wake == "watch" and not saved.next):
+        # a retry after the wake finished (or after the review took the thread): it must not run
+        # the monitor again, which would pay twice and could decide differently
+        log.info("run %s: the position monitor already ran; nothing to do", run_id)
+        return True
+    if model is None:
+        # the wake must not be lost: fail the job so it is retried
+        raise RuntimeError(f"run {run_id}: no model to wake the position monitor with")
+    out = run_team(
+        api, gateway, ctx, model, checkpointer, backend=backend, clock=clock, watching=True
+    )
+    out = _drive(api, gateway, ctx, model, checkpointer, backend, clock, out, watching=True)
+    log.info("run %s: position monitor ended %s (%s)", run_id, out.status, out.reason)
+    return True
+
+
 def answer_run(
     api: InternalApi,
     gateway: Gateway,
@@ -439,7 +586,8 @@ def answer_run(
     payload: dict[str, Any],
 ) -> bool:
     """`run.answer`: resume the paused team with a person's answer, or the timeout. False: the run
-    has no team thread. A reply that is not for the pending question is a no-op."""
+    has no team thread. A reply for another question re-drives the thread from its checkpoint (a
+    retry after a partial failure), so a pending question is posted and an ended run is abstained."""
     ctx = api.get_run_context(tenant_id, run_id)
     if not owns(checkpointer, ctx):
         return False
@@ -450,17 +598,56 @@ def answer_run(
         raise RuntimeError(f"run {run_id}: no model to resume the team with")
     cfg: RunnableConfig = {"configurable": {"thread_id": thread_id(ctx)}}
     graph = compiled_team(model, backend, checkpointer, **({"clock": clock} if clock else {}))
+    saved = graph.get_state(cfg)
+    wake = _wake_of(saved.values)
+    flags: dict[str, Any] = {"watching": wake == "watch", "reviewing": wake == "review"}
     pending = waiting(graph, cfg)
-    if pending is None or pending.get("question_id") != qid:
-        log.info("run %s: ignored a reply for %s (not the pending question)", run_id, qid)
+    if pending is None and wake is not None and not saved.next:
+        # a finished wake: nothing to resume. A review whose submit failed is submitted again,
+        # but only for a question the reviewer itself asked: a late answer to a monitor question
+        # (moot once the review began) must not submit a second time.
+        own = {q.get("question_id") for q in saved.values.get("questions") or []}
+        if wake == "review" and qid in own:
+            _submit_review(api, ctx, saved.values.get("review_ticket"))
         return True
-    if payload.get("timed_out") or "answer" not in payload:
-        reply: dict[str, Any] = {"timed_out": True, "question_id": qid}
+    if pending is None or pending.get("question_id") != qid:
+        # Not the question this job is about. Do not drop the job: an earlier attempt may have
+        # resumed the thread and then failed (a second question never posted, an abstain that
+        # never reached the desk). Re-drive from the checkpoint; posting is idempotent.
+        log.info("run %s: reply for %s is not the pending question; re-driving", run_id, qid)
+        if pending is None:
+            out = run_team(
+                api, gateway, ctx, model, checkpointer, backend=backend, clock=clock, **flags
+            )
+        else:
+            out = TeamOutcome("awaiting_human", question=pending)
     else:
-        reply = {"answer": payload["answer"], "question_id": qid}
-    out = run_team(
-        api, gateway, ctx, model, checkpointer, answer=reply, backend=backend, clock=clock
-    )
-    out = _drive(api, gateway, ctx, model, checkpointer, backend, clock, out)
+        # The desk is the record of what the person said. This job only says "look now": it is
+        # the question's timeout job, released early when a person answers (a run's jobs run in
+        # order, so a separate answer job would wait behind it until the deadline).
+        stored = _post(api, ctx, pending)
+        if stored is None:
+            # an older server without the channel: no answer is trusted, the default applies
+            stored = {"status": "answered", "timed_out": True}
+        if stored.get("status") != "answered":
+            raise RuntimeError(f"run {run_id}: question {qid} is still open; retrying later")
+        if stored.get("timed_out") or "answer" not in stored:
+            reply: dict[str, Any] = {"timed_out": True, "question_id": qid}
+        else:
+            reply = {"answer": stored["answer"], "question_id": qid}
+        out = run_team(
+            api,
+            gateway,
+            ctx,
+            model,
+            checkpointer,
+            answer=reply,
+            backend=backend,
+            clock=clock,
+            **flags,
+        )
+    out = _drive(api, gateway, ctx, model, checkpointer, backend, clock, out, **flags)
+    if wake == "review" and out.status != "awaiting_human":
+        _submit_review(api, ctx, out.ticket)
     log.info("run %s: autonomous team ended %s (%s)", run_id, out.status, out.reason)
     return True

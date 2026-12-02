@@ -1,54 +1,52 @@
-# Build status, 2026-11-30 (Ennead wave: UI re-port, live access, market data)
+# Build status, 2026-12-01 (round 3 fixes and the Ennead_10 port)
 
-Nothing is committed. Earlier waves: `plans/integration-notes.md`, `reviews/`. Ownership of this wave: `plans/ownership.md` (last table). Design and decisions: `plans/2026-11-30-ennead-mapping.md`.
+Branch `ennead-v8-baseline`, shared tree; this round's work is uncommitted. Findings: `reviews/2026-12-01-real-run-and-review-round-3.md`. Rules of the round: `plans/2026-12-01-round3-fix-brief.md`. Live-readiness handoff: `specs/live/HANDOFF.md`. Earlier waves: `plans/integration-notes.md`, `reviews/`.
 
 ## What is built
-- **v1 desk (earlier waves):** research roles propose, Rust scores, sizes, gates, executes on the simulator or Alpaca paper, supervises and books into a balanced ledger; receipts, replays, reconciliation, backup/restore, Docker packaging.
-- **Two books in one UI:** runs, summary, orders, receipts, mandates and performance of the live account are readable while it is locked (`Me.accounts[].readable`); `enabled` stays the live-entry flag.
-- **Live access (B2):** `GET /v1/live-access` plus the five steps (broker, paper proof, limits, authority, typed GO LIVE) and revoke; owner scope `live:unlock` (revoke also accepts `risk:pause`). Every layer fails closed: DB CHECK on `desk.account`, T1 gate `LIVE_DISABLED`, API 403, worker gateway allowlist, and a fresh readiness read at send time.
-- **Alpaca live venue:** `AlpacaVenue::Live` with fixed hosts, its own key files, a separate `alpaca-live` worker gateway that refuses to start without the flag. Robinhood live stays refused.
-- **Safety controls (B3):** per-account guards (daily loss, stale data, agent timeout, uncovered, authority expiry; in the live book stale data, uncovered and authority expiry cannot be switched off), bulk cancel of working orders.
-- **Model routing (B4):** model catalog with cost levels, routing summary, presets (balanced, frugal, deep), stage, discard all, all-or-none publish, per-role draft discard (`DELETE /v1/model-profiles/{id}/draft`).
-- **Agent Room projection (B5):** crew, lanes, phases, votes, dissents, trade plan, quote and per-bar series, position by bar, trade entry and the Ennead transcript (Plan, Dissent, Asked, Answered; role -2 = You) on `RunSnapshot`; journal marks, flatten estimate and cancel leaves; candidate validity and per-pair notes; equity anchor; per-strategy costs.
-- **Market data (BE-MARKET, next phase in progress):** Alpaca market-data and news adapters, ingest in the worker (`DESK_MARKET_DATA`), per-connection market universe and feed status (`/v1/connections/{id}/market-universe`, `/market-feed`), the research worker's labelled news read (`/internal/v1/market/news`, always `vendor_reported`), Market runs (`run_source`), market-only strategy versions (`strategies/market/*`, unvalidated research versions). Research roles on Market runs (FIX3-NEWS): only the News analyst calls a model. It runs only with a real-provider profile and the worker in `profile`/`live` mode. The default setup (fixture provider) runs no model on Market runs. Every other role's lane says why it makes no call. Role output never changes the server's proposal or abstention. Never exercised against a real news API or LLM provider.
-- **Ennead UI:** `apps/desk-web` port of the Ennead mock (PAR-FINAL, in progress).
+- **Desk:** research roles propose; Rust scores, sizes, gates, executes on the simulator or Alpaca paper, supervises and books into a balanced ledger; receipts, replays, reconciliation, backup/restore, Docker packaging.
+- **Two books in one UI:** the live account is readable while locked; `enabled` stays the live-entry flag.
+- **Live access:** the five steps (broker, paper proof, limits, authority, typed GO LIVE) and revoke. Every layer fails closed: DB CHECK on `desk.account`, T1 gate `LIVE_DISABLED`, API 403, worker gateway allowlist, a readiness read at send time. The live strategy rule is structural (any Market-manifest version a person approved; fixture versions never). `LiveMode::{Full, ExitsOnly, Off}` (slice S0): with the operator flag off a live worker routes only exits for existing exposure. Robinhood live stays refused.
+- **Target 2 and plan negotiation:** `event-continuation@5` (fixture) and `@6` (Market); a plan override at approval, stored beside the digest-bound proposal.
+- **Autonomous team:** team questions and agent exit (migrations 0025, 0026); "Automatic execution" is the existing paper authority `auto_paper`.
+- **Market data:** Alpaca market-data and news adapters, worker ingest, per-connection universe and feed status, Market runs (`run_source = market`), the News analyst on Market runs.
+- **Ennead_10 UI:** `apps/desk-web` port of `docs/design/ennead-v10-reference.html` (brand, Desk autonomous panel, both books).
+- **Strategy library and chandelier exit (another session, 2026-12-01 evening, on the owner's request):** seven Market manifests (`ema-crossover`, `macd-adx-trend`, `opening-range-breakout`, `rsi-bollinger-reversion`, `squeeze-breakout`, `vwap-reversion`, `zscore-reversion`), all draft and unreviewed. None trades today because Market scoring is `NoCalibration` and no run label selects them; on paper nothing else gates them (a draft would trade under Automatic execution once a scoring source exists), while live additionally needs a person of the tenant to approve the exact version; an ATR chandelier trailing exit that only ever raises the trail, Market runs only. Design: `specs/2026-12-01-ta-strategy-library-design.md`. Its trail is recomputed each supervisor pass and only the highest level is kept (not replay-deterministic for wall-clock Market runs); the venue stop does not follow the trail. Never run against a real venue.
+- **This round:** the round-3 findings named in each task's report; migrations 0028 (append-only books), 0029 (market quote confirmation) and 0030 (usage attempt basis and latency); `contracts/db/schema.sql` mirrors every migration file (28 when written, through 0030); the health report's `feed.kind` is read from stored poll results (`market` only after a successful quotes, trades or bars poll in the last 5 minutes); `Run.terminal_reason_code`; role events limited to Observe, Decision, Review (422 otherwise).
 
-## Verified, and how (BE-INTEG, whole tree, `CARGO_TARGET_DIR=target/be-live`)
-- Per crate `cargo test -p <crate> --locked`: domain, market, features, risk, execution, sim, ledger, brokers, strategy, storage, account-worker, desk-api (all areas plus skeleton), deskctl. Counts are in the BE-INTEG report; nothing ignored.
-- `cargo test -p acceptance` (end to end against a real Postgres, the API in-process and a worker process on the simulator), including the two pins below.
-- Two seed-42 replays produce identical economic events, and the earnings receipt equals the fixture's expected receipt (acceptance `journeys`: `replay_determinism`, `seeded_approval_full_trade`; `fixtures/earnings-session/check_receipt.py` via `make contracts`).
-- `make contracts`; `tests/contract/openapi_conformance.py`: 108/108 operations with a validated 2xx, `unlockLiveAccess` by a validated example only (see below).
-- Research worker: pytest, ruff, mypy.
-- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -D warnings` clean (one cargo manifest warning: unused `market` dependency of `crates/sim`).
+## Verified, and how
+Final tree of 2026-12-01 (uncommitted), after the last fix wave. Nothing is ignored in Rust.
+- **Rust**, `cargo test -p <crate> --locked --no-fail-fast` per crate on the frozen tree: **1,573 passed, 0 failed, 0 ignored** (domain 50, market 27, features 133, strategy 95, risk 47, execution 59, sim 25, ledger 11, brokers 114, storage 663, desk-api 178, account-worker 88, deskctl 31, acceptance 52). `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo fmt --check`: three files from before this round differ (`crates/domain/tests/policy_versions.rs`, `crates/risk/tests/negotiate.rs`, `tests/acceptance/tests/plan_replay.rs`).
+- `acceptance::journeys::admission_latency_p99_is_below_100_ms` is load-sensitive on the shared machine: it failed in some agent runs under load and passes alone and in the final run.
+- **Determinism:** the seed-42 replay pins pass, plus replays of a rejected-stop session, a session with more than one partial fill and a cancelled scale-out. Supervisor rules that compare wall-clock stamps are real-venue only.
+- `make contracts`: ok (schemas, vectors, examples; `schema.sql` equals the migration files byte for byte and the check now fails on a migration with no section).
+- **Research worker:** pytest 574 passed; ruff and mypy clean.
+- **Web:** `pnpm typecheck` clean; vitest 1,042 passed, 5 skipped, 1 todo; mock functional Playwright 362 passed, 1 skipped; parity (normalizer, structure, flows on reference and app, layout, accessibility) 759 passed, including 98 cells and 5 flows that compare the Desk autonomous panel with the Ennead_10 reference.
+- **Real backend (Playwright against the built binary, simulator gateway), 21:08 build:** flag on 46 passed, 0 failed, 2 skipped; flag off 45 passed, 0 failed, 1 skipped. Fixes after that build are in Rust and Python only (no web change).
+- **Reviews:** five invariants reviews (no critical finding; every major one fixed) and three passes of an independent Fable code review (final pass: no blocker, no major; paper and simulator signed off with conditions, live not signed off).
 
-## Never run against a real service
-- **Alpaca paper:** mock/wiremock only (fee format and activity ids assumed). `up` with the paper-broker overlay has never been run.
-- **Alpaca live:** never exercised against the real service, not even a read. No automated test reaches a real Alpaca host; the unlock read and the live order path are tested only against loopback mocks.
-- **Alpaca market data and news:** recorded/mocked responses only.
-- **LLM providers:** fixture provider and hand-written recordings only.
-- Robinhood MCP (tool names are placeholders), amd64 runtime, Linux host.
-
-## Turning live trading on (runbook)
-A live order routes only when all of these hold; any missing or unreadable one refuses with `LIVE_DISABLED`:
-1. **Operator flag:** `DESK_LIVE_TRADING=enabled` (exactly) on the API and on the live worker. Default unset = off.
-2. **Five steps done and unlocked:** broker (Alpaca live), paper proof (at least one closed paper trade with a final receipt), limits, authority, then GO LIVE typed in the app. Any later change to broker, limits or authority re-locks.
-3. **Authority current:** not expired (`session` ends 16:00 New York time; `7d`, `30d`) and not revoked.
-4. **Connection:** the live account's active connection is Alpaca live.
-5. **Market run:** the run takes real quotes (`run_source = market`, `DESK_MARKET_DATA=live` on the live worker). Fixture runs never route live.
-
-How: put the live order keys and live data keys in files named in `deploy/.env` (`deploy/env.example`), set the flag, then `docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live up -d`, and complete Go live in the app. Use the smallest limits; this path has never touched the real service.
-
-Key scope (finding V-14; documentation only, `deploy/.env` and `deploy/secrets/` were not read or changed): the API reads the live venue only at GO LIVE (`GET /v2/account` and `GET /v2/account/configurations`, through `DESK_ALPACA_LIVE_KEY_ID_FILE` / `DESK_ALPACA_LIVE_SECRET_FILE`) and never submits, replaces or cancels an order. Only the live account worker sends orders. So the API container needs read-only account keys at most. Use read-only keys if the broker issues them. If it does not, at least keep the API's key files separate from the worker's so that each set can be rotated or withdrawn on its own. `deploy/compose.live.yaml` currently gives the API container the live order keys. Narrowing that is an operator change that has not been made yet.
-
-After revoke or expiry: new entries stop at once. Protective stops, exits, cancels and a user flatten of an open live position still route while the flag is on and the connection is Alpaca live. Positions are never sold by revoke.
-
-With the flag off the live worker does not start, so nothing is sent: an open live position then relies on the protective stop resting at the broker.
+## Run against real services
+- **Alpaca paper: yes, 2026-12-01.** Two fixture trades (`earnings-session`, `SYN:KITE` mapped to SLB) before the fixes: both ended flat with final receipts and balanced journals, and they exposed A1 (a stop refused as a wash trade while the entry is partly filled) and the other round-3 venue findings. After the fixes: an after-hours submit and cancel (order accepted at Alpaca with the desk's client id, then cancelled; desk and venue agree; no break). **A fill on the fixed build has not happened yet** (market closed): `scripts/real-run/fill_run.py` is the run, planned for the 2026-12-02 open. Until it passes, the A1 fix is proven against a mock only.
+- **Groq: yes, 2026-12-01.** On the final build: a new Groq connection verified by a real probe, all nine role profiles passed the metered test, two full-team runs closed with final receipts; replies Groq refused (HTTP 400) were settled at their reserved upper bound, never zero (`scripts/real-run/groq_sim_run.py`). Price table values are an operator estimate, not Groq's tariff.
+- **Alpaca market data: one real poll, 2026-12-01** (4 quotes, 4 trades, 1,058 bars, calendar; no failures). **News:** the request succeeded but returned no item in its 4-hour window, so parsing of real news items is unproven. Halt condition codes on quotes are unverified against the real API.
+- **Checked on the real API:** fill activity ids are stamped in Eastern time (as the fee-dating code assumes); the account configuration read parses (`no_shorting` is off on the paper account, which the desk now reports as a warning). Alpaca paper charges no fees, so no FEE activity has ever been observed.
+- **Alpaca live: never exercised against the real service,** not even a read. Every live test uses loopback mocks. Live Target 2 has never run against real Alpaca.
+- Never run: other LLM providers, Robinhood MCP (tool names are placeholders), amd64 runtime, Linux host.
 
 ## Known gaps
-- `unlockLiveAccess` has no recorded 2xx (it needs a real Alpaca live account read); its response shape is covered by the other five live-access operations and a validated example.
-- The SSE stream and `RunSnapshot.events` carry the stored events (their kinds match `fixtures/earnings-session` `expected_tape`); the Ennead vocabulary is only in `RunSnapshot.transcript`, which the client refetches after each event.
-- Earlier gaps still open: symbol mapping for Alpaca is operator-set (`DESK_ALPACA_SYMBOL_MAP`, `DESK_ALPACA_LIVE_SYMBOL_MAP`); the Alpaca switch is one-way after a fill; loss-limit breakers latch only at decision, approval, requote and after a booked fill; fixture runs share one session date; deferred by design: global cells, OIDC/passkeys, webhooks, developer console, signed packages, calibration research, corporate actions.
+- **Owner decisions open:** (1) the position monitor can trigger a paper sell (agent exit), now only on a mandate set to Automatic execution, which still sits against "a model's text never advances a trade"; (2) the live "paper proof" step accepts a fixture run filled by the simulator; (3) a new paper mandate defaults to Automatic execution, as the Ennead_10 reference does; (4) a refused or failed model call whose billing is unknown is charged its reserved upper bound.
+- **Part-filled entry on a real venue:** no sell (stop or exit) leaves while the run's own or another run's buy on the symbol is working; the remainder is cancelled after 30 s uncovered and on worker shutdown, then the stop is placed. See `docs/runbooks/live.md`.
+- **Unbooked stream fill:** a streamed fill the adapter cannot derive and whose activity is not yet listed is booked by the next activity sync (up to `DESK_RECONCILE_SECS`, 30 s by default); those shares are unknown to the desk, and unprotected, for that time.
+- **Market runs abstain:** production scoring is `NoCalibration`, so every Market run abstains with `NO_MODEL_SUPPORT` and the live path can place no entry. Owner decision; nothing in this round injects a scoring source.
+- **Exits-only UI:** the server has `LiveMode::ExitsOnly` and the health `live` block; the web app's exits-only state (live-book banners, locking; slice S5) is not complete.
+- **Live readiness:** slices S2 to S6 of `specs/live/HANDOFF.md` (storage, account-worker, operator surface, web, end-to-end against a stub) are not built. With exits-only the flag is not a full kill switch: the hard stop is stopping the live worker, which leaves a position on its resting stop.
+- The fixture `startRun` response does not carry `terminal_reason_code` (it is the stored idempotent body); `getRun`, `listRuns` and the stream do.
+- Key scope (V-14): `deploy/compose.live.yaml` gives the API container the live order keys although the API only reads the live account at GO LIVE; narrowing that is an operator change not yet made.
+- `unlockLiveAccess` has no recorded 2xx (it needs a real Alpaca live account read).
+- Still open from earlier waves: Alpaca symbol mapping is operator-set; the Alpaca switch is one-way after a fill; fixture runs share one session date; deferred by design: global cells, OIDC/passkeys, webhooks, developer console, signed packages, calibration research, corporate actions.
+
+## Turning live trading on
+Design: `specs/live/00-live-design.md`. A live order routes only when the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the live worker, the five steps are done and unlocked, the authority is current, the active connection is Alpaca live and the run is a Market run. Anything missing or unreadable refuses with `LIVE_DISABLED`. Put the live keys in files named in `deploy/.env` (`deploy/env.example`), use the smallest limits, and expect surprises: this path has never touched the real service. After revoke or expiry, entries stop at once; stops, exits, cancels and a user flatten of an open live position still route. Positions are never sold by revoke.
 
 ## Local housekeeping
-- `deploy/.env` and `deploy/secrets/` were generated during verification: move aside before the next `deskctl init`.
+- `deploy/.env` and `deploy/secrets/` were generated during verification (not read here): move aside before the next `deskctl init`.
 - `target/<task>/` build caches can be deleted when no agent is building (disk is tight).

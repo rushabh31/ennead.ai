@@ -6,7 +6,7 @@ against the worst case, before the one call, and the cost is reported with the r
 
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -19,10 +19,20 @@ from research_worker.gateway.base import (
     ModelResult,
     ProviderAdapter,
     ProviderError,
+    ProviderReplyInvalid,
     ProviderTimeout,
 )
 from research_worker.gateway.providers import ADAPTERS
-from research_worker.gateway.registry import Gateway, cited_ids, response_schema, uses_fixture
+from research_worker.gateway.registry import (
+    FIXTURE_LAST_BAR,
+    Gateway,
+    _describe,
+    _repair_messages,
+    cited_ids,
+    response_schema,
+    role_kinds,
+    uses_fixture,
+)
 from research_worker.gateway.usage import cost, wire
 from research_worker.jobs import BadJob, Job, JobQueue
 from research_worker.models import (
@@ -106,7 +116,17 @@ def _request(check: ModelCheckJobDetail, profile: ModelProfile) -> ModelRequest:
     system = "\n\n".join(
         [INSTRUCTIONS, f"Role: {profile.role}\n{profile.prompt_body}", "Tools: none"]
     )
-    user = "\n\n".join(evidence_block(e) for e in EVIDENCE_PACKET)
+    user = "\n\n".join(
+        [
+            *(evidence_block(e) for e in EVIDENCE_PACKET),
+            (
+                "This is a synthetic check with no tool results. Cite evidence only by the exact "
+                f"ref shown above ({', '.join(e.ref for e in EVIDENCE_PACKET)}). Where an id from "
+                'a tool is required, write a short placeholder such as "check-1". Quote every '
+                "decimal."
+            ),
+        ]
+    )
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     return ModelRequest(
         model=profile.model_ref,
@@ -115,7 +135,7 @@ def _request(check: ModelCheckJobDetail, profile: ModelProfile) -> ModelRequest:
         max_output_tokens=profile.limits.max_output_tokens,
         timeout_s=profile.limits.timeout_ms / 1000,
         reasoning=profile.reasoning,
-        response_schema=response_schema(profile.role),
+        response_schema=response_schema(profile.role, FIXTURE_LAST_BAR),
         input_tokens_bound=profile.limits.context_tokens,
         context_digest=digest(messages),
     )
@@ -136,8 +156,10 @@ def _problem(check_id: UUID, role: str, result: ModelResult) -> str | None:
                 **{k: reply[k] for k in ("summary", "display", "output") if k in reply},
             }
         )
-    except ValueError:
-        return "the reply does not match the role output schema"
+    except ValueError as e:
+        return f"the reply does not match the role output schema: {_describe(e)}"
+    if output.display.kind not in role_kinds(role):
+        return f"display.kind must be one of {', '.join(role_kinds(role))}"
     if output.output.kind != role:
         return f"output.kind must be {role}"
     refs = {e.ref for e in EVIDENCE_PACKET}
@@ -205,8 +227,35 @@ def profile_test(
         charged = Decimal(0) if e.billed is False else bound
         return _failed("timeout", str(e), charged, cost_basis="upper_bound")
     except ProviderError as e:
-        return _failed(e.kind, str(e))
+        if e.billed is False:
+            return _failed(e.kind, str(e))
+        # a 5xx may come after the provider generated and charged: never booked as zero
+        return _failed(e.kind, str(e), bound, cost_basis="upper_bound")
+    except ProviderReplyInvalid as e:
+        # the provider refused the reply as off-schema; its billing is unknown
+        return _failed("invalid_output", str(e), bound, cost_basis="upper_bound")
     charged, basis = _charge(gateway, adapter, route, result, bound)
+    problem = _problem(check.check_id, route.role, result)
+    if problem and charged + bound <= Decimal(check.spend_limit):
+        # a run gets one repair turn; so does the test
+        retry = replace(
+            request,
+            messages=_repair_messages(request.messages, result.text, problem),
+        )
+        try:
+            result = adapter.invoke(retry, uuid.uuid4())
+        except ProviderTimeout as e:
+            extra = Decimal(0) if e.billed is False else bound
+            return _failed("timeout", str(e), charged + extra, cost_basis="upper_bound")
+        except ProviderError as e:
+            if e.billed is False:
+                return _failed(e.kind, str(e), charged)
+            return _failed(e.kind, str(e), charged + bound, cost_basis="upper_bound")
+        except ProviderReplyInvalid as e:
+            return _failed("invalid_output", str(e), charged + bound, cost_basis="upper_bound")
+        again, basis = _charge(gateway, adapter, route, result, bound)
+        charged += again
+        problem = _problem(check.check_id, route.role, result)
     detail: dict[str, Any] = {
         "model": result.resolved_model,
         "provider_request_id": result.provider_request_id,
@@ -214,7 +263,7 @@ def profile_test(
         "cost_basis": basis,
         "context_digest": request.context_digest,
     }
-    if problem := _problem(check.check_id, route.role, result):
+    if problem:
         return _failed("invalid_output", problem, charged, **detail)
     if charged > Decimal(check.spend_limit):
         return _failed("spend_limit_exceeded", cost_usd=charged, **detail)

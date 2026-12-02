@@ -46,6 +46,24 @@ Consequences, from the vector `contracts/test-vectors/exit-rules.json` (hand-der
 
 Exits are `market` orders with time in force `day`, quantity as above. The tape names are `exit.scale_out`, `exit.final_target`, `exit.trailing` with `{trigger}`, `{qty}` and `{close}`; the time stop, session close and stop breach have no tape template.
 
+### Chandelier trail
+
+A Market version may carry `relative_exit.chandelier { atr_period, atr_mult }` (schema `contracts/schemas/strategy-manifest.v1.json`). Today the seven [technical-analysis library](/docs/trading/strategies#technical-analysis-library) versions do; versions without it behave exactly as before, and the four earlier Market manifests and all fixture manifests are unchanged.
+
+At each bar close of a held Market position, `ratchet_chandelier` in `crates/storage/src/positions.rs`:
+
+1. Reads the highest close since the first entry fill and the Wilder ATR over the session's stored 1-minute bars.
+2. Computes `highest close - atr_mult * ATR(atr_period)` and floors it to the 0.01 tick (`strategy::signals::exits::chandelier_level`). No level is produced while ATR is warming up or if the result is not above zero.
+3. Raises the pinned trailing level to it if higher. It is never lowered (`ratchet_trailing`).
+
+The existing `trailing` rule in the table above then sells the remainder on the first close at or below the raised level. There is no new exit rule, so the tape and UI are unchanged.
+
+- **Trace.** Each raise emits a `protection.updated` event with payload `kind` `trail_raised` and `from`, `to`, `atr_period`, `atr_mult`.
+- **Carry-over.** A later entry fill re-resolves the exit policy (`market_exit_policy`). For a chandelier version the raised trail is kept; other versions re-resolve their trail as before.
+- **Ordering.** The raised trail may sit above the scale-out or Target 2 trigger in the pinned episode policy. This is intended; the `stop < trailing < scale-out < final target` check applies to manifests and proposals, not to the pinned episode. `next_exit` still never sells more than `held - pending`.
+- **Native stop.** The venue stop does not follow the trail. If the worker stops, the position rests on its original stop.
+- **Wording gap.** The "Stop triggered" tape template says "after the scale-out", which is wrong when the chandelier trail fires before any scale-out.
+
 ### Target 2
 
 `final_target` is optional in a policy. `event-continuation@5` (fixture, `earnings-session-t2`) and `event-continuation@6` (Market) carry it at 51.10 (fixture) or +213.87 bp from the entry (Market). The levels must satisfy `stop < trailing < scale-out < final target` ([strategies](/docs/trading/strategies#final-target-validation)). A person can move Target 2 in the plan negotiation grid before approving, and a held position may move it up or down but not add or remove it ([risk](/docs/trading/risk-and-mandates#revising-a-held-position)).

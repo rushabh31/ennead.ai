@@ -28,11 +28,12 @@ const REFRESH_MS = 250;
 /** a screen that joins a feed read within this long reuses its snapshot (the stream keeps it current) */
 const JOIN_FRESH_MS = 5_000;
 /** economic events (orders, fills, exits, flatten) move the account: what they change is invalidated at once */
-const ECONOMIC = /^(order|fill|exit|flatten)\./;
+// protection.* (the stop's confirmed coverage) and position.* change what Positions & orders shows too
+const ECONOMIC = /^(order|fill|exit|flatten|protection|position)\./;
 /** what an economic event changes */
-export const ECONOMIC_KEYS: StoreKey[] = ['summary', 'orders'];
+export const ECONOMIC_KEYS: StoreKey[] = ['summary', 'orders', 'activity'];
 /** a receipt revision published (a pending fee or model invoice booked after the run closed) changes these */
-export const RECEIPT_KEYS: StoreKey[] = ['receipts', 'orders', 'summary', 'performance'];
+export const RECEIPT_KEYS: StoreKey[] = ['receipts', 'orders', 'summary', 'performance', 'activity'];
 export const RECEIPT_PUBLISHED = EVENT.receiptPublished;
 /** what a run status change changes */
 export const STATUS_KEYS: StoreKey[] = ['runs', 'summary', 'orders', 'activity'];

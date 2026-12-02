@@ -1,14 +1,14 @@
 """What the team's tools can reach. Every effect crosses this interface, and nothing else.
 
-`ApiBackend` maps research and entry onto today's `/internal/v1` operations. Position management
-and memory need endpoints the v2 plan adds (get position, revise plan, request exit, record
-lesson); until they exist those calls raise `NotAvailable` and the tool tells the agent so.
+`ApiBackend` maps research and entry onto today's `/internal/v1` operations. Position reads and exit requests
+use `getRunContext` and `requestRunExit`; revising a plan and recording a lesson need endpoints
+that do not exist yet and raise `NotAvailable`, which the tool tells the agent.
 """
 
 from decimal import Decimal
 from typing import Any, Protocol
 
-from research_worker.api_client import InternalApi
+from research_worker.api_client import ApiError, InternalApi
 from research_worker.autonomy.plan import Envelope, TradePlan
 from research_worker.gateway.fixture import load_session
 from research_worker.gateway.registry import Gateway
@@ -197,14 +197,26 @@ class ApiBackend:
         return self.ctx.clock.bar
 
     def position(self) -> dict[str, Any] | None:
-        pos = self.ctx.position
+        # read fresh: the position at wake time, not the context the run started with
+        pos = self.api.get_run_context(self.ctx.tenant_id, self.ctx.run_id).position
         if pos is None:
             return None
         held = pos.get("held_qty")
         return {**pos, "quantity": int(held)} if held is not None else dict(pos)
 
     def request_exit(self, quantity: int, reason: str) -> dict[str, Any]:
-        raise NotAvailable("agent exits need the v2 request-exit endpoint")
+        try:
+            return self.api.request_run_exit(
+                self.ctx.tenant_id, self.ctx.run_id, quantity, reason[:200]
+            )
+        except ApiError as e:
+            # the desk's own refusals (live book, nothing to sell, too many shares) are something
+            # the monitor can read and finish on; any other fault fails the job so it retries
+            if e.status not in (403, 409, 422):
+                raise
+            raise PlanRefused(
+                f"The desk refused the exit ({e.status} {e.code}): {e.message}"
+            ) from e
 
     def record_lesson(self, text: str) -> dict[str, Any]:
         raise NotAvailable("lessons need the v2 episodic memory endpoint")

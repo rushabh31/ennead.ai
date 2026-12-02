@@ -77,6 +77,7 @@ async fn start_full_team_run_freezes_screens_and_enqueues(pool: PgPool) {
     let run = started(&app).await;
     assert_eq!(run["display_id"], "R-1042");
     assert_eq!(run["status"], "Researching");
+    assert!(run.get("terminal_reason_code").is_none(), "{run}");
     assert_eq!(run["variant"], "full_team");
     assert_eq!(run["environment"], "paper");
     assert_eq!(run["mandate_name"], "Event-driven equities");
@@ -311,6 +312,12 @@ async fn wide_spread_run_abstains_without_research(pool: PgPool) {
     assert_eq!(status, StatusCode::ACCEPTED, "{run}");
     assert_eq!(run["status"], "Abstained");
     assert_eq!(run["reason"], "Spread exceeds the 15 bp ceiling.");
+    // The reason CODE is on the Run as read (getRun, listRuns, the stream's `run` event), so a
+    // reader can tell a limit from any other abstention. The fixture startRun response is the
+    // stored idempotent body and is unchanged.
+    let id = run["run_id"].as_str().unwrap();
+    let (_, read) = app.get(&format!("/v1/runs/{id}")).await;
+    assert_eq!(read["terminal_reason_code"], "SPREAD_LIMIT", "{read}");
     assert_eq!(
         count(&app, "SELECT count(*) FROM desk.research_job").await,
         0
@@ -577,6 +584,23 @@ async fn internal_events_validate_append_and_replay(pool: PgPool) {
         app.internal_post(&path, mismatch).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    // G2 / R-F F6: a kind a role may not store is a 422 naming the allowed kinds, never a 500.
+    for kind in [
+        "Plan", "Dissent", "Asked", "Answered", "Buy", "Sell", "Order", "Gate", "Bogus",
+    ] {
+        let mut bad = role_event(&run_id, "news_analyst", 0);
+        bad["role_output"]["display"]["kind"] = json!(kind);
+        let (status, body) = app.internal_post(&path, bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
+        assert_eq!(body["code"], "VALIDATION", "{kind}");
+    }
+    let mut bad = role_event(&run_id, "news_analyst", 0);
+    bad["role_output"]["display"]["kind"] = json!("Buy");
+    let (_, body) = app.internal_post(&path, bad).await;
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("Observe, Decision, Review"));
     assert_eq!(
         count(&app, "SELECT count(*) FROM desk.trace_event").await,
         1
@@ -930,7 +954,8 @@ mod research_market_api {
         for sql in [
             "UPDATE desk.broker_connection SET support_status = 'withdrawn' WHERE broker = 'simulator'",
             "UPDATE desk.mandate_version SET strategy_version_ids =
-               ARRAY['event-continuation@4','range-breakout@3','trend-following@5']",
+               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+               policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\"]')",
         ] {
             sqlx::query(sql).execute(&app.pool).await.unwrap();
         }

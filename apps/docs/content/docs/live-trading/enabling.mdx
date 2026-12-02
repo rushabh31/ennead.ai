@@ -29,14 +29,14 @@ There is no database setting for it. Both processes must be started with it: the
 |---|---|---|
 | `POST /v1/live-access/unlock` | 403 `LIVE_DISABLED` | Proceeds to the readiness checks and the broker read |
 | Live approvals, live runs | 403 `LIVE_DISABLED` | Pass through the gate (all of (b) to (d) still apply) |
-| Account worker `--gateway alpaca-live` | Refuses to start: `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled` | Starts; every command still passes the send-time live gate |
+| Account worker `--gateway alpaca-live` | Starts in exits-only mode: it routes only stops, exits, cancels and flatten for existing live exposure, never an entry, and idles (re-checking every 30 s) when there is none | Starts; every command still passes the send-time live gate |
 | Live market data (`DESK_MARKET_DATA=live`) | Refuses: `live market data needs DESK_LIVE_TRADING=enabled` | Allowed |
 | Exits on an open live position | Refused | Route, even after revoke or expiry |
 | Reading `GET /v1/live-access`, revoking | Works | Works |
 
 Revoking works with the flag on or off.
 
-The worker also refuses `alpaca-live` together with `DESK_READ_ONLY=1`, and it refuses to start if the Alpaca live key id equals the paper key id.
+The worker also refuses `alpaca-live` together with `DESK_READ_ONLY=1`, and it refuses to start if the Alpaca live key id equals the paper key id, or if the paper key id file (`ALPACA_PAPER_KEY_ID_FILE`, required by the overlay) is unreadable or empty.
 
 ## Operator steps with Docker Compose
 
@@ -98,7 +98,8 @@ The hosts are fixed in code (`crates/brokers/src/alpaca.rs`: `api.alpaca.markets
 ## Switching off
 
 - **Revoke in the app.** New entries stop at once and unsent or working entries are cancelled. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
-- **Unset the flag and recreate the API and the worker.** With the flag off the live worker does not run. An open live position then relies on the stop resting at the broker, because nothing from the desk can route an exit.
+- **Unset the flag and recreate the API and the worker.** With the flag off the live worker runs exits-only: it still routes stops, exits, cancels and flatten for existing live exposure and never an entry. The flag is therefore not a full kill switch: the hard stop is stopping the live worker, after which an open live position relies on the stop resting at the broker.
+- **Partly filled entry window.** On a real venue a protective stop cannot rest while the entry buy is still working (Alpaca refuses it as a wash trade), so shares of a partly filled entry are unprotected until the entry ends; the stop for the full held quantity goes out right after. When the live worker is stopped it first cancels working live entries, bounded by the send deadline.
 
 ## Verifying the state
 

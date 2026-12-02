@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
@@ -19,6 +20,7 @@ from research_worker.gateway.base import (
     ModelResult,
     ProviderAdapter,
     ProviderError,
+    ProviderReplyInvalid,
     ProviderTimeout,
     Tariff,
 )
@@ -57,9 +59,30 @@ OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "position_monitor": MonitorOutput,
     "outcome_reviewer": ReviewOutput,
 }
+# The kinds a stored role event may carry (the CHECK on trace_event.display_kind). Plan, Dissent,
+# Asked and Answered exist only in the projected transcript. Order, Buy, Sell and Gate belong to
+# the Rust side, so a role may emit only the kinds below.
+STORED_KINDS = ("Observe", "Decision", "Order", "Buy", "Sell", "Gate", "Review")
+ROLE_KINDS: dict[str, tuple[str, ...]] = {
+    "strategy_selector": ("Decision",),
+    "portfolio_planner": ("Decision",),
+    "outcome_reviewer": ("Review",),
+    "challenger": ("Observe",),
+}
+FIXTURE_LAST_BAR = 23
+MARKET_LAST_BAR = 389
+# a model's own deadline may shorten the research envelope, never below this
+MIN_DEADLINE_S = 30.0
 # Lease epochs partition attempt numbers: the server returns the existing attempt for a repeated
 # (invocation, attempt_no), so a replay under a new lease must not reuse one.
 ATTEMPTS_PER_LEASE = 100
+# the wait before retrying a 429/5xx/413 that named none
+RETRY_PAUSE_S = 1.0
+# a provider's own wait is honoured only up to this; a longer one sends the call to the next
+# route at once (a 90 s rate-limit reset must not stall a role, with or without a deadline)
+RETRY_WAIT_CAP_S = 5.0
+# a retry needs at least this much of the deadline left after the wait, or the next route takes over
+MIN_CALL_S = 2.0
 
 
 def parse_faults(spec: str) -> dict[str, str]:
@@ -94,12 +117,46 @@ def adapter_for(
     return ADAPTERS[profile.provider].from_settings(profile, settings, credential)
 
 
-def response_schema(role: str) -> dict:
-    """What a model must return: the envelope fields are filled in by the gateway."""
+def _refs(node: Any) -> list[str]:
+    """Every `$ref` target under a JSON schema node."""
+    if isinstance(node, dict):
+        own = [node["$ref"]] if isinstance(node.get("$ref"), str) else []
+        return own + [ref for value in node.values() for ref in _refs(value)]
+    if isinstance(node, list):
+        return [ref for value in node for ref in _refs(value)]
+    return []
+
+
+def role_kinds(role: str) -> tuple[str, ...]:
+    return ROLE_KINDS.get(role, ("Observe",))
+
+
+def response_schema(role: str, last_bar: int = MARKET_LAST_BAR) -> dict:
+    """What a model must return: the envelope fields are filled in by the gateway.
+    `display.kind` is limited to the kinds this role may store and `display.bar` to the run
+    clock's range (0..23 on a fixture run, up to the close minute on a Market run)."""
     body = OUTPUT_MODELS[role].model_json_schema(mode="serialization")
     defs = body.pop("$defs", {})
     envelope = RoleOutput.model_json_schema(mode="serialization")["$defs"]
-    defs["RoleDisplay"] = envelope["RoleDisplay"]
+    # RoleDisplay and everything it refers to (TapeKind): a real provider resolves every $ref
+    # and refuses the call when one dangles.
+    pending = ["RoleDisplay"]
+    while pending:
+        name = pending.pop()
+        if name in defs and name != "RoleDisplay":
+            continue
+        defs[name] = envelope[name]
+        pending += [
+            ref.removeprefix("#/$defs/")
+            for ref in _refs(envelope[name])
+            if ref.removeprefix("#/$defs/") not in defs
+        ]
+    display = defs["RoleDisplay"] = {**defs["RoleDisplay"]}
+    properties = display["properties"] = {**display["properties"]}
+    properties["kind"] = {"type": "string", "enum": list(role_kinds(role))}
+    properties["bar"] = {**properties["bar"], "maximum": last_bar}
+    if not any("TapeKind" in ref for ref in _refs([display, body, *defs.values()])):
+        defs.pop("TapeKind", None)
     return {
         "type": "object",
         "additionalProperties": False,
@@ -137,10 +194,12 @@ class Gateway:
         adapters: Callable[..., ProviderAdapter] = adapter_for,
         clock: Callable[[], float] = time.time,
         tariffs: Mapping[tuple[str, str], Tariff] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.api = api
         self.settings = settings
         self.clock = clock
+        self.sleep = sleep
         self._adapters = adapters
         if faults is None:
             faults = parse_faults(os.environ.get("DESK_FIXTURE_FAULTS", ""))
@@ -187,9 +246,9 @@ class Gateway:
         except ApiError as e:
             if e.code not in ("NO_CREDENTIAL", "NOT_FOUND"):
                 raise
-            raise ProviderError(e.code, "no usable provider credential") from e
+            raise ProviderError(e.code, "no usable provider credential", billed=False) from e
         if credential.provider_type != route.provider:
-            raise ProviderError("invalid_request", "the provider type has changed")
+            raise ProviderError("invalid_request", "the provider type has changed", billed=False)
         route = route.model_copy(
             update={"endpoint": credential.endpoint, "credential_method": credential.method}
         )
@@ -261,6 +320,11 @@ class Gateway:
                     max_cost = min(max_cost, adapter.estimate_upper_bound(bound, tariff))
         except ProviderError as e:
             raise Abstain("PROVIDER_OUTAGE", str(e)) from e
+        if adapter.provider_type != "fixture" and max_cost <= 0:
+            # A real call is never reserved at zero (a per-call cap of 0, a zero-rate tariff):
+            # its billing, if unknown, could then only be capped at 0.00, and unknown billing is
+            # never booked as zero. Refused before any money moves, as `autonomy/metered.py` does.
+            raise Abstain("BUDGET_EXHAUSTED", "no budget left for this call")
         try:
             reservation = self.api.reserve_usage(
                 ctx.tenant_id,
@@ -333,7 +397,7 @@ class Gateway:
                     max_output_tokens=route.limits.max_output_tokens,
                     timeout_s=timeout,
                     reasoning=route.reasoning,
-                    response_schema=response_schema(role),
+                    response_schema=response_schema(role, self._last_bar(ctx)),
                     sequence=sequence,
                 )
                 attempt_no = (request.lease_epoch - 1) * ATTEMPTS_PER_LEASE + sequence
@@ -354,12 +418,47 @@ class Gateway:
                     )
                     failure = Abstain("DEADLINE", f"{role} timed out")
                     continue
+                except ProviderReplyInvalid as e:
+                    # The provider refused the reply with HTTP 400 and no usage: whether the
+                    # rejected request was billed is unknown, and unknown billing is never booked
+                    # as zero. It settles `pending`; the reconciler caps it at the reservation's
+                    # max_cost (cost basis `upper_bound`, R-F F10). A provider with no cost lookup
+                    # (Groq) is capped on the next sweep, so the receipt still goes final.
+                    # `checks.py` charges the upper bound for the same refusal.
+                    self._settle(ctx, attempt_id, UsageSettle(finality="pending", raw_usage=None))
+                    reply = replace_text(e.text)
+                    if repaired:
+                        raise Abstain("SCHEMA_FAILURE", f"{role}: {e}") from e
+                    repaired = True
+                    tries -= 1  # the one repair is not a transport retry
+                    messages = _repair_messages(request.messages, reply, str(e))
+                    continue
                 except ProviderError as e:
+                    # `failed_unbilled` only where the provider certainly did not run the request
+                    # (never sent, 401/403/404/429, a 4xx that rejects the request itself). After
+                    # a 5xx the provider may have generated and charged: unknown billing is never
+                    # booked as zero, so the attempt settles `pending` and the reconciler looks
+                    # the cost up or caps it at the reservation's max_cost (basis `upper_bound`).
+                    unbilled = e.billed is False
                     self._settle(
-                        ctx, attempt_id, UsageSettle(finality="failed_unbilled", raw_usage=None)
+                        ctx,
+                        attempt_id,
+                        UsageSettle(
+                            finality="failed_unbilled" if unbilled else "pending", raw_usage=None
+                        ),
                     )
-                    self._notes[key].append(f"{kind}:{e.kind}")
+                    self._notes[key].append(f"{kind}:{e.kind}: {e}")
                     failure = Abstain("PROVIDER_OUTAGE", f"{role}: {e}")
+                    if e.retryable and tries < route.limits.max_attempts:
+                        wait = e.retry_after if e.retry_after is not None else RETRY_PAUSE_S
+                        wait = max(0.0, wait)
+                        fits = wait <= RETRY_WAIT_CAP_S and (
+                            request.deadline is None
+                            or request.deadline - self.clock() - wait >= MIN_CALL_S
+                        )
+                        if fits:
+                            self.sleep(wait)
+                            continue
                     break  # next route
                 except Exception:
                     # unknown outcome: keep the reservation
@@ -378,19 +477,14 @@ class Gateway:
                         raise Abstain("SCHEMA_FAILURE", f"{role}: {problem}") from e
                     repaired = True
                     tries -= 1  # the one repair is not a transport retry
-                    messages = [
-                        *request.messages,
-                        {"role": "assistant", "content": result.text or "(empty)"},
-                        {
-                            "role": "user",
-                            "content": "That reply failed validation: "
-                            f"{problem}\nReturn only the corrected JSON object.",
-                        },
-                    ]
+                    messages = _repair_messages(request.messages, result.text, problem)
                     continue
                 self._results[key] = output
                 return output
         raise failure
+
+    def _last_bar(self, ctx: RunContext) -> int:
+        return MARKET_LAST_BAR if ctx.is_market else FIXTURE_LAST_BAR
 
     def _start(
         self,
@@ -470,6 +564,14 @@ class Gateway:
         reply = result.parsed
         if reply is None:
             raise ValueError("the reply is not a JSON object")
+        display = reply.get("display")
+        if isinstance(display, dict):
+            allowed = role_kinds(role)
+            if display.get("kind") not in allowed:
+                raise ValueError(f"display.kind must be one of {', '.join(allowed)}")
+            bar, last = display.get("bar"), self._last_bar(ctx)
+            if isinstance(bar, int) and not isinstance(bar, bool) and bar > last:
+                raise ValueError(f"display.bar must be between 0 and {last}")
         output = RoleOutput.model_validate(
             {
                 "schema_version": 1,
@@ -503,6 +605,22 @@ class Gateway:
         ):
             raise ValueError(f"scenario_id must be {tools['scenario']}")
         return output
+
+
+def replace_text(text: str) -> str:
+    return text or "(empty)"
+
+
+def _repair_messages(base: list[dict], reply: str, problem: str) -> list[dict]:
+    return [
+        *base,
+        {"role": "assistant", "content": replace_text(reply)},
+        {
+            "role": "user",
+            "content": f"That reply failed validation: {problem}\n"
+            "Return only the corrected JSON object.",
+        },
+    ]
 
 
 def _describe(error: ValueError) -> str:

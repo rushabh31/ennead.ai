@@ -78,6 +78,7 @@ impl Desk {
             .unwrap()
     }
 
+    #[allow(dead_code)]
     async fn sql(&self, sql: &str) {
         sqlx::raw_sql(sql).execute(&self.owner).await.unwrap();
     }

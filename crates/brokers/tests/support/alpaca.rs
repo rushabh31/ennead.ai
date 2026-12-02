@@ -81,6 +81,16 @@ pub struct Venue {
     pub hold_replaces: bool,
     /// Sells for more than the available shares are allowed (default: refused with 403).
     pub allow_oversell: bool,
+    /// An order may trade against an open opposite-side order of the same symbol (default:
+    /// refused with 403 "potential wash trade detected", as the real venue does).
+    pub allow_wash_trades: bool,
+    /// The account allows short sales (configurations report `no_shorting: false`).
+    pub shorting_allowed: bool,
+    /// Stream fill events carry the order's cumulative quantity and average price in `qty` and
+    /// `price`, not the execution's own.
+    pub cumulative_stream_fields: bool,
+    /// The venue rounds an order's `filled_avg_price` to this many decimals (the real one does).
+    pub average_dp: Option<u32>,
     pub posts: Vec<Value>,
     /// Bodies of every PATCH, by venue order id.
     pub patches: Vec<(String, Value)>,
@@ -175,15 +185,36 @@ impl Venue {
         let order = self.current(cid);
         let total = qty(&order["qty"]);
         let filled = qty(&order["filled_qty"]) + qty_now;
+        let order_id = order["id"].clone();
         let status = if filled == total {
             "filled"
         } else {
             "partially_filled"
         };
+        // Volume-weighted average of this fill and the earlier ones, as the venue reports it.
+        let dec = |v: &Value| {
+            v.as_str()
+                .unwrap()
+                .parse::<rust_decimal::Decimal>()
+                .unwrap()
+        };
+        let mut shares = rust_decimal::Decimal::from(qty_now);
+        let mut notional = dec(&json!(price)) * shares;
+        for a in self.activities.iter().filter(|a| a["order_id"] == order_id) {
+            notional += dec(&a["qty"]) * dec(&a["price"]);
+            shares += dec(&a["qty"]);
+        }
+        let mut avg = notional / shares;
+        if let Some(dp) = self.average_dp {
+            avg = avg.round_dp(dp);
+        }
+        let avg = avg.normalize().to_string();
+        let order = self.current(cid);
+        order["filled_avg_price"] = json!(avg);
         order["filled_qty"] = json!(filled.to_string());
         if !matches!(
             order["status"].as_str(),
-            Some("pending_cancel" | "pending_replace")
+            Some("pending_cancel" | "pending_replace" | "canceled")
         ) || status == "filled"
         {
             order["status"] = json!(status);
@@ -217,8 +248,13 @@ impl Venue {
             "partial_fill"
         });
         update["data"]["execution_id"] = json!(exec);
-        update["data"]["qty"] = json!(qty_now.to_string());
-        update["data"]["price"] = json!(price);
+        if self.cumulative_stream_fields {
+            update["data"]["qty"] = json!(filled.to_string());
+            update["data"]["price"] = order["filled_avg_price"].clone();
+        } else {
+            update["data"]["qty"] = json!(qty_now.to_string());
+            update["data"]["price"] = json!(price);
+        }
         update["data"]["order"] = order;
         update
     }
@@ -382,7 +418,7 @@ impl Respond for Rest {
         match (method.as_str(), path.as_str()) {
             ("GET", "/v2/account") => ok(rec!("account.json")),
             ("GET", "/v2/account/configurations") => ok(json!({"dtbp_check": "entry",
-                "trade_confirm_email": "all", "suspend_trade": false, "no_shorting": true,
+                "trade_confirm_email": "all", "suspend_trade": false, "no_shorting": !v.shorting_allowed,
                 "fractional_trading": true, "max_margin_multiplier": "1",
                 "pdt_check": "entry"})),
             ("GET", "/v2/positions") => {
@@ -454,6 +490,21 @@ impl Respond for Rest {
                     .any(|o| o["client_order_id"] == body["client_order_id"])
                 {
                     return error(422, 40010001, "client_order_id must be unique");
+                }
+                // Observed on the real paper run (2026-12-01): a sell stop while the same
+                // symbol's buy limit was still partly filled and working was refused.
+                if !v.allow_wash_trades
+                    && v.orders.iter().any(|o| {
+                        OPEN.contains(&o["status"].as_str().unwrap_or_default())
+                            && o["symbol"] == body["symbol"]
+                            && o["side"] != body["side"]
+                    })
+                {
+                    return error(
+                        403,
+                        40310000,
+                        "potential wash trade detected. use complex orders",
+                    );
                 }
                 if body["side"] == "sell" && !v.allow_oversell {
                     let wanted = qty(&body["qty"]);

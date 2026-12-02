@@ -19,12 +19,14 @@ class QApi(Api):
         self.asked: list[dict[str, Any]] = []
         self.reply: dict[str, Any] | None = None  # what the server says about a posted question
         self.error: ApiError | None = None
+        self.stored: dict[str, dict[str, Any]] = {}  # the desk's record, by question id
 
     def ask_team_question(self, tenant_id, run_id, question):
         self.asked.append(question)
         if self.error:
             raise self.error
-        return self.reply or {"question_id": question["question_id"], "status": "open"}
+        qid = question["question_id"]
+        return self.stored.get(qid) or self.reply or {"question_id": qid, "status": "open"}
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +60,14 @@ def go_start(api: QApi, saver: InMemorySaver) -> bool:
 
 
 def go_answer(api: QApi, saver: InMemorySaver, payload: dict[str, Any]) -> bool:
+    """The question's job runs after the desk recorded an answer (or the deadline passed)."""
+    qid = payload["question_id"]
+    record: dict[str, Any] = {"question_id": qid, "status": "answered"}
+    if "answer" in payload:
+        record["answer"] = payload["answer"]
+    else:
+        record["timed_out"] = True
+    api.stored.setdefault(qid, record)
     settings = make_settings()
     return dispatch.answer_run(
         api,
@@ -107,7 +117,8 @@ def test_a_timeout_job_applies_the_default():
 def test_a_stale_answer_for_another_question_is_a_noop():
     api, saver, qid = parked()
     assert go_answer(api, saver, {"question_id": "q-old", "answer": "Propose anyway"}) is True
-    assert api.submitted == [] and api.abstained == [] and len(api.asked) == 1
+    assert api.submitted == [] and api.abstained == []
+    assert {q["question_id"] for q in api.asked} == {qid}  # re-posting is idempotent
     # the real question is still open and can be answered
     assert go_answer(api, saver, {"question_id": qid, "answer": "Propose anyway"}) is True
     assert len(api.submitted) == 1
@@ -171,6 +182,72 @@ def test_other_server_errors_fail_the_job_so_it_retries():
     assert len(api.asked) == 2 and api.asked[0]["question_id"] == api.asked[1]["question_id"]
 
 
+def test_a_failure_after_the_resume_is_retried_and_posts_the_next_question(monkeypatch):
+    """Scenario A: the resume works, the team pauses on a second question, posting it fails."""
+    real = dispatch.fixture_script
+
+    def asks_again(backend):
+        s = real(backend)
+        s["coordinator"][5] = dispatch.call(
+            "coordinator",
+            5,
+            "ask_human",
+            question="Go on?",
+            options=["Yes", "No"],
+            default="No",
+        )
+        return s
+
+    monkeypatch.setattr(dispatch, "fixture_script", asks_again)
+    api, saver, qid = parked()
+    api.stored[qid] = {"question_id": qid, "status": "answered", "answer": "Propose anyway"}
+    real_post = dispatch._post
+
+    def flaky(api_, ctx, question):
+        if question["question_id"] != qid:
+            raise ApiError(503, "UNAVAILABLE", "later")
+        return real_post(api_, ctx, question)
+
+    payload = {"question_id": qid, "answer": "Propose anyway"}
+    monkeypatch.setattr(dispatch, "_post", flaky)
+    with pytest.raises(ApiError):
+        go_answer(api, saver, payload)
+    monkeypatch.setattr(dispatch, "_post", real_post)
+    asked_before = len(api.asked)
+    assert go_answer(api, saver, payload) is True
+    second = [q for q in api.asked[asked_before:] if q["question_id"] != qid]
+    assert second and "Go on?" in second[0]["question"]  # the second question reached the desk
+
+
+def test_an_abstain_that_failed_is_repeated_on_the_retry():
+    """Scenario B: the person stood down, abstain_run raised a 5xx; the job retries."""
+    api, saver, qid = parked()
+    real_abstain = api.abstain_run
+    fail = {"on": True}
+
+    def abstain(tenant_id, run_id, code, message):
+        if fail["on"]:
+            raise ApiError(503, "UNAVAILABLE", "later")
+        real_abstain(tenant_id, run_id, code, message)
+
+    api.abstain_run = abstain  # type: ignore[method-assign]
+    payload = {"question_id": qid, "answer": "Stand down"}
+    with pytest.raises(ApiError):
+        go_answer(api, saver, payload)
+    assert api.abstained == []
+    fail["on"] = False
+    assert go_answer(api, saver, payload) is True
+    assert len(api.abstained) == 1 and api.submitted == []
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_without_a_question_channel_the_payload_never_decides(status):
+    api, saver, qid = parked()
+    api.error = ApiError(status, "NOT_FOUND", "no route")
+    assert go_answer(api, saver, {"question_id": qid, "answer": "Propose anyway"}) is True
+    assert api.submitted == [] and len(api.abstained) == 1
+
+
 def test_the_worker_treats_run_answer_as_a_noop_without_a_team_thread(monkeypatch):
     from types import SimpleNamespace
     from uuid import uuid4
@@ -191,3 +268,19 @@ def test_the_worker_treats_run_answer_as_a_noop_without_a_team_thread(monkeypatc
     graph.checkpointer = None  # type: ignore[assignment]
     assert worker.team_started(job) is True  # type: ignore[arg-type]
     _ = uuid4
+
+
+def test_the_job_fails_and_retries_while_the_desk_still_shows_the_question_open():
+    api, saver, qid = parked()
+    api.stored[qid] = {"question_id": qid, "status": "open"}
+    with pytest.raises(RuntimeError, match="still open"):
+        go_answer(api, saver, {"question_id": qid, "timed_out": True})
+    assert api.submitted == [] and api.abstained == []
+
+
+def test_the_desks_record_wins_over_the_jobs_payload():
+    """The job is the timeout job released early: its payload says timed out, the desk says yes."""
+    api, saver, qid = parked()
+    api.stored[qid] = {"question_id": qid, "status": "answered", "answer": "Propose anyway"}
+    assert go_answer(api, saver, {"question_id": qid, "timed_out": True}) is True
+    assert len(api.submitted) == 1 and api.abstained == []

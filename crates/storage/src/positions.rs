@@ -23,6 +23,15 @@ use uuid::Uuid;
 /// Protective commands the venue may refuse per run: the first one and a single retry.
 const MAX_PROTECTION_REJECTIONS: i64 = 2;
 
+/// Seconds shares may stay without a venue-confirmed stop, after a protective command that never
+/// reached the venue, before the critical `uncovered_quantity` break opens.
+const STALE_PROTECTION_SECS: i64 = 30;
+
+/// R-A 1: how often a scale-out exit is offered to the venue in all: a scale-out that ended with
+/// nothing sold (refused, cancelled or expired) is due again at a later bar close until this many
+/// orders have been tried, so a venue that refuses it for good is not asked at every close.
+const MAX_SCALE_OUT_ATTEMPTS: i64 = 3;
+
 /// States in which an order can still trade.
 pub(crate) const LIVE_STATES: &str =
     "('risk_accepted','ready','submitting','acknowledged','partially_filled','cancel_pending','replace_pending','submission_unknown')";
@@ -363,12 +372,27 @@ pub(crate) struct Live {
     pub kind: String,
     pub state: String,
     pub leaves: i64,
+    /// The venue's own status word as last stored (`order_intent.native_status`).
+    pub native: Option<String>,
+}
+
+impl Live {
+    /// The venue has ended this order (its lookup said so) though the desk still holds it open
+    /// until a late fill is booked: nothing of it works at the venue any more.
+    pub(crate) fn venue_ended(&self) -> bool {
+        self.native.as_deref().is_some_and(|n| {
+            matches!(
+                n.to_ascii_lowercase().as_str(),
+                "canceled" | "cancelled" | "expired" | "rejected" | "done_for_day"
+            )
+        })
+    }
 }
 
 /// The orders of a run that can still trade, oldest first.
 pub(crate) async fn live_orders(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<Live>, StorageError> {
-    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(&format!(
-        "SELECT intent_id, kind, state, leaves_qty FROM desk.order_intent
+    let rows: Vec<(Uuid, String, String, i64, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT intent_id, kind, state, leaves_qty, native_status FROM desk.order_intent
           WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND state IN {LIVE_STATES}
           ORDER BY created_at, intent_id FOR UPDATE"
     ))
@@ -377,20 +401,140 @@ pub(crate) async fn live_orders(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<Live>
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(intent, kind, state, leaves)| Live {
+        .map(|(intent, kind, state, leaves, native)| Live {
             intent,
             kind,
             state,
             leaves,
+            native,
         })
         .collect())
+}
+
+/// R-A 1: the buys of `account` on a real venue, of any run but `run`, that are or may be working
+/// there (not just queued, and not ended at the venue) on the venue symbol of `instrument`, as
+/// `(intent, state)`, oldest first. A real venue refuses a sell on that symbol as a wash trade
+/// while any of them works.
+///
+/// m5: the venue symbol of each instrument is the one the connection's desk -> venue symbol map
+/// sends it under ([`crate::reconcile::venue_symbol`]: `SYN:KITE -> SLB` and a plain `SLB` are
+/// the same venue symbol; two instruments that only share a ticker suffix but map to different
+/// venue symbols are not). A map that cannot be read falls back to the bare ticker, so that a
+/// broken connection row never aborts the supervisor or dispatch (stops and exits go on).
+pub(crate) async fn other_working_buys(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    run: RunId,
+    instrument: &str,
+) -> Result<Vec<(Uuid, String)>, StorageError> {
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT intent_id, state, instrument_id, environment::text FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND account_id = $1
+            AND run_id IS DISTINCT FROM $2 AND side = 'buy' AND gateway <> 'simulator'
+            AND state IN ('submitting','acknowledged','partially_filled','cancel_pending',
+                          'replace_pending','submission_unknown')
+            AND lower(COALESCE(native_status, '')) NOT IN
+                ('canceled','cancelled','expired','rejected','done_for_day')
+          ORDER BY created_at, intent_id",
+    )
+    .bind(account.as_uuid())
+    .bind(run.as_uuid())
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some(env) = rows.first().map(|r| r.3.clone()) else {
+        return Ok(Vec::new());
+    };
+    let map = match env.parse::<domain::enums::Environment>() {
+        Ok(env) => crate::connections::alpaca_symbol_map(tx, account, env)
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+    let bare = |i: &str| i.rsplit(':').next().unwrap_or(i).to_owned();
+    let venue = |i: &str| match &map {
+        Some(map) => crate::reconcile::venue_symbol(map, i),
+        None => bare(i),
+    };
+    let wanted = venue(instrument);
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, other, _)| venue(other) == wanted)
+        .map(|(intent, state, _, _)| (intent, state))
+        .collect())
+}
+
+/// m5: the entry of another run was cancelled so that `seller` can sell on the same venue symbol.
+/// The reason is written to the trace of the run that owns the cancelled entry, once per order
+/// (the cancel itself is queued again on every pass until the order is gone). No tape row.
+///
+/// The note never costs the seller its pass: it is written under a savepoint, and a run that
+/// cannot be read or a trace that cannot be written is logged and skipped. The cancel stays.
+async fn note_cancelled_for_sell(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    intent: Uuid,
+    seller: RunId,
+    instrument: &str,
+) -> Result<(), StorageError> {
+    use sqlx::Acquire;
+    let mut savepoint = tx.begin().await?;
+    match cancelled_for_sell(&mut savepoint, tenant, intent, seller, instrument).await {
+        Ok(()) => savepoint.commit().await?,
+        Err(e) => {
+            savepoint.rollback().await?;
+            tracing::warn!(%intent, %seller, error = %e,
+                "another run's entry was cancelled for a sell; the reason could not be traced");
+        }
+    }
+    Ok(())
+}
+
+async fn cancelled_for_sell(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    intent: Uuid,
+    seller: RunId,
+    instrument: &str,
+) -> Result<(), StorageError> {
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT run_id FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND intent_id = $1",
+    )
+    .bind(intent)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let other = load_run(tx, RunId::from_uuid(owner)).await?;
+    emit(
+        tx,
+        tenant,
+        &other,
+        Fact {
+            producer: "account.supervisor",
+            key: format!("entry.cancelled_for_sell:{intent}"),
+            event_type: EventType::OrderCancelRequested,
+            at: other.now(),
+            decision: None,
+            summary: format!(
+                "The entry was cancelled: another run of this account is selling {instrument} \
+                 on the same venue symbol, and the venue refuses that sell while a buy works."
+            ),
+            payload: json!({ "intent_id": intent, "reason": "other_run_sell",
+                             "selling_run_id": seller, "selling_instrument_id": instrument }),
+            display: None,
+        },
+    )
+    .await
 }
 
 fn is_exit(kind: &str) -> bool {
     matches!(kind, "exit" | "flatten")
 }
 
-fn pending_exit(live: &[Live]) -> i64 {
+pub(crate) fn pending_exit(live: &[Live]) -> i64 {
     live.iter()
         .filter(|o| is_exit(&o.kind))
         .map(|o| o.leaves)
@@ -460,7 +604,7 @@ async fn stop_time_in_force(tx: &mut Tx<'_>, run: &RunRef) -> Result<&'static st
 }
 
 /// A new sell order that reduces the position opened by the run's entry.
-async fn insert_reducing(
+pub(crate) async fn insert_reducing(
     tx: &mut Tx<'_>,
     run: &RunRef,
     kind: &str,
@@ -546,17 +690,90 @@ async fn protective_order(
     }))
 }
 
+/// SQL: the attempt `a` (of a stop `i`) was a `wash_trade` refusal that this run's own entry buy
+/// caused: the entry was working when the attempt started, or ended only after it. A refusal
+/// caused by anything else (another run's entry, a foreign order) is a refusal like any other.
+///
+/// M2: real venues only (`i.gateway <> 'simulator'`). The test compares wall-clock stamps of the
+/// database, so on the simulator it is never true and a refusal counts as it always did.
+const OWN_ENTRY_WASH: &str = "(i.gateway <> 'simulator'
+            AND COALESCE(a.native_status, '') LIKE '%wash_trade%'
+            AND EXISTS (SELECT 1 FROM desk.order_intent e
+                 WHERE e.tenant_id = i.tenant_id AND e.run_id = i.run_id AND e.kind = 'entry'
+                   AND e.created_at <= a.started_at
+                   AND (e.state IN ('submitting','acknowledged','partially_filled','cancel_pending',
+                                    'replace_pending','submission_unknown')
+                        OR e.updated_at >= a.started_at)))";
+
 /// Business rejections only: a command refused locally (`local:`) or by a transient venue error
-/// (`transient:`) does not use up the retry.
+/// (`transient:`) does not use up the retry, and neither does a `wash_trade` refusal that the
+/// run's own entry buy caused (the venue refuses a stop while that entry is still working: not a
+/// verdict on the stop). A `wash_trade` refusal with any other cause counts. On a real venue only
+/// refusals since the latest buy fill count: new shares earn a new budget, so protection is
+/// never disabled for good for shares that are still held.
+///
+/// M2: that window compares `dispatch_attempt.started_at` with `execution.received_at`, both
+/// wall-clock stamps of the database (also for simulator fills), so it applies to real venues
+/// only. On the simulator every business refusal of the run counts, as before: a pure count of
+/// stored rows, the same in every replay.
 async fn protection_rejections(tx: &mut Tx<'_>, run: RunId) -> Result<i64, StorageError> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(&format!(
         "SELECT count(*) FROM desk.dispatch_attempt a
            JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
           WHERE i.tenant_id = desk.current_tenant() AND i.run_id = $1 AND i.kind = 'protective'
             AND a.event_type IN ('protective.ready','replace.requested') AND a.outcome = 'rejected'
             AND COALESCE(a.native_status, '') NOT LIKE 'local:%'
-            AND COALESCE(a.native_status, '') NOT LIKE 'transient:%'",
-    )
+            AND COALESCE(a.native_status, '') NOT LIKE 'transient:%'
+            AND NOT {OWN_ENTRY_WASH}
+            AND (i.gateway = 'simulator'
+                 OR a.started_at > COALESCE((SELECT max(x.received_at) FROM desk.execution x
+                      JOIN desk.order_intent b
+                        USING (tenant_id, account_id, environment, intent_id)
+                     WHERE b.tenant_id = i.tenant_id AND b.run_id = i.run_id AND x.side = 'buy'),
+                     '-infinity'::timestamptz))"
+    ))
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The venue refused a stop of this run as a wash trade that its own entry caused and the entry
+/// buy is still working: the stop is placed again as soon as the entry is filled, cancelled or
+/// expired.
+async fn wash_trade_pending(tx: &mut Tx<'_>, run: RunId) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM desk.dispatch_attempt a
+                  JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
+                 WHERE i.tenant_id = desk.current_tenant() AND i.run_id = $1
+                   AND i.kind = 'protective' AND a.outcome = 'rejected' AND {OWN_ENTRY_WASH})
+            AND EXISTS (SELECT 1 FROM desk.order_intent e
+                 WHERE e.tenant_id = desk.current_tenant() AND e.run_id = $1 AND e.kind = 'entry'
+                   AND e.state IN ('submitting','acknowledged','partially_filled','cancel_pending',
+                                   'replace_pending','submission_unknown')
+                   AND lower(COALESCE(e.native_status, '')) NOT IN
+                       ('canceled','cancelled','expired','rejected','done_for_day'))"
+    ))
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// A `wash_trade` refusal of another cause (not this run's own entry) was recorded in the current
+/// wall-clock minute: no further protective order is placed until the next one, so that a foreign
+/// order that keeps the venue refusing does not spend the request budget that exits and cancels
+/// share. The minute is the database's, the same clock the attempt was stamped with. Real venues
+/// only (M2): the simulator never waits on the wall clock.
+async fn wash_refused_this_minute(tx: &mut Tx<'_>, run: RunId) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM desk.dispatch_attempt a
+                  JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
+                 WHERE i.tenant_id = desk.current_tenant() AND i.run_id = $1
+                   AND i.kind = 'protective' AND a.outcome = 'rejected'
+                   AND i.gateway <> 'simulator'
+                   AND COALESCE(a.native_status, '') LIKE '%wash_trade%'
+                   AND NOT {OWN_ENTRY_WASH}
+                   AND a.started_at >= date_trunc('minute', clock_timestamp()))"
+    ))
     .bind(run.as_uuid())
     .fetch_one(&mut **tx)
     .await?)
@@ -576,7 +793,11 @@ fn is_adjustable(state: &str) -> bool {
 /// in place; a working one that is too large is canceled, as is any order with nothing left to
 /// sell. An order with a command in flight cannot be changed: its quantity counts as taken.
 /// `live` is updated to match. Returns the number of orders changed.
-async fn clamp_exits(tx: &mut Tx<'_>, held: i64, live: &mut [Live]) -> Result<usize, StorageError> {
+pub(crate) async fn clamp_exits(
+    tx: &mut Tx<'_>,
+    held: i64,
+    live: &mut [Live],
+) -> Result<usize, StorageError> {
     let taken: i64 = live
         .iter()
         .filter(|o| is_exit(&o.kind) && !is_adjustable(&o.state))
@@ -685,7 +906,7 @@ async fn replan_flatten(
 /// Moves the live stop towards `held - pending_exit` shares, or towards `venue_target` when the
 /// venue comparison has confirmed that the venue holds fewer shares than the books (V-3: a stop
 /// working more shares than the venue holds would open a short or be rejected when it triggers).
-async fn protect(
+pub(crate) async fn protect(
     tx: &mut Tx<'_>,
     run: &RunRef,
     trigger: Decimal,
@@ -717,6 +938,20 @@ async fn protect(
         };
     };
     let mut command = command;
+    if command != ProtectionCommand::Cancel && wash_trade_pending(tx, run.run).await? {
+        return Ok(0);
+    }
+    // A smaller stop frees shares for an exit and is never held back by the minute limit.
+    let shrinks = matches!(
+        (&command, stop),
+        (ProtectionCommand::Replace { qty }, Some(s)) if *qty < s.leaves
+    );
+    if command != ProtectionCommand::Cancel
+        && !shrinks
+        && wash_refused_this_minute(tx, run.run).await?
+    {
+        return Ok(0);
+    }
     if command != ProtectionCommand::Cancel
         && protection_rejections(tx, run.run).await? >= MAX_PROTECTION_REJECTIONS
     {
@@ -913,7 +1148,7 @@ pub fn market_flatten_bar(last_bar: u32) -> u32 {
 /// The start of the wall-clock minute of `now`: the dedupe key of a Market run's exit orders, so
 /// that a refused exit is tried again in the next minute, also after the close when the run's bar
 /// no longer moves (R2-11).
-fn minute_of(now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn minute_of(now: DateTime<Utc>) -> DateTime<Utc> {
     let secs = now.timestamp();
     DateTime::from_timestamp(secs - secs.rem_euclid(60), 0).unwrap_or(now)
 }
@@ -927,6 +1162,7 @@ async fn market_exit(
     r: &RunRef,
     policy: &ExitPolicy,
     state: execution::ExitState,
+    scale_out_again: bool,
     closed_bar: u32,
     now: DateTime<Utc>,
     open: i64,
@@ -965,13 +1201,158 @@ async fn market_exit(
         }
     }
     Ok(match close {
-        Some(close) => exit_rule(policy, state, closed_bar, close, open)
+        Some(close) => exit_rule(policy, state, scale_out_again, closed_bar, close, open)
             .map(|(rule, qty, at)| (rule, qty, at, Some(close))),
         None if closed_bar >= policy.time_stop_bar => {
             Some((Rule::TimeStop, open, Decimal::ZERO, None))
         }
         None => None,
     })
+}
+
+/// Whether the approved proposal's strategy version declares `relative_exit.chandelier`.
+async fn has_chandelier(tx: &mut Tx<'_>, proposal: &Value) -> Result<bool, StorageError> {
+    let Some(version) = proposal["strategy_version"].as_str() else {
+        return Ok(false);
+    };
+    let found: Option<bool> = sqlx::query_scalar(
+        "SELECT jsonb_typeof(manifest->'relative_exit'->'chandelier') = 'object'
+           FROM desk.strategy_version WHERE strategy_version_id = $1",
+    )
+    .bind(version)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    Ok(found.unwrap_or(false))
+}
+
+/// The ATR chandelier trail of a held Market position (`relative_exit.chandelier` of the run's
+/// approved strategy version): the pinned trailing level raised to
+/// `strategy::signals::exits::chandelier_level` at the close of `closed_bar` (highest close since
+/// the first entry fill less `atr_mult` ATRs over the session's stored bars, floored to the tick)
+/// and stored on the episode. It is never lowered (`ratchet_trailing`); the trailing exit rule
+/// then sells on the first close at or below it. A version without a chandelier, a position with
+/// no entry fill yet, or a level not above the one in force leaves `policy` as it is. Pure
+/// arithmetic on stored bars: the same bars give the same level on every pass. A later entry
+/// fill's re-resolution carries the raised level over (`market_exit_policy`), and each raise is
+/// traced (`protection.updated`, payload kind `trail_raised`). After a rally the raised trail may
+/// sit above the scale-out or Target 2 trigger in the pinned episode policy: that is intended (the
+/// stop < trail < scale-out < Target 2 ordering is checked on proposals and manifests, not on the
+/// pinned episode), and `next_exit` still never sells more than `held - pending`.
+async fn ratchet_chandelier(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    r: &RunRef,
+    episode: Uuid,
+    mut policy: ExitPolicy,
+    closed_bar: u32,
+) -> Result<ExitPolicy, StorageError> {
+    let Some((symbol, connection)) = &r.market else {
+        return Ok(policy);
+    };
+    let chandelier: Option<Value> = sqlx::query_scalar(
+        "SELECT v.manifest->'relative_exit'->'chandelier' FROM desk.decision d
+           JOIN desk.strategy_version v ON v.strategy_version_id = d.proposal->>'strategy_version'
+          WHERE d.tenant_id = desk.current_tenant() AND d.run_id = $1
+            AND d.status IN ('approved','auto_authorized')
+          ORDER BY d.created_at DESC LIMIT 1",
+    )
+    .bind(r.run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    let Some(ch) = chandelier
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<execution::RelativeChandelier>(v).ok())
+    else {
+        return Ok(policy);
+    };
+    let Ok(period) = usize::try_from(ch.atr_period) else {
+        return Ok(policy);
+    };
+    let first: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT min(e.venue_time) FROM desk.execution e
+           JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
+          WHERE e.tenant_id = desk.current_tenant() AND i.run_id = $1 AND i.kind = 'entry'
+            AND e.status = 'active'",
+    )
+    .bind(r.run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    let Some(first) = first else {
+        return Ok(policy);
+    };
+    let stored = crate::market_data::bars_between(
+        tx,
+        domain::ids::ConnectionId::from_uuid(*connection),
+        symbol,
+        r.session_start,
+        bar_time(r.session_start, closed_bar),
+    )
+    .await?;
+    // Session minutes only (aligned, from the open, up to the bar just closed), oldest first.
+    let mut bars: Vec<market::Bar> = stored
+        .iter()
+        .filter_map(|b| {
+            let secs = (b.start - r.session_start).num_seconds();
+            let bar = u32::try_from(secs / 60).ok().filter(|_| secs % 60 == 0)?;
+            (bar <= closed_bar).then(|| market::Bar {
+                bar,
+                start: b.start,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: rust_decimal::prelude::ToPrimitive::to_i64(&b.volume).unwrap_or(0),
+            })
+        })
+        .collect();
+    bars.sort_by_key(|b| b.bar);
+    bars.dedup_by_key(|b| b.bar);
+    let level = strategy::signals::exits::chandelier_level(
+        &bars,
+        r.bar_of(first),
+        period,
+        ch.atr_mult,
+        crate::market_proposal::tick(),
+    );
+    let current = policy.trailing_exit.trigger_close_lte;
+    let raised = strategy::signals::exits::ratchet_trailing(current, level);
+    if raised > current {
+        policy.trailing_exit.trigger_close_lte = raised;
+        sqlx::query(
+            "UPDATE desk.position_episode SET exit_policy = $3
+              WHERE tenant_id = $1 AND episode_id = $2",
+        )
+        .bind(tenant.as_uuid())
+        .bind(episode)
+        .bind(serde_json::to_value(&policy).map_err(|e| StorageError::Conflict(e.to_string()))?)
+        .execute(&mut **tx)
+        .await?;
+        emit(
+            tx,
+            tenant,
+            r,
+            Fact {
+                producer: "account.supervisor",
+                key: format!("trail.raised:{}:{}", r.run, fmt2(raised)),
+                event_type: EventType::ProtectionUpdated,
+                at: bar_time(r.session_start, closed_bar + 1),
+                decision: None,
+                summary: format!(
+                    "Chandelier trail raised from {} to {} at the close of bar {closed_bar}.",
+                    fmt2(current),
+                    fmt2(raised)
+                ),
+                payload: json!({ "kind": "trail_raised", "rule": "chandelier",
+                                 "from": fmt2(current), "to": fmt2(raised),
+                                 "atr_period": ch.atr_period, "atr_mult": ch.atr_mult.to_string() }),
+                display: None,
+            },
+        )
+        .await?;
+    }
+    Ok(policy)
 }
 
 /// The average entry price of the run's bought shares when the run's decision carries a plan
@@ -1070,15 +1451,53 @@ async fn expire_market_entries(
 /// The exit the pinned policy demands at this bar close, as (rule, quantity, trigger): the pure
 /// `execution::next_exit` (one rule per close, fixed precedence; Target 2 waits for the scale-out
 /// fill).
+///
+/// R-A 1: with `scale_out_again` (an earlier scale-out order ended with nothing sold and may be
+/// tried again, [`scale_out_due_again`]) the scale-out is offered once more when its level holds
+/// at this close, and only when no other rule fires. Every rule is first judged exactly as before,
+/// with the scale-out counted as submitted (A §5.2), so a refused scale-out never holds back or
+/// displaces Target 2, the trailing exit or the time stop, which sell everything held.
 fn exit_rule(
     policy: &ExitPolicy,
     state: execution::ExitState,
+    scale_out_again: bool,
     bar: u32,
     close: Decimal,
     open: i64,
 ) -> Option<(Rule, i64, Decimal)> {
+    let rearmed = execution::ExitState::default();
     execution::next_exit(policy, state, bar, close, open)
+        .or_else(|| {
+            scale_out_again
+                .then(|| execution::next_exit(policy, rearmed, bar, close, open))
+                .flatten()
+                .filter(|(rule, _, _)| matches!(rule, execution::ExitRule::ScaleOut))
+        })
         .map(|(rule, qty, at)| (Rule::from_exit(rule), qty, at))
+}
+
+/// R-A 1: the scale-out of the run is due again. Every scale-out exit order so far (an `exit`
+/// intent whose `exit.triggered` trace event names rule `scale_out`, as in [`scale_out_working`])
+/// ended rejected, cancelled or expired with nothing filled, and fewer than
+/// [`MAX_SCALE_OUT_ATTEMPTS`] were tried. A scale-out that sold anything, one that is still live
+/// and a position whose flag is set without any such order are all done, as before.
+async fn scale_out_due_again(tx: &mut Tx<'_>, run: RunId) -> Result<bool, StorageError> {
+    let (tried, unsold): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),
+                count(*) FILTER (WHERE i.state IN ('rejected','canceled','expired')
+                                   AND i.filled_qty = 0)
+           FROM desk.order_intent i
+          WHERE i.tenant_id = desk.current_tenant() AND i.run_id = $1 AND i.kind = 'exit'
+            AND EXISTS (SELECT 1 FROM desk.trace_event t
+                 WHERE t.tenant_id = i.tenant_id AND t.run_id = i.run_id
+                   AND t.event_type = 'exit.triggered'
+                   AND t.payload->>'rule' = 'scale_out'
+                   AND t.payload->>'intent_id' = i.intent_id::text)",
+    )
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(tried > 0 && tried == unsold && tried < MAX_SCALE_OUT_ATTEMPTS)
 }
 
 /// A scale-out exit order of the run is still live (A §5.2): an `exit` intent not in a final
@@ -1104,6 +1523,11 @@ async fn scale_out_working(tx: &mut Tx<'_>, run: RunId) -> Result<bool, StorageE
 /// The position supervisor (role 7 lane; deterministic). With `close_of = Some(bar)` the exit rules
 /// are evaluated against that bar close; protection is always brought towards the target.
 /// Returns the number of new commands queued.
+///
+/// m7: simulator runs only. A run whose orders go to a real venue needs the caller's wall clock
+/// ([`supervise_wall`], [`supervise_at`], [`supervise_fenced_at`], [`supervise_market_fenced`])
+/// and is refused here
+/// with a conflict: storage never reads the wall clock itself.
 pub async fn supervise(
     pool: &PgPool,
     tenant: TenantId,
@@ -1111,7 +1535,7 @@ pub async fn supervise(
     close_of: Option<u32>,
 ) -> Result<usize, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
-        async move { supervise_tx(tx, tenant, run, close_of, None, None).await }.boxed()
+        async move { supervise_tx(tx, tenant, run, close_of, None, None, None).await }.boxed()
     })
     .await
 }
@@ -1127,7 +1551,8 @@ pub async fn supervise_at(
     now: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
-        async move { supervise_tx(tx, tenant, run, close_of, None, Some(now)).await }.boxed()
+        async move { supervise_tx(tx, tenant, run, close_of, None, Some(now), Some(now)).await }
+            .boxed()
     })
     .await
 }
@@ -1142,12 +1567,33 @@ pub async fn supervise_market_fenced(
     now: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
-        async move { supervise_tx(tx, tenant, run, close_of, Some(epoch), Some(now)).await }.boxed()
+        async move {
+            supervise_tx(tx, tenant, run, close_of, Some(epoch), Some(now), Some(now)).await
+        }
+        .boxed()
+    })
+    .await
+}
+
+/// [`supervise`] of a run whose orders may go to a real venue, with the caller's wall clock
+/// `wall` (m7): how long shares have been uncovered is measured against it. Exit rules still
+/// follow the run's own clock; nothing else of [`supervise_at`] applies. For a simulator run
+/// `wall` is ignored. Unfenced: [`supervise_fenced_at`] is the account writer's.
+pub async fn supervise_wall(
+    pool: &PgPool,
+    tenant: TenantId,
+    run: RunId,
+    close_of: Option<u32>,
+    wall: DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move { supervise_tx(tx, tenant, run, close_of, None, None, Some(wall)).await }.boxed()
     })
     .await
 }
 
 /// [`supervise`] for the account writer: `Fenced`, with nothing queued, once `epoch` is stale.
+/// Simulator runs only (m7), like [`supervise`]: a real-venue run takes [`supervise_fenced_at`].
 pub async fn supervise_fenced(
     pool: &PgPool,
     tenant: TenantId,
@@ -1156,7 +1602,27 @@ pub async fn supervise_fenced(
     epoch: i64,
 ) -> Result<usize, StorageError> {
     tx::with_retry(pool, tenant, move |tx| {
-        async move { supervise_tx(tx, tenant, run, close_of, Some(epoch), None).await }.boxed()
+        async move { supervise_tx(tx, tenant, run, close_of, Some(epoch), None, None).await }
+            .boxed()
+    })
+    .await
+}
+
+/// [`supervise_fenced`] of a fixture run whose orders go to a real venue (Alpaca paper), with the
+/// worker's wall clock `wall`: the venue stamps fills in wall time, so how long shares have been
+/// uncovered is measured against it, never against the run's simulated clock. Exit rules still
+/// follow the run's own clock. For a simulator run `wall` is ignored.
+pub async fn supervise_fenced_at(
+    pool: &PgPool,
+    tenant: TenantId,
+    run: RunId,
+    close_of: Option<u32>,
+    epoch: i64,
+    wall: DateTime<Utc>,
+) -> Result<usize, StorageError> {
+    tx::with_retry(pool, tenant, move |tx| {
+        async move { supervise_tx(tx, tenant, run, close_of, Some(epoch), None, Some(wall)).await }
+            .boxed()
     })
     .await
 }
@@ -1168,6 +1634,7 @@ async fn supervise_tx(
     close_of: Option<u32>,
     epoch: Option<i64>,
     now: Option<DateTime<Utc>>,
+    wall: Option<DateTime<Utc>>,
 ) -> Result<usize, StorageError> {
     let r = load_run(tx, run).await?;
     // Same lock order as dispatch and booking: account first.
@@ -1190,6 +1657,24 @@ async fn supervise_tx(
     if let Some(now) = market_now {
         held_after_close(tx, tenant, &r, &episode, now).await?;
     }
+    // On a real venue fills carry the venue's wall time: coverage is aged against the wall clock
+    // the caller passes in (a Market run's clock already is). m7: it is required there; storage
+    // never reads the wall clock itself. A simulator run is aged on its own clock.
+    let real = run_gateway(tx, run)
+        .await?
+        .is_some_and(|g| g != "simulator");
+    let clock = match (real, wall.or(market_now)) {
+        (true, Some(wall)) => wall,
+        (true, None) => {
+            return Err(StorageError::Conflict(
+                "A run on a real venue is supervised with the caller's wall clock \
+                 (supervise_wall, supervise_at, supervise_fenced_at or supervise_market_fenced)."
+                    .into(),
+            ))
+        }
+        (false, _) => market_now.unwrap_or_else(|| r.now()),
+    };
+    let uncovered_secs = watch_coverage(tx, tenant, &r, clock, real).await?;
     if episode.held > 0 {
         invalidations(tx, tenant, &r, &episode.instrument).await?;
         review_due(tx, tenant, &r, &episode).await?;
@@ -1227,8 +1712,12 @@ async fn supervise_tx(
         scale_out_submitted: episode.scale_out_done,
         scale_out_working: scale_out_working(tx, run).await?,
     };
+    // R-A 1: a scale-out that ended with nothing sold is due again (a bounded number of times).
+    let again = state.scale_out_filled() && scale_out_due_again(tx, run).await?;
     if let (Some(bar), Some(now)) = (close_of.filter(|_| !episode.closed), market_now) {
-        exit = market_exit(tx, &r, &policy, state, bar, now, episode.held - pending)
+        let open = episode.held - pending;
+        let policy = ratchet_chandelier(tx, tenant, &r, episode.id, policy.clone(), bar).await?;
+        exit = market_exit(tx, &r, &policy, state, again, bar, now, open)
             .await?
             .map(|(rule, qty, at, close)| (bar, rule, qty, at, close));
     } else if let Some(bar) = close_of.filter(|_| !episode.closed) {
@@ -1243,18 +1732,67 @@ async fn supervise_tx(
                 .map(|row| row.4)
         };
         if let Some(close) = close {
-            exit = exit_rule(&policy, state, bar, close, episode.held - pending)
+            exit = exit_rule(&policy, state, again, bar, close, episode.held - pending)
                 .map(|(rule, qty, at)| (bar, rule, qty, at, Some(close)));
         }
     }
     if let Some((_, _, qty, _, _)) = exit {
         pending += qty;
-        // Nothing may keep buying while the position is being sold.
+    }
+    // Nothing may keep buying while the position is being sold. On a real venue a sell that is
+    // already queued waits behind the working entry (a venue refuses it as a wash trade), so the
+    // entry's cancel is queued again on every pass until the entry is gone: a refused cancel
+    // never strands the sell. A part-filled entry whose shares have stayed without a venue stop
+    // beyond `STALE_PROTECTION_SECS` is cut short for the same reason: the stop cannot rest
+    // while the entry works, so the remainder is cancelled and the stop rests for the shares held.
+    let sell_waiting = real && live.iter().any(|o| is_exit(&o.kind) && is_unsent(&o.state));
+    let stale_partial = real && uncovered_secs.is_some_and(|s| s > STALE_PROTECTION_SECS);
+    if exit.is_some() || sell_waiting || stale_partial {
+        let all = exit.is_some() || sell_waiting;
         for o in live.iter().filter(|o| {
-            o.kind == "entry" && matches!(o.state.as_str(), "acknowledged" | "partially_filled")
+            o.kind == "entry"
+                && (matches!(o.state.as_str(), "acknowledged" | "partially_filled")
+                    && (all || o.state == "partially_filled"))
         }) {
             cancel_order(tx, o.intent).await?;
             commands += 1;
+        }
+        // On a real venue an entry with a replace in flight holds the sell back just the same
+        // (`dispatch::entry_working`), and a cancel is valid for it: the cancel is queued and
+        // `claim_next` moves the order to `cancel_pending` when it sends it. (No entry is
+        // replaced today; the state is covered because the wash-refusal test counts it.) An
+        // entry of unknown fate (`submission_unknown`) is deliberately not cancelled here: a
+        // blind cancel would hide its fate (`claim_next` refuses one before a lookup). Its lookup
+        // resolves it and the loop above cancels it on the next pass; the one cancel of an entry
+        // the venue never showed is `dispatch::unknown_entry_cancel_due`.
+        if real {
+            for o in live
+                .iter()
+                .filter(|o| o.kind == "entry" && o.state == "replace_pending")
+            {
+                queue(tx, o.intent, "cancel.requested").await?;
+                commands += 1;
+            }
+        }
+    }
+    // R-A 1: a real venue refuses a sell just the same while another run's buy works on the
+    // symbol, so dispatch holds the sell back (`sell_frozen`). Selling comes first here too: that
+    // buy is cancelled when an exit is due or waits, or when a stop of this run has waited while
+    // shares stayed without a venue stop beyond `STALE_PROTECTION_SECS`.
+    if real {
+        let stop_waiting = live.iter().any(|o| {
+            o.kind == "protective" && (is_unsent(&o.state) || o.state == "replace_pending")
+        });
+        if exit.is_some() || sell_waiting || (stale_partial && stop_waiting) {
+            for (intent, state) in
+                other_working_buys(tx, r.account, run, &episode.instrument).await?
+            {
+                if matches!(state.as_str(), "acknowledged" | "partially_filled") {
+                    cancel_order(tx, intent).await?;
+                    note_cancelled_for_sell(tx, tenant, intent, run, &episode.instrument).await?;
+                    commands += 1;
+                }
+            }
         }
     }
     // Protection is reduced first so that stop and exit can never sell the same shares.
@@ -1470,7 +2008,7 @@ pub(crate) async fn confirm_protection(
     let Some((confirmed, held)) = coverage else {
         return Ok(());
     };
-    if held > 0 && confirmed >= held {
+    if confirmed >= held {
         let reference = run.run.to_string();
         resolve_break(
             tx,
@@ -1499,7 +2037,8 @@ pub(crate) async fn confirm_protection(
     .await
 }
 
-/// The venue refused to protect an open position: page the owner and block new exposure.
+/// The venue refused to protect an open position: page the owner and block new exposure. A
+/// refusal that leaves the venue's stop covering every held share (a refused shrink) pages nothing.
 pub(crate) async fn uncovered(
     tx: &mut Tx<'_>,
     tenant: TenantId,
@@ -1513,6 +2052,27 @@ pub(crate) async fn uncovered(
     if episode.held == 0 {
         return Ok(());
     }
+    let confirmed: i64 = sqlx::query_scalar(
+        "SELECT confirmed_protective_qty FROM desk.position_episode
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    if confirmed >= episode.held {
+        return Ok(());
+    }
+    page_uncovered(tx, tenant, run, episode.held, key, reason).await
+}
+
+async fn page_uncovered(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    run: &RunRef,
+    held: i64,
+    key: String,
+    reason: &str,
+) -> Result<(), StorageError> {
     tracing::error!(page = "execution", run = %run.run, reason, "protective order rejected: position uncovered");
     // The uncovered-shares guard: a critical break blocks new entries; switched off, the break is
     // still recorded and shown, as a warning.
@@ -1529,7 +2089,7 @@ pub(crate) async fn uncovered(
         "uncovered_quantity",
         severity,
         &run.run.to_string(),
-        json!({ "run_id": run.run, "held_qty": episode.held, "reason": reason }),
+        json!({ "run_id": run.run, "held_qty": held, "reason": reason }),
     )
     .await?;
     emit(
@@ -1543,14 +2103,139 @@ pub(crate) async fn uncovered(
             at: run.now(),
             decision: None,
             summary: format!(
-                "The broker rejected protection; {} shares are not fully covered.",
-                episode.held
+                "The broker rejected protection; {held} shares are not fully covered."
             ),
-            payload: json!({ "held_qty": episode.held, "reason": reason }),
+            payload: json!({ "held_qty": held, "reason": reason }),
             display: None,
         },
     )
     .await
+}
+
+/// The gateway the run's orders go to (its first entry's), `None` before any order exists.
+pub(crate) async fn run_gateway(
+    tx: &mut Tx<'_>,
+    run: RunId,
+) -> Result<Option<String>, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT gateway FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND kind = 'entry'
+          ORDER BY created_at LIMIT 1",
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Protection that does not reach the venue raises no refusal to page on (the command was refused
+/// locally or by a transient error, `local:` / `transient:`). Once shares have stayed unconfirmed
+/// for [`STALE_PROTECTION_SECS`] (`clock` is the run's clock, or the wall clock for a real venue)
+/// after the latest buy, the critical break opens. On a real venue (`real`) it opens whether or
+/// not a refusal was recorded: shares held that no venue stop covers (a part-filled entry that
+/// still rests, a stop that waits behind it) are paged all the same, and the uncovered guard
+/// blocks new entries. On the simulator a refusal is still required. The break resolves when the
+/// shares are covered or the position is flat. Returns how many seconds the shares have been
+/// uncovered, if they are.
+///
+/// m3, real venues: the age runs from the EARLIEST buy fill that is not covered, not the latest:
+/// the newest fills are taken to be the uncovered ones (`held - confirmed` shares), so the age
+/// starts at the first fill after coverage was last complete and an entry that fills in a
+/// trickle cannot keep it under the threshold.
+///
+/// M2, simulator: the age runs from the latest buy fill on the run's own clock against the
+/// fill's simulated venue time, and any `local:` / `transient:` refusal of the run's stop counts,
+/// whenever it was recorded: no wall-clock stamp (`received_at`, `started_at`) is compared, so
+/// the outcome is a function of stored rows and simulated time only.
+async fn watch_coverage(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    run: &RunRef,
+    clock: DateTime<Utc>,
+    real: bool,
+) -> Result<Option<i64>, StorageError> {
+    let Some((confirmed, held)) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT confirmed_protective_qty, held_qty FROM desk.position_episode
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if held == 0 || confirmed >= held {
+        resolve_break(
+            tx,
+            run.account,
+            "uncovered_quantity",
+            &run.run.to_string(),
+            if held == 0 {
+                "the position is flat"
+            } else {
+                "protection covers the position"
+            },
+        )
+        .await?;
+        return Ok(None);
+    }
+    let (since, bought): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = if real {
+        sqlx::query_as(
+            "SELECT min(s.venue_time), min(s.received_at) FROM (
+               SELECT x.venue_time, x.received_at,
+                      COALESCE(SUM(x.quantity) OVER (
+                        ORDER BY x.venue_time DESC, x.received_at DESC, x.broker_execution_id DESC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS later
+                 FROM desk.execution x
+                 JOIN desk.order_intent b USING (tenant_id, account_id, environment, intent_id)
+                WHERE b.tenant_id = desk.current_tenant() AND b.run_id = $1
+                  AND x.side = 'buy' AND x.status = 'active') s
+              WHERE s.later < $2",
+        )
+        .bind(run.run.as_uuid())
+        .bind(held - confirmed)
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT max(x.venue_time) FROM desk.execution x
+               JOIN desk.order_intent b USING (tenant_id, account_id, environment, intent_id)
+              WHERE b.tenant_id = desk.current_tenant() AND b.run_id = $1
+                AND x.side = 'buy' AND x.status = 'active'",
+        )
+        .bind(run.run.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        (latest, None)
+    };
+    let Some(since) = since else {
+        return Ok(None);
+    };
+    let refused: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.dispatch_attempt a
+                  JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
+                 WHERE i.tenant_id = desk.current_tenant() AND i.run_id = $1
+                   AND i.kind = 'protective' AND a.outcome = 'rejected'
+                   AND (COALESCE(a.native_status, '') LIKE 'local:%'
+                        OR COALESCE(a.native_status, '') LIKE 'transient:%')
+                   AND a.started_at >= COALESCE($2, '-infinity'::timestamptz))",
+    )
+    .bind(run.run.as_uuid())
+    .bind(bought)
+    .fetch_one(&mut **tx)
+    .await?;
+    let age = (clock - since).num_seconds();
+    if (refused || real) && age > STALE_PROTECTION_SECS {
+        page_uncovered(
+            tx,
+            tenant,
+            run,
+            held,
+            format!("uncovered:stale:{}", run.run),
+            "protective order not confirmed at the venue",
+        )
+        .await?;
+    }
+    Ok(Some(age))
 }
 
 /// An execution booked against an order of `run`.
@@ -1641,6 +2326,15 @@ async fn market_exit_policy(
         Some(p) => resolve_market_exit(tx, run, p).await?,
         None => Err("no approved decision".to_string()),
     };
+    // A raised chandelier trail (`ratchet_chandelier`) is carried over a re-resolution: the
+    // fill-relative level a later entry fill resolves to never lowers it. Only versions with a
+    // chandelier; every other version re-resolves its trail exactly as before.
+    let carried_trail = match (previous.is_some(), earlier.as_ref(), &proposal) {
+        (true, Some(e), Some(p)) if has_chandelier(tx, p).await? => {
+            Some(e.trailing_exit.trigger_close_lte)
+        }
+        _ => None,
+    };
     let policy = match (resolved, earlier) {
         (Ok((mut policy, anchor)), Some(earlier)) => {
             let stop = policy
@@ -1671,6 +2365,9 @@ async fn market_exit_policy(
         (Err(reason), None) => return Err(bad(reason)),
     };
     let mut policy = policy;
+    if let Some(trail) = carried_trail {
+        policy.trailing_exit.trigger_close_lte = policy.trailing_exit.trigger_close_lte.max(trail);
+    }
     // Ennead_8: the person's amended stop is applied explicitly. The venue stop is the amended
     // stop, or tighter only when the fills' resolution is tighter; it is never looser. A first
     // fill at or below it is not given a looser stop: the supervisor exits it at once
@@ -1843,6 +2540,19 @@ pub(crate) async fn on_fill(
     if let Some(status) = status {
         set_status(tx, run.run, status).await?;
     }
+    if buy && held > 0 {
+        // A late buy fill on a run that already ended: the shares are real, so the run is
+        // supervised again (the status above is no longer terminal; the clock steps once more and
+        // the supervisor places protection). Only ever reopens a run that holds shares.
+        sqlx::query(
+            "UPDATE desk.run_clock SET terminal = false, updated_at = now()
+              WHERE tenant_id = $1 AND run_id = $2 AND terminal",
+        )
+        .bind(tenant.as_uuid())
+        .bind(run.run.as_uuid())
+        .execute(&mut **tx)
+        .await?;
+    }
     let template = match (buy, buy && f.order_leaves > 0, !buy && held > 0) {
         (true, true, _) => "fill.partial",
         (true, false, _) => "fill.entry_complete",
@@ -1883,6 +2593,24 @@ pub(crate) async fn on_fill(
     )
     .await?;
     refresh_desired(tx, run.run).await?;
+    if buy {
+        // A stop still waiting to be sent (it waits while the entry works) carries every share
+        // held when it leaves, never the smaller quantity it was queued with: the booking that
+        // completes the entry resizes it in the same transaction. A simulator stop is resized
+        // by the supervisor as before.
+        sqlx::query(
+            "UPDATE desk.order_intent p SET quantity = e.desired_protective_qty,
+                    leaves_qty = e.desired_protective_qty, updated_at = now()
+               FROM desk.position_episode e
+              WHERE p.tenant_id = desk.current_tenant() AND p.run_id = $1 AND p.kind = 'protective'
+                AND p.state = 'ready' AND p.gateway <> 'simulator' AND p.filled_qty = 0
+                AND e.tenant_id = p.tenant_id AND e.run_id = p.run_id
+                AND e.desired_protective_qty > p.quantity",
+        )
+        .bind(run.run.as_uuid())
+        .execute(&mut **tx)
+        .await?;
+    }
     if !buy && held == 0 {
         close_if_flat(tx, tenant, run.run, f.at).await?;
     }
@@ -2004,6 +2732,17 @@ pub(crate) async fn close_if_flat(
     let Some(episode) = load_episode(tx, run_id).await? else {
         return Ok(());
     };
+    if episode.held == 0 {
+        // Nothing is left to protect: the uncovered-shares page is over.
+        resolve_break(
+            tx,
+            run.account,
+            "uncovered_quantity",
+            &run_id.to_string(),
+            "the position is flat",
+        )
+        .await?;
+    }
     if episode.closed {
         return Ok(());
     }

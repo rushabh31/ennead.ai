@@ -61,7 +61,8 @@ ROLE_BRIEFS = {
     "plan, take profit early or exit; you can never add size or loosen the stop. Finish with a "
     "short status.",
     "outcome_reviewer": "You review the closed trade. Propose at most one lesson; the user decides "
-    "whether it is saved. Finish with a short review.",
+    "whether it is saved. Read the position with get_position, then write the short review with "
+    "write_review: it ends your task.",
 }
 
 
@@ -92,6 +93,7 @@ class TeamState(TypedDict, total=False):
     max_turns: int
     terminal: str | None
     terminal_message: str
+    review_ticket: str | None  # the outcome reviewer's written review (agent text: data only)
     challenged: bool  # the challenger has reviewed (any verdict, or none, which is an objection)
     last_tick: float  # clock at the last committed step; the start of any wait on a person
 
@@ -159,7 +161,11 @@ def watch(event: str, limits: Limits = Limits(), now: float | None = None) -> Te
 
 
 def review(event: str, limits: Limits = Limits(), now: float | None = None) -> TeamState:
-    return {**watch(event, limits, now), "frames": [frame("outcome_reviewer", event)]}
+    return {
+        **watch(event, limits, now),
+        "frames": [frame("outcome_reviewer", event)],
+        "review_ticket": None,
+    }
 
 
 def question_id(frame_id: str, call_id: str, step: int, payload: dict[str, Any]) -> str:
@@ -234,6 +240,7 @@ def build_team(
         ]
         top["turns"] += 1
         top["pending"] = calls
+        paid = max(turn.cost, Decimal(0))  # a negative cost is an error; it never grows the budget
         extra: dict[str, Any] = {}
         if not calls:
             if len(frames) > 1:  # a specialist answering in text has finished
@@ -248,8 +255,8 @@ def build_team(
             **extra,
             "frames": frames,
             "steps": steps,
-            "spent": str(Decimal(state["spent"]) + turn.cost),
-            "spent_total": str(Decimal(state.get("spent_total", state["spent"])) + turn.cost),
+            "spent": str(Decimal(state["spent"]) + paid),
+            "spent_total": str(Decimal(state.get("spent_total", state["spent"])) + paid),
             "last_tick": clock(),
         }
 

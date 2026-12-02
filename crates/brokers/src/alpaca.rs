@@ -22,12 +22,24 @@
 //!   `Some` whenever the page returned anything.
 //! - Fee activities have their own history: the whole of it comes with the first page of a fill
 //!   listing (no cursor, or a time) and with `reconcile`.
-//! - Desk symbols are translated through `symbol_map` on the way out and back on the way in.
+//! - Desk symbols are translated through `symbol_map` on the way out. On the way back a report
+//!   keeps the desk symbol of the order's intent when this process sent the order (the client
+//!   order id is remembered); a venue symbol that a plain desk ticker was traded under in this
+//!   process is never renamed; any other mapped venue symbol is renamed to its desk symbol. A
+//!   map whose venue symbol is another entry's desk symbol, or shared, is refused. After a
+//!   restart a venue symbol the map also covers is ambiguous on the way back, so a position also
+//!   carries the venue's own symbol (`BrokerPosition::venue_symbol`, never renamed) and the
+//!   venue comparison goes forward from each desk instrument to it (R-A 2).
+//! - Observed on the real Alpaca paper run (2026-12-01): a sell stop on a symbol whose buy limit
+//!   is still working is refused with 403 "potential wash trade detected" (a business rejection,
+//!   code `wash_trade`); partial executions arrive one by one at their own prices.
+//! - A trade update's `price`/`qty` may be the order's cumulative average and quantity: the
+//!   execution's own are derived from the change in `filled_qty` and `filled_avg_price`.
 use crate::{
     capabilities_for, AccountSnapshot, BrokerAdapter, BrokerError, BrokerEvent,
     BrokerFeeCorrection, BrokerFill, BrokerOrder, BrokerPosition, CancelRequest, Capabilities,
     CapabilityQuery, CommandOutcome, FillPage, OrderLookup, OrderPreview, OrderRequest,
-    ReconcileSnapshot, ReplaceRequest, UnreadableFill,
+    ReconcileSnapshot, ReplaceRequest, SimOrderRole, UnreadableFill,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
@@ -50,6 +62,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
+
+/// The rejection code of an order Alpaca refused as a potential wash trade: a business
+/// rejection, never an expired session and never retried.
+pub const WASH_TRADE: &str = "wash_trade";
 
 const PAPER_HOST: &str = "paper-api.alpaca.markets";
 const LIVE_HOST: &str = "api.alpaca.markets";
@@ -272,6 +288,17 @@ impl AlpacaPaperAdapter {
                 "two desk symbols map to {shared:?}"
             )));
         }
+        // R-A 2: a venue symbol that is itself another entry's desk symbol is ambiguous (a
+        // report under it could be either instrument's).
+        if let Some((desk, venue)) = cfg
+            .symbol_map
+            .iter()
+            .find(|(desk, venue)| desk != venue && cfg.symbol_map.contains_key(venue.as_str()))
+        {
+            return Err(BrokerError::Scope(format!(
+                "{desk:?} maps to {venue:?}, which is also a desk symbol"
+            )));
+        }
         let mut headers = header::HeaderMap::new();
         for (name, value) in [
             ("apca-api-key-id", &cfg.key_id),
@@ -298,6 +325,10 @@ impl AlpacaPaperAdapter {
                 venue,
                 http,
                 roots: Mutex::new(HashMap::new()),
+                intents: Mutex::new(HashMap::new()),
+                plain: Mutex::new(HashSet::new()),
+                progress: Mutex::new(HashMap::new()),
+                no_shorting: Mutex::new(None),
             }),
         })
     }
@@ -368,6 +399,14 @@ struct Client {
     http: reqwest::Client,
     /// Venue order id -> original client order id.
     roots: Mutex<HashMap<String, String>>,
+    /// Original client order id -> the desk symbol this process sent the order for.
+    intents: Mutex<HashMap<String, String>>,
+    /// Venue symbols a plain desk ticker was traded under in this process: never renamed.
+    plain: Mutex<HashSet<String>>,
+    /// Venue order id -> (filled quantity, average fill price) after the last streamed fill.
+    progress: Mutex<HashMap<String, (i64, Decimal)>>,
+    /// `no_shorting` of the account configuration and when it was read (paper only).
+    no_shorting: Mutex<Option<(bool, std::time::Instant)>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -378,6 +417,8 @@ struct Order {
     qty: Option<String>,
     #[serde(default)]
     filled_qty: Option<String>,
+    #[serde(default)]
+    filled_avg_price: Option<String>,
     side: Option<String>,
     #[serde(default)]
     symbol: Option<String>,
@@ -427,6 +468,9 @@ struct FeeActivity {
     date: Option<NaiveDate>,
     #[serde(default)]
     symbol: Option<String>,
+    /// Not documented for non-trade activities; read when the venue sends it.
+    #[serde(default)]
+    transaction_time: Option<DateTime<Utc>>,
 }
 
 impl FeeActivity {
@@ -439,6 +483,7 @@ impl FeeActivity {
             correction_id: Some(self.id),
             symbol: self.symbol,
             canceled: self.status.as_deref() == Some("canceled"),
+            transaction_time: self.transaction_time,
         };
         if let (Some(stamped), Some(date)) = (correction.venue_date(), self.date) {
             if stamped != date {
@@ -451,6 +496,9 @@ impl FeeActivity {
         correction
     }
 }
+
+/// How long a `no_shorting: true` reading of the paper account is reused before it is read again.
+pub const NO_SHORTING_TTL: Duration = Duration::from_secs(60);
 
 /// What a read-only look at the account behind a key pair shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -626,15 +674,13 @@ impl Reply {
 /// account). Only a credential refusal expires the session; everything else is a rejection, so
 /// that a refused stop opens the uncovered path instead of being retried forever. The messages
 /// are from Alpaca's documentation and forums, checked against mocks only.
-fn forbidden(code: String, message: String) -> BrokerError {
+pub(crate) fn forbidden(code: String, message: String) -> BrokerError {
     let reason = message.to_ascii_lowercase();
     let reason = reason.trim();
-    let credential = code.starts_with("401")
-        || reason.contains("not authorized")
-        || reason.contains("unauthorized")
-        || reason.contains("api key")
-        || reason.contains("access key")
-        || (code == "403" && matches!(reason, "forbidden" | "forbidden."));
+    // R-A 8: only Alpaca's authentication code (40110000) or a bare "forbidden" is a credential
+    // failure. A 403 whose message merely mentions authorization is a business refusal.
+    let credential =
+        code.starts_with("401") || (code == "403" && matches!(reason, "forbidden" | "forbidden."));
     if credential {
         return BrokerError::AuthExpired;
     }
@@ -643,7 +689,7 @@ fn forbidden(code: String, message: String) -> BrokerError {
     } else if reason.contains("pattern day") || reason.contains("day trad") {
         Some("pattern_day_trading")
     } else if reason.contains("wash trade") {
-        Some("wash_trade")
+        Some(WASH_TRADE)
     } else if reason.contains("short") {
         Some("short_sale_refused")
     } else {
@@ -809,25 +855,105 @@ fn broker_fill(
 }
 
 impl Client {
-    /// The venue symbol of an order. Refuses a synthetic instrument that has no mapping.
-    fn venue_symbol(&self, r: &OrderRequest) -> Result<String, BrokerError> {
+    /// The venue symbol of an order and the desk symbol it was sent for. Refuses a synthetic
+    /// instrument that has no mapping.
+    fn venue_symbol(&self, r: &OrderRequest) -> Result<(String, String), BrokerError> {
         let map = &self.cfg.symbol_map;
-        if let Some(venue) = map.get(&r.instrument_id).or_else(|| map.get(&r.symbol)) {
-            return Ok(venue.clone());
+        for desk in [&r.instrument_id, &r.symbol] {
+            if let Some(venue) = map.get(desk) {
+                return Ok((venue.clone(), desk.clone()));
+            }
         }
         match [&r.instrument_id, &r.symbol]
             .into_iter()
             .find(|s| s.starts_with("SYN:"))
         {
             Some(s) => Err(BrokerError::Unsupported(format!("unmapped symbol {s}"))),
-            None => Ok(r.symbol.clone()),
+            None => {
+                // One venue ticker is never traded under two desk instruments in one account:
+                // an ENTRY under a plain symbol that the map assigns to another desk symbol is
+                // refused. Sells, stops and cancels are never refused for this (they reduce
+                // risk, and the position they close was opened under one of the two).
+                let taken = r.role == SimOrderRole::Entry
+                    && map
+                        .iter()
+                        .any(|(desk, venue)| *venue == r.symbol && *desk != r.symbol);
+                if taken {
+                    return Err(BrokerError::Rejected {
+                        code: "venue_symbol_taken".into(),
+                        message: format!(
+                            "{} is the venue symbol of another desk instrument in this account",
+                            r.symbol
+                        ),
+                    });
+                }
+                Ok((r.symbol.clone(), r.symbol.clone()))
+            }
         }
     }
 
-    /// The desk symbol of a venue report; unmapped venue symbols stay as they are.
-    fn desk_symbol(&self, venue: String) -> String {
+    /// Remembers what an order was sent for, so that its reports keep that desk symbol.
+    fn remember_intent(&self, client_order_id: &str, venue: &str, desk: &str) {
+        let mut intents = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+        intents.insert(client_order_id.into(), desk.into());
+        if venue == desk {
+            let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+            plain.insert(venue.into());
+        }
+    }
+
+    /// The desk symbol of a venue report (R-A 2): the intent of the order it belongs to when this
+    /// process sent it; else the venue symbol itself when a plain desk ticker was traded under it
+    /// here; else the desk symbol the map names; else the venue symbol.
+    fn desk_symbol(&self, venue: String, client_order_id: Option<&str>) -> String {
+        if let Some(desk) = client_order_id.and_then(|c| {
+            let intents = self.intents.lock().unwrap_or_else(|e| e.into_inner());
+            intents.get(c).cloned()
+        }) {
+            return desk;
+        }
+        if self
+            .plain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&venue)
+        {
+            return venue;
+        }
         let mapped = self.cfg.symbol_map.iter().find(|(_, v)| **v == venue);
         mapped.map_or(venue, |(desk, _)| desk.clone())
+    }
+
+    /// R-A 10: on paper, whether the account refuses short sales (`GET
+    /// /v2/account/configurations`). `true` is reused for [`NO_SHORTING_TTL`] and then read
+    /// again; `false` is read again every time, so that the worker's warning opens and resolves
+    /// as the setting changes. `None` when
+    /// unread or not paper: it only raises a warning, it never blocks.
+    async fn no_shorting(&self) -> Option<bool> {
+        if self.venue != AlpacaVenue::Paper {
+            return None;
+        }
+        let known = *self.no_shorting.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the safe answer is reused: shorting allowed (or unread) is asked again at once.
+        if let Some((true, at)) = known {
+            if at.elapsed() < NO_SHORTING_TTL {
+                return Some(true);
+            }
+        }
+        match self
+            .read::<AlpacaAccountConfiguration>(&["v2", "account", "configurations"], &[])
+            .await
+        {
+            Ok(configuration) => {
+                *self.no_shorting.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((configuration.no_shorting, std::time::Instant::now()));
+                Some(configuration.no_shorting)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "account configuration unreadable");
+                None
+            }
+        }
     }
 
     async fn send(
@@ -951,7 +1077,12 @@ impl Client {
 
     async fn normalize(&self, order: Order) -> Result<BrokerOrder, BrokerError> {
         let client_order_id = self.root_of(&order).await?;
+        let symbol = order
+            .symbol
+            .clone()
+            .map(|s| self.desk_symbol(s, Some(&client_order_id)));
         Ok(BrokerOrder {
+            symbol,
             client_order_id,
             qty: shares(order.qty.as_deref().unwrap_or_default())?,
             filled_qty: shares(order.filled_qty.as_deref().unwrap_or("0"))?,
@@ -980,7 +1111,12 @@ impl Client {
         };
         let root = self.root_of(&order).await?;
         for _ in 0..MAX_REPLACEMENTS {
-            let Some(next) = order.replaced_by.clone() else {
+            // R-A 12: only a replaced order points at its successor.
+            let Some(next) = order
+                .replaced_by
+                .clone()
+                .filter(|_| order.status == "replaced")
+            else {
                 return Ok(Some(order));
             };
             self.remember(&next, &root);
@@ -1083,7 +1219,10 @@ impl Client {
                     continue;
                 }
             };
-            fill.symbol = a.symbol.clone().map(|s| self.desk_symbol(s));
+            fill.symbol = a
+                .symbol
+                .clone()
+                .map(|s| self.desk_symbol(s, fill.client_order_id.as_deref()));
             fills.push(fill);
         }
         Ok(FillPage {
@@ -1108,11 +1247,15 @@ impl Client {
         }
     }
 
-    /// Every FEE activity, canceled ones marked `canceled`. A venue without the endpoint has none.
-    async fn all_fees(&self) -> Result<Vec<BrokerFeeCorrection>, BrokerError> {
+    /// Every FEE activity after `after` (all of them without it), canceled ones marked
+    /// `canceled`, and the id of the last one read. A venue without the endpoint has none.
+    async fn all_fees(
+        &self,
+        after: Option<String>,
+    ) -> Result<(Vec<BrokerFeeCorrection>, Option<String>), BrokerError> {
         let size = PAGE_SIZE.to_string();
         let mut out = Vec::new();
-        let mut token: Option<String> = None;
+        let mut token = after;
         for _ in 0..MAX_PAGES {
             let mut query = vec![("direction", "asc"), ("page_size", size.as_str())];
             if let Some(t) = &token {
@@ -1127,18 +1270,18 @@ impl Client {
                 .await?
                 .unwrap_or_default();
             let full = page.len() >= PAGE_SIZE;
-            token = page.last().map(|a| a.id.clone());
+            token = page.last().map(|a| a.id.clone()).or(token);
             for activity in page {
                 // A canceled one is listed too, marked, so that a fee booked before the venue
                 // canceled it is reversed (R2-13).
                 if !activity.net_amount.is_zero() {
                     let mut correction = activity.correction();
-                    correction.symbol = correction.symbol.map(|s| self.desk_symbol(s));
+                    correction.symbol = correction.symbol.map(|s| self.desk_symbol(s, None));
                     out.push(correction);
                 }
             }
             if !full {
-                return Ok(out);
+                return Ok((out, token));
             }
         }
         Err(BrokerError::RetryableRead(
@@ -1148,11 +1291,17 @@ impl Client {
 
     /// [`Self::all_fees`], or nothing when it cannot be read. Fills, recovery and dispatch do not
     /// depend on fees; the next sweep reads them again and the cash comparison shows a missing one.
+    /// Always the whole history: a fee the venue canceled after the desk booked it is only seen
+    /// that way, and the booking side reverses it once (R2-13). An incremental read that advanced
+    /// inside the adapter would lose a correction whenever the caller failed before booking it.
     async fn readable_fees(&self) -> Vec<BrokerFeeCorrection> {
-        self.all_fees().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "fee history unreadable");
-            Vec::new()
-        })
+        match self.all_fees(None).await {
+            Ok((fees, _)) => fees,
+            Err(error) => {
+                tracing::warn!(%error, "fee history unreadable");
+                Vec::new()
+            }
+        }
     }
 
     async fn all_fills(&self) -> Result<Vec<BrokerFill>, BrokerError> {
@@ -1200,6 +1349,77 @@ impl Client {
         Ok(ws)
     }
 
+    fn note_progress(&self, order_id: &str, cum: i64, average: Option<Decimal>) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        match average {
+            Some(avg) => {
+                progress.insert(order_id.into(), (cum, avg));
+            }
+            None => {
+                progress.remove(order_id);
+            }
+        }
+    }
+
+    /// Forgets what the stream saw (a reconnect may have skipped events).
+    fn forget_progress(&self) {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// The quantity and price of the execution that took an order from its previous cumulative
+    /// state to `(cum, average)`: the change in `filled_qty` and in the filled notional. `None`
+    /// unless the previous state is known from the last streamed fill, the quantity grew and the
+    /// division is exact (a price that does not divide exactly could differ from the activity's).
+    fn derive_execution(
+        &self,
+        order_id: &str,
+        cum: i64,
+        average: Option<Decimal>,
+        own_price: Option<Decimal>,
+    ) -> Option<(i64, Decimal)> {
+        let average = average?;
+        let (previous, previous_average) = *self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(order_id)?;
+        let quantity = cum.checked_sub(previous).filter(|q| *q > 0)?;
+        let notional = Decimal::from(cum) * average - Decimal::from(previous) * previous_average;
+        let each = notional.checked_div(Decimal::from(quantity))?;
+        // An exact division is not proof: Alpaca rounds `filled_avg_price`, and the quotient of a
+        // rounded average can be a long fraction that conflicts with the activity's price under
+        // the same execution key. Only the event's own price, or a price a venue can quote (at
+        // most 4 decimals), is taken; anything else falls back to the FILL activity.
+        let each = each.normalize();
+        (each * Decimal::from(quantity) == notional
+            && each > Decimal::ZERO
+            && (own_price == Some(each) || each.scale() <= 4))
+            .then_some((quantity, each))
+    }
+
+    /// The FILL activity of one execution (`key`), looked for from shortly before `at`.
+    async fn activity_fill(&self, key: &str, at: DateTime<Utc>) -> Option<BrokerFill> {
+        let mut cursor =
+            (at - chrono::Duration::minutes(10)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        for _ in 0..5 {
+            let page = match self.fills_page(Some(&cursor)).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "fill activity lookup failed");
+                    return None;
+                }
+            };
+            if let Some(found) = page.fills.into_iter().find(|f| f.execution_id == key) {
+                return Some(found);
+            }
+            cursor = page.next_cursor?;
+        }
+        None
+    }
+
     /// `Ok(None)` for messages that carry no order event.
     async fn stream_event(&self, message: &Value) -> Result<Option<BrokerEvent>, BrokerError> {
         if message["stream"] != "trade_updates" {
@@ -1211,48 +1431,101 @@ impl Client {
         let client_order_id = self.root_of(&order).await?;
         let reason = || data["event"].as_str().unwrap_or_default().to_string();
         Ok(Some(match data["event"].as_str().unwrap_or_default() {
-            "new" => BrokerEvent::Ack {
-                client_order_id,
-                broker_order_id: order.id,
-            },
+            "new" => {
+                // Nothing of the order is filled and this stream follows it from here on (a
+                // reconnect forgets the progress): its first fill is the whole change since
+                // zero, so it is derivable without waiting for its FILL activity to be listed.
+                if order
+                    .filled_qty
+                    .as_deref()
+                    .is_none_or(|q| matches!(shares(q), Ok(0)))
+                {
+                    // Never over what a fill already taught: a late or repeated `new` would
+                    // reset the order to zero and the next fill would be its cumulative figure.
+                    self.progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(order.id.clone())
+                        .or_insert((0, Decimal::ZERO));
+                }
+                BrokerEvent::Ack {
+                    client_order_id,
+                    broker_order_id: order.id,
+                }
+            }
             "fill" | "partial_fill" => {
                 let field = |name: &str| {
                     data[name].as_str().ok_or_else(|| {
                         BrokerError::SchemaDrift(format!("trade update without {name}"))
                     })
                 };
-                let at = field("timestamp")?
+                let at: DateTime<Utc> = field("timestamp")?
                     .parse()
                     .map_err(|_| BrokerError::SchemaDrift("bad timestamp".into()))?;
-                if !whole(field("qty")?) {
-                    // Never a desk order (always whole shares): skipped, as by the backfill.
+                // R-A 9: an order that is not whole shares (another trader's, or fractional) is
+                // never a desk order: skipped like the activity path skips it, never a reason to
+                // reconnect.
+                let whole_or_absent =
+                    |v: &Option<String>| v.as_deref().is_none_or(|q| shares(q).is_ok());
+                if !whole(field("qty")?)
+                    || !whole_or_absent(&order.qty)
+                    || !whole_or_absent(&order.filled_qty)
+                {
                     tracing::error!(page = "execution", order = %order.id,
                         "streamed fill the desk cannot book skipped (not whole shares)");
                     return Ok(None);
                 }
                 // V-5: never keyed by the stream's execution id, which the activity listing
                 // does not share: the same execution could then be booked twice.
-                let key = match order.filled_qty.as_deref() {
-                    Some(cum) => execution_key(&order.id, cum).ok_or_else(|| {
-                        BrokerError::SchemaDrift(format!("trade update filled_qty {cum:?}"))
-                    })?,
-                    None => {
-                        return Err(BrokerError::SchemaDrift(format!(
-                            "trade update of order {} without filled_qty",
-                            order.id
-                        )))
-                    }
+                let cum_text = order.filled_qty.as_deref().ok_or_else(|| {
+                    BrokerError::SchemaDrift(format!(
+                        "trade update of order {} without filled_qty",
+                        order.id
+                    ))
+                })?;
+                let key = execution_key(&order.id, cum_text).ok_or_else(|| {
+                    BrokerError::SchemaDrift(format!("trade update filled_qty {cum_text:?}"))
+                })?;
+                let cum = shares(cum_text)?;
+                let average = price(order.filled_avg_price.as_deref())?;
+                let own = (shares(field("qty")?)?, price(Some(field("price")?))?);
+                // R-A 4: the event's `qty` and `price` may be the order's cumulative figures.
+                let derived = self.derive_execution(&order.id, cum, average, own.1);
+                let mut fill = match derived {
+                    Some((qty, at_price)) => broker_fill(
+                        &key,
+                        &order.id,
+                        Some(client_order_id.clone()),
+                        order.side.as_deref().unwrap_or_default(),
+                        &qty.to_string(),
+                        &at_price.to_string(),
+                        at,
+                    )?,
+                    None => match self.activity_fill(&key, at).await {
+                        // The FILL activity is the execution's own record: it wins.
+                        Some(found) => found,
+                        // Neither derivable nor listed yet: the event's own `qty` and `price`
+                        // may be the order's cumulative figures (R-A 4), and a fill booked from
+                        // them would be wrong and only later flagged `conflicting_execution`.
+                        // Nothing is emitted. The order's progress is still noted, so the next
+                        // event derives its own execution only. The FILL activity books this one:
+                        // the account worker lists activities on every reconcile sweep
+                        // (`reconcile::venue` -> `booking::sync_shared`, every
+                        // `DESK_RECONCILE_SECS`), around every cancel and replace it sends
+                        // (`dispatch::send`, `settle_now`) and on every stream reconnect.
+                        None => {
+                            tracing::warn!(order = %order.id, qty = own.0,
+                                "streamed fill not derivable and not yet listed: left to the \
+                                 fill activity sync");
+                            self.note_progress(&order.id, cum, average);
+                            return Ok(None);
+                        }
+                    },
                 };
-                let mut fill = broker_fill(
-                    &key,
-                    &order.id,
-                    Some(client_order_id),
-                    order.side.as_deref().unwrap_or_default(),
-                    field("qty")?,
-                    field("price")?,
-                    at,
-                )?;
-                fill.symbol = order.symbol.map(|s| self.desk_symbol(s));
+                self.note_progress(&order.id, cum, average);
+                fill.symbol = order
+                    .symbol
+                    .map(|s| self.desk_symbol(s, Some(&client_order_id)));
                 BrokerEvent::Fill(fill)
             }
             "canceled" | "expired" => BrokerEvent::Canceled { client_order_id },
@@ -1396,7 +1669,15 @@ impl Pump {
                 return Ok(());
             };
             heard = tokio::time::Instant::now();
+            // Control frames carry no event. A data frame that cannot be decoded may have been
+            // an order event: like an unusable one below it is not skipped with the known fill
+            // progress kept; the stream reconnects (progress forgotten, fills backfilled).
+            let data = matches!(message, Message::Text(_) | Message::Binary(_));
             let Some(value) = decode(message) else {
+                if data {
+                    tracing::warn!("undecodable trade update frame; reconnecting");
+                    return Ok(());
+                }
                 continue;
             };
             match self.client.stream_event(&value).await {
@@ -1441,6 +1722,7 @@ impl Pump {
                 }
             };
             if down {
+                self.client.forget_progress();
                 self.emit(BrokerEvent::Reconnected)?;
                 backfill = true;
             }
@@ -1476,20 +1758,24 @@ impl BrokerAdapter for AlpacaPaperAdapter {
             cash: account.cash,
             buying_power: account.buying_power,
             read_at: Utc::now(),
+            no_shorting: self.client.no_shorting().await,
         })
     }
 
-    /// Alpaca has no desk instrument id: `instrument_id` carries the desk symbol.
+    /// Alpaca has no desk instrument id: `instrument_id` carries the desk symbol, which after a
+    /// restart is only the map's guess (R-A 2). `venue_symbol` is the venue's own, never renamed.
     async fn list_positions(&self) -> Result<Vec<BrokerPosition>, BrokerError> {
         let positions: Vec<Position> = self.client.read(&["v2", "positions"], &[]).await?;
         positions
             .into_iter()
             .map(|p| {
-                let symbol = self.client.desk_symbol(p.symbol);
+                let venue_symbol = Some(p.symbol.clone());
+                let symbol = self.client.desk_symbol(p.symbol, None);
                 Ok(BrokerPosition {
                     instrument_id: symbol.clone(),
                     qty: whole_shares_held(&symbol, &p.qty)?,
                     symbol,
+                    venue_symbol,
                 })
             })
             .collect()
@@ -1568,14 +1854,18 @@ impl BrokerAdapter for AlpacaPaperAdapter {
     }
 
     async fn submit(&self, r: &OrderRequest, deadline: Duration) -> CommandOutcome {
-        let symbol = match self.client.venue_symbol(r) {
-            Ok(symbol) => symbol,
+        let (symbol, desk) = match self.client.venue_symbol(r) {
+            Ok(symbols) => symbols,
             Err(error) => return nothing_sent(error),
         };
+        self.client
+            .remember_intent(&r.client_order_id, &symbol, &desk);
         let mut body = json!({
             "client_order_id": r.client_order_id, "symbol": symbol, "qty": r.qty.to_string(),
             "side": r.side, "type": r.order_type, "time_in_force": r.time_in_force,
         });
+        // Observed on the real paper run (2026-12-01): a limit price sent as "50.05000000" was
+        // accepted, so the decimal is sent as it is.
         if let Some(p) = r.limit_price {
             body["limit_price"] = json!(p.to_string());
         }
@@ -1705,6 +1995,10 @@ impl BrokerAdapter for AlpacaPaperAdapter {
             (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Secs, true)
         });
         let socket = self.client.connect_stream().await?;
+        // What an earlier subscription on this client knew of each order's fills is stale: fills
+        // it never heard would make the next cumulative event look like one execution. A fill
+        // that cannot be derived falls back to the activity lookup.
+        self.client.forget_progress();
         let (tx, rx) = mpsc::unbounded_channel();
         let pump = Pump {
             client: self.client.clone(),
@@ -1849,6 +2143,29 @@ mod tests {
                 "{message}: {got:?}"
             );
         }
+    }
+
+    /// R-A 8: a 403 that merely mentions authorization is a business refusal; only code
+    /// 40110000 or a bare "forbidden" is a credential failure.
+    #[test]
+    fn only_the_authentication_code_or_a_bare_forbidden_expires_the_session() {
+        for message in [
+            "account is not authorized to trade this symbol",
+            "not authorized to short this security",
+            "unauthorized order type for this account",
+            "your api key does not allow this order",
+        ] {
+            let body = json!({"code": 40310000, "message": message}).to_string();
+            assert!(
+                matches!(reply(403, &body).read_error(), BrokerError::Rejected { .. }),
+                "{message}"
+            );
+        }
+        let auth = r#"{"code":40110000,"message":"anything"}"#;
+        assert!(matches!(
+            reply(403, auth).read_error(),
+            BrokerError::AuthExpired
+        ));
     }
 
     #[test]

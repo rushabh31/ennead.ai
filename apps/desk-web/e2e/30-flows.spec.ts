@@ -1,11 +1,12 @@
 /**
- * Behaviour specs, written against the reference's own behaviour (docs/design/ennead-v8-reference.html) and run against
+ * Behaviour specs, written against the reference's own behaviour (docs/design/ennead-v10-reference.html) and run against
  * `target` (flows-ref validates the selectors, flows-app measures the port). The clock is paused at the start and
  * advanced by hand, so every run is deterministic. Selectors: roles, accessible names and copy; `#nav`, `#quicknav`,
  * `#main`, `#dialog` are the shell landmarks the structural spec already requires.
  * Names are `[flow] ...`, so `--grep '\[safety\]'` selects a family.
  */
 import { DEVIATIONS, type BehaviourDeviation, type TextDeviation } from './deviations';
+import { openView, type DeskState } from './driver';
 import { expect, test } from './fixtures';
 import {
   advanceUntil, approveAndClose, approveButton, completeLiveAccess, declineButton, dialog, envSwitch, goto, hash, html,
@@ -80,6 +81,13 @@ test.describe('[paper run]', () => {
     await expect(dialog(page)).toBeHidden();
     await flatten.click();
     await dialog(page).getByRole('button', { name: 'Flatten now' }).click();
+    // deviation `flatten-requested-toast`: the reference says the position is flat, the app that the flatten was requested
+    const said = behaviour('flatten-requested-toast');
+    if (target === 'ref') {
+      await tick(page, 40); // the reference fills its live region on a 30 ms timer, and this page's clock is held
+      await expect(page.locator('#announce')).toHaveText(said.ref);
+      await expect(page.locator('#toast')).not.toContainText(said.app!);
+    } else await expect(page.locator('#toast')).toContainText(said.app!);
     await expect(dialog(page).getByRole('heading', { name: /R-\d{4} · Closed/ })).toBeVisible();
     await expect(dialog(page).getByText('You flattened').or(dialog(page).getByText('Broker cash change').first())).toBeVisible();
   });
@@ -169,7 +177,7 @@ test.describe('[shell]', () => {
     expect(await nav(page).locator('a.navlink').count()).toBe(17);
     for (const name of ['Desk', 'Opportunities', 'Agent Room', 'Positions & orders', 'Trade receipts', 'Mandates', 'Safety controls', 'Model routing', 'Agent Studio', 'Strategy library', 'Evaluation lab', 'Performance', 'Providers & API', 'Broker connections', 'Live access', 'Workspace settings', 'Activity log']) {
       await nav(page).getByRole('link', { name: new RegExp('^' + name.replace(/[&]/g, '\\$&')) }).click();
-      await expect(page).toHaveTitle(name + ' · Ennead');
+      await expect(page).toHaveTitle(name + ' · Ennead AI'); // reference line 1134: names[k]+' · '+APP
       await expect(page.locator('#nav [aria-current="page"]')).toHaveCount(1);
     }
     void links;
@@ -296,7 +304,7 @@ test.describe('[safety]', () => {
     const cancel = page.getByRole('button', { name: 'Cancel working order' });
     await expect(cancel).toBeEnabled();
     await cancel.click();
-    await expect(toast(page)).toHaveText('Working order cancelled');
+    await expect(toast(page)).toHaveText(wording('guard-cancel-toast', target)!);
     await expect(cancel).toBeDisabled();
     const receipt = await openReceiptFor(page, /Declined/);
     await expect(receipt.getByText('You cancelled the working order before any fill.')).toBeVisible();
@@ -482,6 +490,9 @@ type DeskMockSeam = {
     bookConnection: (env: string) => { connection_id: string } | undefined;
     universes: Record<string, string[]>;
     live: Record<string, unknown>;
+    runsOf: (env: string) => unknown[];
+    decline: (run: unknown) => void;
+    liveMandate: () => { authority: string };
   };
   override: (op: string, change: (b: Record<string, any>) => unknown) => void;
 };
@@ -594,5 +605,137 @@ test.describe('[deviations] round 1', () => {
     await goto(page, 'guard');
     await expectWording(main, 'guard-revoke-after-expiry', target);
     await expect(page.getByRole('button', { name: 'Revoke and lock' })).toBeEnabled();
+  });
+});
+
+/* ---------- the Desk's autonomous panel (Ennead_10 `autoPanel`, reference line 1279; `authToggle`, line 1395) ---------- */
+
+test.describe('[desk auto]', () => {
+  type P = import('@playwright/test').Page;
+  const panel = (page: P) => page.locator('#main .deskq section.card.clear');
+  const TO_AUTO = 'Let the crew trade on its own';
+  const TO_REVIEW = 'Ask me before each order';
+  /**
+   * The Desk in a state of the panel (driver.ts `DESK_STATES`): both pages are seeded on a paused clock. The app's clock
+   * then flows (its mock server and its reads need timers); the reference stays paused, so its run stays on its bar.
+   */
+  async function openDesk(page: P, target: 'ref' | 'app', desk: DeskState): Promise<void> {
+    await openView(page, { target, route: 'desk', view: { desk } });
+    if (target === 'app') await page.clock.resume();
+  }
+
+  test('[desk auto] the authority toggle changes the label, the pill and the toast, both ways', async ({ page, target }) => {
+    await openDesk(page, target, 'declined');
+    const p = panel(page);
+    const pill = p.locator('.actions').first().locator('.pill').first();
+    await expect(p.getByRole('heading', { level: 2 })).toHaveText('No trade was placed on KITE.');
+    await expect(pill).toHaveText('Review mode · asks before each order');
+    await expect(p.locator('.pill.mint')).toHaveCount(0); // nothing is running
+    await p.getByRole('button', { name: TO_AUTO }).click();
+    await expect(toast(page)).toHaveText('The crew will trade on its own from the next run.');
+    await expect(p.getByRole('button', { name: TO_REVIEW })).toBeVisible();
+    await expect(p.getByRole('button', { name: TO_AUTO })).toHaveCount(0);
+    await expect(pill).toHaveText('Autonomous · inside your limits');
+    // the activity log: the reference writes its own "Authority set to" row, the app shows the server's mandate rows
+    await goto(page, 'audit');
+    await expectWording(page.locator('#main'), 'desk-authtoggle-activity', target);
+    if (target === 'app') {
+      await expect(page.locator('#main').getByText('· Mandate saved').first()).toBeVisible();
+      await expect(page.locator('#main').getByText('Authority set to')).toHaveCount(0);
+    }
+    // the mandate itself changed: the Mandates screen names its authority
+    await goto(page, 'mandates');
+    await expect(page.locator('#main').getByText('Automatic execution').first()).toBeVisible();
+    await goto(page, 'desk');
+    await panel(page).getByRole('button', { name: TO_REVIEW }).click();
+    await expect(toast(page)).toHaveText('The crew will ask you before each order from the next run.');
+    await expect(panel(page).getByRole('button', { name: TO_AUTO })).toBeVisible();
+    await expect(panel(page).locator('.actions').first().locator('.pill').first()).toHaveText('Review mode · asks before each order');
+    await goto(page, 'mandates');
+    await expect(page.locator('#main').getByText('Review every proposal').first()).toBeVisible();
+    await expect(page.locator('#main').getByText('Automatic execution')).toHaveCount(0);
+  });
+
+  test('[desk auto] an automatic run: the first-paint pill, and "Watch it live" opens the run in the Agent Room', async ({ page, target }) => {
+    await openDesk(page, target, 'researching');
+    const p = panel(page);
+    await expect(p.getByRole('heading', { level: 2 })).toHaveText('The crew is researching KITE.');
+    await expect(p.locator('.actions').first().locator('.pill').first()).toHaveText('Autonomous · inside your limits');
+    await expect(p.locator('.pill.mint')).toHaveText('Trading now');
+    await expect(p.getByRole('button', { name: TO_REVIEW })).toBeVisible();
+    // a fresh page load: the reference paints before its stream starts, the app shows the server's clock state
+    await page.reload();
+    // (deviation `desk-autopanel-live-pill`: the mock's timer is browser state, the app shows the server run clock)
+    expect(behaviour('desk-autopanel-live-pill').routes).toEqual(['desk']);
+    await expect(panel(page).locator('.pill.mint')).toHaveText(target === 'ref' ? 'Paused' : 'Trading now');
+    await panel(page).getByRole('button', { name: 'Watch it live' }).click();
+    await expect.poll(() => hash(page)).toBe('#room');
+    await expect(page.locator('#main select').first()).toContainText(/R-1042 · /);
+  });
+
+  test('[desk auto] a finished run: "Start a new run" opens the new-run dialog, "See the receipt" the receipt', async ({ page, target }) => {
+    await openDesk(page, target, 'closed');
+    const p = panel(page);
+    await expect(p.getByRole('heading', { level: 2 })).toHaveText(/^The crew closed KITE at [+−-]\$\d+\.\d\d after every cost\.$/);
+    await expect(p.locator('.pill.mint')).toHaveCount(0);
+    await expect(p.getByRole('button', { name: 'Watch it live' })).toHaveCount(0);
+    await p.getByRole('button', { name: 'Start a new run' }).click();
+    await expect(dialog(page).getByRole('heading', { name: 'Start a research run' })).toBeVisible();
+    expect(await hash(page)).toBe('#desk');
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toBeHidden();
+    await p.getByRole('button', { name: 'See the receipt' }).click();
+    await expect(dialog(page).getByRole('heading', { name: /R-1042 · Closed/ })).toBeVisible();
+    expect(await hash(page)).toBe('#desk');
+  });
+
+  test('[desk auto] a run a limit stopped: the limits sentence, "Start a new run", no receipt', async ({ page, target }) => {
+    await openDesk(page, target, 'abstained');
+    const p = panel(page);
+    await expect(p.getByRole('heading', { level: 2 })).toHaveText('The crew passed on KITE. One of your limits was not met.');
+    await expect(p.getByText('The limits you set · the crew cannot trade outside them')).toBeVisible();
+    await expect(p.locator('.asteps .astep')).toHaveText(['Research', 'Blocked']);
+    await expect(p.getByRole('button', { name: 'See the receipt' })).toHaveCount(0);
+    await p.getByRole('button', { name: 'Start a new run' }).click();
+    await expect(dialog(page).getByRole('heading', { name: 'Start a research run' })).toBeVisible();
+  });
+
+  test('[desk auto] live book: the authority control is a button on the reference and a link to Live access on the app', async ({ page, target }) => {
+    const row = behaviour('desk-autopanel-live-toggle-link');
+    expect(row.book).toBe('live');
+    const p = panel(page);
+    // "Start a new run" in the locked live book starts nothing: it says why and opens Live access (line 1151)
+    const startInLockedBook = async () => {
+      await p.getByRole('button', { name: 'Start a new run' }).click();
+      await expect(toast(page)).toHaveText('Live trading is locked. Finish live access setup first.');
+      await expect.poll(() => hash(page)).toBe('#golive');
+      await expect(dialog(page)).toBeHidden();
+      await goto(page, 'desk');
+    };
+    if (target === 'ref') {
+      // the reference: the same button as in the paper book, and it changes the live mandate's authority
+      await start(page, target, 'desk', { env: 'live', liveRun: 'Declined' });
+      await startInLockedBook();
+      await expect(p.getByRole('link', { name: TO_AUTO })).toHaveCount(0);
+      await p.getByRole('button', { name: TO_AUTO }).click();
+      await expect(toast(page)).toHaveText('The crew will trade on its own from the next run.');
+      await expect(p.getByRole('button', { name: TO_REVIEW })).toBeVisible();
+      expect(await hash(page)).toBe('#desk');
+      return;
+    }
+    // the app: nothing needs the person in the live book once its proposal is declined (server-side, the book is locked)
+    await start(page, target, 'desk');
+    await seam(page, (m) => m.world.decline(m.world.runsOf('live')[0]));
+    await envSwitch(page, 'Live').click();
+    await expect(p.getByRole('heading', { level: 2 })).toHaveText('No trade was placed on KITE.');
+    await startInLockedBook();
+    await expect(p.getByRole('button', { name: TO_AUTO })).toHaveCount(0);
+    await expect(p.getByRole('button', { name: TO_REVIEW })).toHaveCount(0);
+    const link = p.getByRole('link', { name: TO_AUTO });
+    await expect(link).toHaveAttribute('href', '#golive');
+    await link.click();
+    await expect.poll(() => hash(page)).toBe('#golive');
+    // the live mandate keeps its authority
+    expect(await page.evaluate(() => (window as unknown as { __deskMock: DeskMockSeam }).__deskMock.world.liveMandate().authority)).toBe('review');
   });
 });

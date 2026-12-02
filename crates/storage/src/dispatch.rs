@@ -22,6 +22,9 @@ const REPLACE: &str = "replace.requested";
 /// Transient venue errors an entry survives before it ends as exhausted (SC-1).
 const ENTRY_TRANSIENT_CAP: i64 = 5;
 const EXHAUSTED: &str = "transient:exhausted";
+/// R-D 4: how long past its expiry an entry of unknown outcome that the venue has never shown is
+/// still waited for (a venue that is behind answers "not found" for an order it holds).
+const UNKNOWN_ENTRY_GRACE_SECS: f64 = 600.0;
 
 #[derive(Debug, Clone)]
 pub struct ClaimedIntent {
@@ -261,6 +264,51 @@ fn before_resume_bar(run: Option<&RunRef>) -> Result<bool, StorageError> {
     Ok(run.bar < run.session()?.decision.approval_resume_bar)
 }
 
+/// A1: the run's entry buy is, or may be, at the venue (not just queued). The same states as the
+/// wash-refusal test of `positions::OWN_ENTRY_WASH`: an entry of unknown fate
+/// (`submission_unknown`) or with a command in flight (`replace_pending`) may work there too, and
+/// a sell that left then would be refused. The entry's lookup (the reconcile sweep) ends the wait.
+fn entry_working(live: &[positions::Live]) -> bool {
+    live.iter().any(|o| {
+        o.kind == "entry"
+            && matches!(
+                o.state.as_str(),
+                "submitting"
+                    | "acknowledged"
+                    | "partially_filled"
+                    | "cancel_pending"
+                    | "replace_pending"
+                    | "submission_unknown"
+            )
+            // The venue reported it ended (a late fill is still to be booked): a sell is no
+            // wash trade then.
+            && !o.venue_ended()
+    })
+}
+
+/// R-A 1: on a real venue, a buy of another run of the account is, or may be, working on the
+/// venue symbol of the sell `intent` of `run`. Never on the simulator, which has no such rule.
+async fn other_buy_working(
+    tx: &mut Tx<'_>,
+    intent: &Intent,
+    run: RunId,
+) -> Result<bool, StorageError> {
+    if intent.gateway == "simulator" {
+        return Ok(false);
+    }
+    let account: Uuid = sqlx::query_scalar(
+        "SELECT account_id FROM desk.order_intent
+          WHERE tenant_id = desk.current_tenant() AND intent_id = $1",
+    )
+    .bind(intent.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let buys =
+        positions::other_working_buys(tx, AccountId::from_uuid(account), run, &intent.instrument)
+            .await?;
+    Ok(!buys.is_empty())
+}
+
 /// Sell orders must never be able to sell the same shares twice.
 async fn sell_frozen(tx: &mut Tx<'_>, intent: &Intent) -> Result<bool, StorageError> {
     let Some(run) = intent.run else {
@@ -271,6 +319,17 @@ async fn sell_frozen(tx: &mut Tx<'_>, intent: &Intent) -> Result<bool, StorageEr
         .iter()
         .any(|o| o.kind != "entry" && o.state == "submission_unknown");
     if unknown {
+        return Ok(true);
+    }
+    // A1: a venue refuses a sell while the same run's entry buy still works there (Alpaca:
+    // `wash_trade`), so no sell leaves until the entry is no longer working. A cancel of that
+    // entry is not a sell and never passes through here.
+    if intent.gateway != "simulator" && entry_working(&live) {
+        return Ok(true);
+    }
+    // R-A 1: the venue refuses it just the same while another run's buy of the account works on
+    // the symbol. The supervisor cancels that buy when a sell has to go (`supervise_tx`).
+    if other_buy_working(tx, intent, run).await? {
         return Ok(true);
     }
     if intent.kind == "protective" {
@@ -710,15 +769,24 @@ async fn claim_tx(
             }
             OrderState::Submitting
         } else if event_type == CANCEL {
-            // Cancelling an order of unknown fate would hide that fate: look it up first.
-            if matches!(
-                state,
-                OrderState::Submitting | OrderState::SubmissionUnknown
-            ) || unresolved_break(tx, id).await?
+            // R-D 4: the one cancel of an entry the venue never showed, past its expiry and the
+            // grace period, goes out by client order id and leaves the order's fate unknown: the
+            // next lookup that still finds nothing ends it.
+            if state == OrderState::SubmissionUnknown
+                && unknown_entry_cancel_due(tx, &intent).await?
             {
-                continue;
+                OrderState::SubmissionUnknown
+            } else {
+                // Cancelling an order of unknown fate would hide that fate: look it up first.
+                if matches!(
+                    state,
+                    OrderState::Submitting | OrderState::SubmissionUnknown
+                ) || unresolved_break(tx, id).await?
+                {
+                    continue;
+                }
+                OrderState::CancelPending
             }
-            OrderState::CancelPending
         } else if event_type == REPLACE {
             match state {
                 OrderState::ReplacePending => {
@@ -741,6 +809,25 @@ async fn claim_tx(
                             {
                                 resize = Some(desired.min(cap));
                             }
+                        }
+                    }
+                    // A1: growing a stop is a new sell order: it waits while the entry works.
+                    if let (Some(qty), Some(run), true) =
+                        (resize, intent.run, intent.gateway != "simulator")
+                    {
+                        let confirmed: i64 = sqlx::query_scalar(
+                            "SELECT confirmed_protective_qty FROM desk.position_episode
+                              WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+                        )
+                        .bind(run.as_uuid())
+                        .fetch_optional(&mut **tx)
+                        .await?
+                        .unwrap_or(0);
+                        if qty > confirmed
+                            && (entry_working(&positions::live_orders(tx, run).await?)
+                                || other_buy_working(tx, &intent, run).await?)
+                        {
+                            continue;
                         }
                     }
                     if resize.is_some_and(|qty| qty <= 0) {
@@ -1474,9 +1561,12 @@ async fn record_tx(
                     view.state = working(view.filled_qty);
                     save_view(tx, &view).await?;
                 }
-                if let Some(run) = run_of(tx, &intent).await? {
-                    positions::uncovered(tx, tenant, &run, format!("uncovered:{key}"), &reason)
-                        .await?;
+                // A refused shrink leaves the stop covering more than needed, never less.
+                if claimed.request.qty >= intent.view.quantity {
+                    if let Some(run) = run_of(tx, &intent).await? {
+                        positions::uncovered(tx, tenant, &run, format!("uncovered:{key}"), &reason)
+                            .await?;
+                    }
                 }
             } else if live {
                 trace(
@@ -1620,37 +1710,86 @@ pub async fn abandon_in_flight(
             .bind(epoch)
             .fetch_all(&mut **tx)
             .await?;
-            for (id, command, attempt) in &rows {
-                sqlx::query(
-                    "UPDATE desk.dispatch_attempt SET outcome = 'unknown',
-                            completed_at = clock_timestamp()
-                      WHERE tenant_id = $1 AND intent_id = $2 AND event_type = $3
-                        AND attempt_no = $4",
-                )
-                .bind(tenant.as_uuid())
-                .bind(id)
-                .bind(command)
-                .bind(attempt)
-                .execute(&mut **tx)
-                .await?;
-                publish(tx, *id, command).await?;
-                let Some(intent) = load_intent(tx, account, Some(*id), None).await? else {
-                    continue;
-                };
-                if !positions::is_live(intent.view.state.as_str()) {
-                    continue;
-                }
-                if intent.view.state == OrderState::Submitting {
-                    let view = applied(&intent.view, &OrderEvent::SendTimedOut);
-                    save_view(tx, &view).await?;
-                }
-                unknown_break(tx, tenant, account, &intent, command, "writer stopped").await?;
-            }
+            abandon_rows(tx, tenant, account, &rows, "writer stopped").await?;
             Ok(rows.len())
         }
         .boxed()
     })
     .await
+}
+
+/// R-D 3: commands of the current writer that have been in flight for longer than `older_than`
+/// become unknown, as at a restart. Recording the venue's answer can fail after the call went out
+/// (a database error, a dropped connection); the attempt would then stay `in_flight` and the
+/// order `submitting` until the next restart. `older_than` is the send deadline plus a margin; the
+/// worker calls this from its periodic sweep (the reconciler tick) with the current epoch. A late
+/// answer that still arrives finds the attempt no longer in flight and is ignored (the reconciler
+/// owns the order then).
+pub async fn abandon_stale_in_flight(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    epoch: i64,
+    older_than: std::time::Duration,
+) -> Result<usize, StorageError> {
+    let secs = older_than.as_secs_f64();
+    tx::with_retry(pool, tenant, move |tx| {
+        async move {
+            let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+                "SELECT intent_id, event_type, attempt_no FROM desk.dispatch_attempt
+                  WHERE tenant_id = $1 AND account_id = $2 AND outcome = 'in_flight'
+                    AND writer_epoch = $3
+                    AND started_at <= clock_timestamp() - make_interval(secs => $4)
+                  ORDER BY started_at FOR UPDATE",
+            )
+            .bind(tenant.as_uuid())
+            .bind(account.as_uuid())
+            .bind(epoch)
+            .bind(secs)
+            .fetch_all(&mut **tx)
+            .await?;
+            abandon_rows(tx, tenant, account, &rows, "no outcome recorded").await?;
+            Ok(rows.len())
+        }
+        .boxed()
+    })
+    .await
+}
+
+async fn abandon_rows(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    rows: &[(Uuid, String, i32)],
+    reason: &str,
+) -> Result<(), StorageError> {
+    for (id, command, attempt) in rows {
+        sqlx::query(
+            "UPDATE desk.dispatch_attempt SET outcome = 'unknown',
+                    completed_at = clock_timestamp()
+              WHERE tenant_id = $1 AND intent_id = $2 AND event_type = $3
+                AND attempt_no = $4",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id)
+        .bind(command)
+        .bind(attempt)
+        .execute(&mut **tx)
+        .await?;
+        publish(tx, *id, command).await?;
+        let Some(intent) = load_intent(tx, account, Some(*id), None).await? else {
+            continue;
+        };
+        if !positions::is_live(intent.view.state.as_str()) {
+            continue;
+        }
+        if intent.view.state == OrderState::Submitting {
+            let view = applied(&intent.view, &OrderEvent::SendTimedOut);
+            save_view(tx, &view).await?;
+        }
+        unknown_break(tx, tenant, account, &intent, command, reason).await?;
+    }
+    Ok(())
 }
 
 /// Orders with an unresolved broker outcome.
@@ -1770,6 +1909,66 @@ async fn lookup_tx(
             .await?;
             return Ok(Resolution::Resolved);
         }
+        // R-D 4: an entry the venue has never shown, past its wall-clock expiry plus a grace
+        // period, is over: it can no longer be sent (the recheck would expire it), so it ends as
+        // not sent, its reservation is released and the break is resolved.
+        if intent.kind == "entry"
+            && intent.view.state == OrderState::SubmissionUnknown
+            && intent.view.filled_qty == 0
+            && intent.view.broker_order_id.is_none()
+        {
+            let lapsed: bool = sqlx::query_scalar(
+                "SELECT expires_at + make_interval(secs => $3) <= clock_timestamp()
+                   FROM desk.order_intent WHERE tenant_id = $1 AND intent_id = $2",
+            )
+            .bind(tenant.as_uuid())
+            .bind(id)
+            .bind(UNKNOWN_ENTRY_GRACE_SECS)
+            .fetch_one(&mut **tx)
+            .await?;
+            if lapsed {
+                // R-D 4: try to cancel it by client order id first (the venue may hold an order
+                // it answered "not found" for); end it only on a lookup that still finds nothing
+                // after that cancel went out.
+                let (tried, any) = unknown_cancel_attempts(tx, id).await?;
+                if !tried {
+                    if !any {
+                        positions::queue(tx, id, CANCEL).await?;
+                    }
+                    return Ok(Resolution::StillUnknown);
+                }
+                sqlx::query(
+                    "UPDATE desk.outbox SET published_at = clock_timestamp()
+                      WHERE tenant_id = $1 AND intent_id = $2 AND published_at IS NULL",
+                )
+                .bind(tenant.as_uuid())
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+                set_native_status(tx, id, "expired_not_sent").await?;
+                trace(
+                    tx,
+                    tenant,
+                    &intent,
+                    EventType::OrderRejected,
+                    format!("order.rejected:{id}"),
+                    "The entry was never found at the venue and has expired; its reservation was released.",
+                    json!({ "reason": "expired_not_sent" }),
+                )
+                .await?;
+                let view = applied(&intent.view, &OrderEvent::Expired);
+                settle_order(tx, tenant, account, &intent, &view).await?;
+                positions::resolve_break(
+                    tx,
+                    account,
+                    "unknown_submission",
+                    &reference,
+                    "not found at the venue after the intent expired; ended as not sent",
+                )
+                .await?;
+                return Ok(Resolution::Resolved);
+            }
+        }
         // A protective, exit or flatten order is sent again (R2-3): a duplicate is answered with
         // the venue's order, and leaving it unknown would freeze every sell of the run. An entry
         // at a real venue is not: a venue that is behind answers "not found" for an order it
@@ -1805,6 +2004,24 @@ async fn lookup_tx(
         .await?;
         return Ok(Resolution::Resend);
     };
+    // R-D 1: the venue ended the order, but it filled more than the desk has booked. Ending it
+    // now would release the reservation and make the run terminal before the late fill opens a
+    // position nothing supervises. The order stays as it is (the venue knows it, so the id is
+    // kept) until the fill sync has booked those shares; the next lookup ends it.
+    if live
+        && order.filled_qty > intent.view.filled_qty
+        && matches!(
+            order.status.as_str(),
+            "canceled" | "expired" | "rejected" | "done_for_day"
+        )
+    {
+        set_broker_order_id(tx, id, &order.broker_order_id).await?;
+        // The venue's final word: the order no longer works there, so nothing of the run waits
+        // behind it (`entry_working`); a fill that can never be booked must not freeze the
+        // run's stop, exits and flatten for good.
+        set_native_status(tx, id, &order.status).await?;
+        return Ok(Resolution::StillUnknown);
+    }
     positions::resolve_break(
         tx,
         account,
@@ -1863,7 +2080,13 @@ async fn lookup_tx(
         if view.state == OrderState::ReplacePending && order.qty > 0 {
             set_quantity(tx, &mut view, order.qty).await?;
         }
-        view.state = working(view.filled_qty);
+        // R-D 5: the venue still works an order whose cancel had an unknown outcome (or was
+        // abandoned): the cancel did not happen, and it is safe to send again.
+        if view.state == OrderState::CancelPending && last_cancel_unknown(tx, id).await? {
+            positions::queue(tx, id, CANCEL).await?;
+        } else {
+            view.state = working(view.filled_qty);
+        }
     }
     let accepted = view.state != OrderState::Rejected;
     // A stop the venue rejected after accepting it (R2-14).
@@ -1898,6 +2121,61 @@ async fn lookup_tx(
         }
     }
     Ok(Resolution::Resolved)
+}
+
+/// `(tried, any)` for the cancel of an entry of unknown fate: whether a cancel attempt has gone
+/// to the venue and been answered (a local or transient refusal does not count: it never
+/// reached it), and whether any cancel attempt, in flight or not, exists.
+async fn unknown_cancel_attempts(
+    tx: &mut Tx<'_>,
+    intent: Uuid,
+) -> Result<(bool, bool), StorageError> {
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(bool_or(outcome <> 'in_flight'
+                    AND COALESCE(native_status, '') NOT LIKE 'transient:%'
+                    AND COALESCE(native_status, '') NOT LIKE 'local:%'), false),
+                count(*) > 0
+           FROM desk.dispatch_attempt
+          WHERE tenant_id = desk.current_tenant() AND intent_id = $1 AND event_type = $2",
+    )
+    .bind(intent)
+    .bind(CANCEL)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// R-D 4: an entry that was never shown by the venue, has no venue id and no fill, is past its
+/// wall-clock expiry plus the grace period and has not yet had its one cancel answered.
+async fn unknown_entry_cancel_due(tx: &mut Tx<'_>, intent: &Intent) -> Result<bool, StorageError> {
+    if intent.kind != "entry"
+        || intent.view.filled_qty != 0
+        || intent.view.broker_order_id.is_some()
+    {
+        return Ok(false);
+    }
+    let lapsed: bool = sqlx::query_scalar(
+        "SELECT expires_at + make_interval(secs => $2) <= clock_timestamp()
+           FROM desk.order_intent WHERE tenant_id = desk.current_tenant() AND intent_id = $1",
+    )
+    .bind(intent.id)
+    .bind(UNKNOWN_ENTRY_GRACE_SECS)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(lapsed && !unknown_cancel_attempts(tx, intent.id).await?.0)
+}
+
+/// Whether the newest cancel attempt of the order ended with an unknown outcome.
+async fn last_cancel_unknown(tx: &mut Tx<'_>, intent: Uuid) -> Result<bool, StorageError> {
+    let outcome: Option<String> = sqlx::query_scalar(
+        "SELECT outcome FROM desk.dispatch_attempt
+          WHERE tenant_id = desk.current_tenant() AND intent_id = $1 AND event_type = $2
+          ORDER BY attempt_no DESC LIMIT 1",
+    )
+    .bind(intent)
+    .bind(CANCEL)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(outcome.as_deref() == Some("unknown"))
 }
 
 /// Records a rejection the venue reported after it had accepted the order, as a business

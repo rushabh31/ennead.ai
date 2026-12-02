@@ -42,7 +42,8 @@ export default function Guard() {
 
   const orders = journal.data;
   const items = (orders?.items ?? []).filter((i) => ACTIVE.includes(i.status));
-  const working = items.find((i) => i.status === 'Accepted');
+  // R-H 5: a partly filled entry still rests at the gateway with leaves; it can be cancelled like an unfilled one
+  const working = items.find((i) => i.status === 'Accepted' || i.orders.some((o) => o.kind === 'entry' && o.leaves_qty > 0 && o.cancelable));
   const held = items.find((i) => i.shares_held > 0);
   // an unreadable journal must never block pausing (a risk-reducing action): without it the button pauses
   const allPaused = !!orders && allEntriesPaused(orders.account, store.mandates);
@@ -79,9 +80,11 @@ export default function Guard() {
   const cancel = () =>
     run(async () => {
       if (!accountId) return;
-      await guardApi.cancelWorking(accountId);
+      const res = await guardApi.cancelWorking(accountId);
       await changed();
-      toast('Working order cancelled');
+      // R-H 4: the server answered "requested" (cancel_pending); say how many it admitted, not that they are gone
+      const n = res.canceled.length;
+      toast(n ? `Cancel requested for ${n} working order${n === 1 ? '' : 's'}.` : 'No working order was cancelled.');
     });
   const flatten = () => {
     if (!accountId || !held) return;

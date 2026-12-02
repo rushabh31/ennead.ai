@@ -46,16 +46,28 @@ test.describe('[trading][mandates] create', () => {
     await expect(form(page).getByLabel('Daily loss ceiling · USD')).toHaveValue('100.00');
     await expect(form(page).getByLabel('Daily model budget · USD')).toHaveValue('3.00');
     await expect(form(page).getByLabel('Approved strategy')).toHaveValue('Event continuation');
-    await expect(form(page).getByLabel('Execution authority')).toHaveValue('Review every proposal');
+    // Ennead_10: a new mandate defaults to Automatic execution (reference mandateForm: authority:AUTO)
+    await expect(form(page).getByLabel('Execution authority')).toHaveValue('Automatic execution');
     await expect(form(page).getByLabel('Approved strategy').locator('option')).toHaveText(['Event continuation', 'Range breakout', 'Trend following']);
-    await expect(form(page).getByLabel('Execution authority').locator('option')).toHaveText(['Review every proposal', 'Automatic execution', 'Research only']);
+    await expect(form(page).getByLabel('Execution authority').locator('option')).toHaveText(['Automatic execution', 'Review every proposal', 'Research only']);
     await expect(d).toContainText('Funds this mandate may reserve from the paper account.');
     await expect(d).toContainText('Loss if the stop fills at its trigger.');
     await expect(d).toContainText(/Resets 16:00 ET/);
-    await expect(d).toContainText('Review every proposal asks you in the Agent Room before any order is sent.');
+    await expect(d).toContainText('Automatic execution lets the crew trade on its own inside these limits. Review every proposal asks you before any order is sent.');
     await page.keyboard.press('Escape');
     await expect(d).toBeHidden();
     await expect(opener).toBeFocused();
+  });
+
+  // deviation form-new-mandate-authority-live: the reference defaults to Automatic execution in both books; a new LIVE
+  // mandate never starts there (widening live authority is a Live access step)
+  test('in the live book a new mandate defaults to Review every proposal', async ({ page }) => {
+    await open(page, 'mandates');
+    await switchBook(page, 'Live');
+    await main(page).getByRole('button', { name: 'Create mandate' }).click();
+    await expect(dialog(page).getByRole('heading', { name: 'Create mandate' })).toBeVisible();
+    await expect(form(page).getByLabel('Execution authority')).toHaveValue('Review every proposal');
+    await expect(form(page).getByLabel('Execution authority').locator('option')).toHaveText(['Automatic execution', 'Review every proposal', 'Research only']);
   });
 
   test('valid limits: a second tile appears with the entered values and survives a reload; the dialog closes', async ({ page }) => {

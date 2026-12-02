@@ -107,6 +107,33 @@ pub struct RelativeExitPolicy {
     /// Optional Target 2. Absent is never serialised, so existing manifests keep their bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_target: Option<RelativeFinalTarget>,
+    /// Optional ATR chandelier trail. Absent is never serialised, so existing manifests keep their
+    /// bytes and their fixed trailing level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chandelier: Option<RelativeChandelier>,
+}
+
+/// ATR chandelier trail (LeBeau): at each bar close of a held Market position the trailing level
+/// is raised to `highest close since entry - atr_mult * ATR(atr_period)`, never lowered
+/// (`signals::exits::chandelier_level`). The trailing exit then sells the remainder on the first
+/// close at or below it, so a move in the position's favour is locked in as it happens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelativeChandelier {
+    pub atr_period: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub atr_mult: Decimal,
+}
+
+/// Bounds of a chandelier trail: `2 <= atr_period <= 100`, `0 < atr_mult <= 10`.
+pub fn check_chandelier(ch: &RelativeChandelier) -> Result<(), &'static str> {
+    if !(2..=100).contains(&ch.atr_period) {
+        return Err("chandelier.atr_period must be in [2, 100]");
+    }
+    if ch.atr_mult <= Decimal::ZERO || ch.atr_mult > Decimal::from(10) {
+        return Err("chandelier.atr_mult must be in (0, 10]");
+    }
+    Ok(())
 }
 
 /// The 422 VALIDATION message for a final target with nothing left after the scale-out.
@@ -260,6 +287,11 @@ impl StrategyManifest {
         if let Some(rel) = &self.relative_exit {
             if let Err(e) = check_relative_final_target(rel) {
                 return invalid(&format!("relative_exit.final_target: {e}"));
+            }
+            if let Some(ch) = &rel.chandelier {
+                if let Err(e) = check_chandelier(ch) {
+                    return invalid(&format!("relative_exit.{e}"));
+                }
             }
         }
         Ok(())

@@ -19,6 +19,76 @@ async fn health_is_public_and_ready(pool: PgPool) {
     );
 }
 
+/// R-G 4 / R-H 2: the report states the operator flag and the live egress it really has. Flag
+/// off: `live_trading` false, mode paper. Flag on but live access not ready: the flag shows, live
+/// egress stays disabled (egress.live is `enabled` only when the flag is on and live access is
+/// ready).
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn health_report_states_the_operator_flag_and_live_egress(pool: PgPool) {
+    let app = TestApp::new(pool.clone()).await;
+    let (_, body) = app.get("/v1/admin/health-report").await;
+    assert_eq!(body["live_trading"], false, "{body}");
+    assert_eq!(body["mode"], "paper");
+    assert_eq!(body["egress"]["live"], "disabled");
+    let flagged = TestApp::with_state(pool, |state| {
+        state.cfg = std::sync::Arc::new(crate::ApiConfig {
+            live_trading: true,
+            ..crate::testkit::test_config("test-service-token")
+        });
+    })
+    .await;
+    let (status, body) = flagged.get("/v1/admin/health-report").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["live_trading"], true, "{body}");
+    // `mode` is the configured DESK_MODE, not the operator flag
+    assert_eq!(body["mode"], "paper");
+    assert_eq!(body["egress"]["live"], "disabled");
+    assert_eq!(body["live"]["mode"], "full", "{body}");
+    assert_eq!(body["live"]["operator_enabled"], true);
+    assert_eq!(body["live"]["live_ready"], false);
+    // facts the server cannot state today are absent (unknown), never reported healthy
+    for key in ["worker_healthy", "venue_break", "build"] {
+        assert!(body["live"].get(key).is_none(), "{key}: {body}");
+    }
+}
+
+/// The `live` block of the health report: flag off without exposure is `off`, flag off with live
+/// exposure is `exits_only`, flag on is `full`.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn health_report_live_block_follows_the_live_mode(pool: PgPool) {
+    let app = TestApp::new(pool.clone()).await;
+    let (status, body) = app.get("/v1/admin/health-report").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["live"]["mode"], "off", "{body}");
+    assert_eq!(body["live"]["operator_enabled"], false);
+    assert_eq!(body["live"]["live_ready"], false);
+    sqlx::query(
+        "INSERT INTO desk.position_episode (tenant_id, episode_id, account_id, environment,
+           mandate_id, run_id, instrument_id, strategy_version_id, exit_policy, held_qty,
+           desired_protective_qty, confirmed_protective_qty, state, opened_at)
+         VALUES ($1, gen_random_uuid(), $2, 'live', $3, gen_random_uuid(), 'AAPL',
+           'event-continuation@6', '{}', 5, 5, 0, 'open', now())",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(app.seeded.ids.live_account.as_uuid())
+    .bind(app.seeded.ids.mandate.as_uuid())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (_, body) = app.get("/v1/admin/health-report").await;
+    assert_eq!(body["live"]["mode"], "exits_only", "{body}");
+    assert_eq!(body["mode"], "paper");
+    let flagged = TestApp::with_state(pool, |state| {
+        state.cfg = std::sync::Arc::new(crate::ApiConfig {
+            live_trading: true,
+            ..crate::testkit::test_config("test-service-token")
+        });
+    })
+    .await;
+    let (_, body) = flagged.get("/v1/admin/health-report").await;
+    assert_eq!(body["live"]["mode"], "full", "{body}");
+}
+
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn health_report_tracks_heartbeats(pool: PgPool) {
     let app = TestApp::new(pool).await;
@@ -138,4 +208,65 @@ async fn reconcile_and_egress_delegate_to_the_account_worker(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["egress_enabled"], false);
+}
+
+/// R-G 4: `feed.kind` is the API's own view from stored data. `market` only while the worker's
+/// newest successful quotes, trades or bars poll is recent; a stale success, a failed poll or a
+/// news/calendar-only success stays `fixture`.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn health_report_feed_is_market_only_after_a_recent_successful_poll(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let path = "/v1/admin/health-report";
+    let poll = |kind: &'static str, success: Option<&'static str>, error: Option<&'static str>| {
+        let pool = app.pool.clone();
+        let tenant = app.seeded.ids.tenant;
+        let connection = app.seeded.ids.connections[1];
+        async move {
+            sqlx::query(&format!(
+                "INSERT INTO desk.market_feed_status (tenant_id, connection_id, feed_kind,
+                   last_attempt_at, last_success_at, last_error, consecutive_failures)
+                 VALUES ($1, $2, $3, now(), {}, $4, 0)
+                 ON CONFLICT (tenant_id, connection_id, feed_kind) DO UPDATE SET
+                   last_attempt_at = EXCLUDED.last_attempt_at,
+                   last_success_at = EXCLUDED.last_success_at, last_error = EXCLUDED.last_error",
+                success.map_or("NULL".to_string(), |ago| format!(
+                    "now() - interval '{ago}'"
+                ))
+            ))
+            .bind(tenant.as_uuid())
+            .bind(connection.as_uuid())
+            .bind(kind)
+            .bind(error)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let fixture = json!({"kind": "fixture", "healthy": true});
+
+    // A poll that never succeeded, and feeds that carry no prices, are not a market feed.
+    poll("quotes", None, Some("503 from the data API")).await;
+    poll("news", Some("5 seconds"), None).await;
+    poll("calendar", Some("5 seconds"), None).await;
+    let (_, body) = app.get(path).await;
+    assert_eq!(body["feed"], fixture, "{body}");
+
+    // A success that is no longer recent is not a market feed either.
+    poll("bars", Some("20 minutes"), None).await;
+    let (_, body) = app.get(path).await;
+    assert_eq!(body["feed"], fixture, "{body}");
+
+    poll("quotes", Some("30 seconds"), None).await;
+    let (_, body) = app.get(path).await;
+    assert_eq!(body["feed"]["kind"], "market", "{body}");
+    assert_eq!(body["feed"]["name"], "iex", "{body}");
+    assert_eq!(body["feed"]["healthy"], true);
+    assert!(body["feed"]["last_success_at"].is_string(), "{body}");
+    // A recent success whose newest attempt failed: still a market feed, but not healthy.
+    poll("quotes", Some("30 seconds"), Some("timeout")).await;
+    let (_, body) = app.get(path).await;
+    assert_eq!(body["feed"]["kind"], "market", "{body}");
+    assert_eq!(body["feed"]["healthy"], false, "{body}");
+    // The configured mode is unchanged by what is ingested.
+    assert_eq!(body["mode"], "paper");
 }

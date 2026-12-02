@@ -114,6 +114,7 @@ async fn the_trade_update_stream_books_fills_external_trades_and_venue_cancels(o
             reconcile_interval: Duration::from_secs(3600),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: false,
         },
         shutdown.clone(),
     ));
@@ -371,6 +372,7 @@ async fn an_idle_account_keeps_a_live_lease(owner: PgPool) {
             reconcile_interval: Duration::from_secs(3600),
             sim_faults: sim::SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: false,
         },
         shutdown.clone(),
     ));

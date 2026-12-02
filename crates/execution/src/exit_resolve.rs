@@ -77,6 +77,19 @@ pub struct RelativeExitPolicy {
     /// Optional; absent keeps manifests without it parsing and serializing as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_target: Option<RelativeFinalTarget>,
+    /// Optional ATR chandelier trail, applied bar by bar by the supervisor (it ratchets the
+    /// resolved `trailing_exit` level up, never down). Not used by the resolution here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chandelier: Option<RelativeChandelier>,
+}
+
+/// ATR chandelier trail parameters (mirror of `strategy::manifest::RelativeChandelier`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelativeChandelier {
+    pub atr_period: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub atr_mult: Decimal,
 }
 
 /// One entry execution (deduplicated by the caller).

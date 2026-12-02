@@ -6,13 +6,13 @@ import { DeskCallCard } from '../../room/CallCard';
 import { minuteLabel, strategyLabel } from '../../room/data';
 import { tapeRows } from '../../room/model';
 import { useRun } from '../../room/useRun';
-import { useBook } from '../../theme/book';
+import { useStore } from '../../state/store';
 import { useTheme } from '../../theme/theme';
 import { AGlyph, Btn, Empty, Notice, agentColor } from '../../ui/primitives';
 import { actorName, openRun } from './data';
 
 export function ApprovalItem({ runId, displayId, symbol }: { runId: string; displayId: string; symbol: string }) {
-  const { env } = useBook();
+  const { mode: env } = useStore();
   const { theme } = useTheme();
   const { room, error } = useRun(runId, true, 0);
   const rows = room ? tapeRows(room) : [];

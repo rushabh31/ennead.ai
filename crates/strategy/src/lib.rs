@@ -10,9 +10,10 @@ pub mod signals;
 pub use baseline::{build_proposal, sizing_input_for, BaselineContext};
 pub use error::StrategyError;
 pub use manifest::{
-    approved_for, check_final_target, check_relative_final_target, load_manifests,
-    load_manifests_for, EvidencePolicy, FinalTargetError, RelativeExitPolicy, RelativeFinalTarget,
-    StrategyManifest, StrategyManifestLite, FINAL_TARGET_NEEDS_REMAINDER, MARKET_SUBDIR,
+    approved_for, check_chandelier, check_final_target, check_relative_final_target,
+    load_manifests, load_manifests_for, EvidencePolicy, FinalTargetError, RelativeChandelier,
+    RelativeExitPolicy, RelativeFinalTarget, StrategyManifest, StrategyManifestLite,
+    FINAL_TARGET_NEEDS_REMAINDER, MARKET_SUBDIR,
 };
 pub use market_run::{
     market_run_eligibility_for, market_signal, MarketAbstain, MarketSignalAbstain,

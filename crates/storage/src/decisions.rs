@@ -1506,6 +1506,59 @@ pub(crate) struct RunTerms {
     /// A Market proposal is made when its snapshot was taken.
     decided_at: Option<DateTime<Utc>>,
     latest_expiry: DateTime<Utc>,
+    /// The evidence the proposal may cite (R-F F7).
+    evidence: CitableEvidence,
+}
+
+/// What a proposal's `evidence_refs` are checked against (R-F F7): never trusted as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CitableEvidence {
+    /// Refs the run's pinned snapshot allows the proposal to cite.
+    allowed: Vec<String>,
+    /// Whether a proposal that cites nothing is refused.
+    required: bool,
+}
+
+impl CitableEvidence {
+    /// A fixture run: the confirmed releases about the instrument in the pinned snapshot, the
+    /// set the proposal builder and `pin_snapshot` cite. A proposal must cite at least one.
+    fn fixture(
+        fx: &SessionFixture,
+        snapshot: Option<&market::SnapshotManifest>,
+        instrument: &str,
+    ) -> Self {
+        let allowed = snapshot.map_or_else(Vec::new, |snap| {
+            let pinned: Vec<_> = market::evidence_as_of(fx, snap.as_of)
+                .into_iter()
+                .filter(|e| e.instrument_id.as_deref() == Some(instrument))
+                .filter(|e| snap.evidence_refs.contains(&e.r#ref))
+                .collect();
+            market::resolve_syndication(&pinned)
+                .into_iter()
+                .filter(|e| e.confirmed)
+                .map(|e| e.evidence_ref)
+                .collect()
+        });
+        Self {
+            allowed,
+            required: true,
+        }
+    }
+
+    /// A Market run has no fixture evidence: its snapshot pins the vendor news refs the run saw
+    /// at start (`market_runs`), and the server-built proposal cites exactly those. A run that
+    /// saw no news pins none, so only then may the proposal cite nothing.
+    fn market(snapshot_refs: Vec<String>) -> Self {
+        Self {
+            required: !snapshot_refs.is_empty(),
+            allowed: snapshot_refs,
+        }
+    }
+
+    /// Every cited ref is allowed, and something is cited when the run requires it.
+    fn admits(&self, cited: &[String]) -> bool {
+        cited.iter().all(|r| self.allowed.contains(r)) && !(self.required && cited.is_empty())
+    }
 }
 
 /// [`RunTerms`] of a fixture run (its session) or a Market run (its own snapshot).
@@ -1525,6 +1578,7 @@ async fn run_terms(
             snapshot_digest: Some(snap.digest),
             decided_at: Some(snap.terms.as_of),
             latest_expiry: snap.terms.expires_at(),
+            evidence: CitableEvidence::market(snap.evidence_refs),
         });
     }
     let fx = run.session()?;
@@ -1533,6 +1587,17 @@ async fn run_terms(
             .bind(&p.snapshot_id)
             .fetch_optional(&mut **tx)
             .await?;
+    // The run's own pinned snapshot (not the id the proposal names) decides what may be cited.
+    let pinned: Option<Value> =
+        sqlx::query_scalar("SELECT manifest FROM desk.snapshot WHERE snapshot_id = $1")
+            .bind(&run.snapshot_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let pinned: Option<market::SnapshotManifest> =
+        pinned
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| invalid(format!("snapshot manifest: {e}")))?;
     Ok(RunTerms {
         symbol: fx
             .instruments
@@ -1544,6 +1609,7 @@ async fn run_terms(
         snapshot_digest,
         decided_at: None,
         latest_expiry: fx.expires_at(),
+        evidence: CitableEvidence::fixture(fx, pinned.as_ref(), &p.instrument_id),
     })
 }
 
@@ -1598,6 +1664,7 @@ fn check_terms(
             "snapshot_digest",
             Some(p.snapshot_digest.as_str()) == terms.snapshot_digest.as_deref(),
         ),
+        ("evidence_refs", terms.evidence.admits(&p.evidence_refs)),
         (
             "decided_at",
             terms.decided_at.is_none_or(|at| at == p.decided_at),
@@ -2070,6 +2137,57 @@ pub async fn abstain(
     display_bar: u32,
     role: i16,
 ) -> Result<(), StorageError> {
+    abstain_with(
+        pool,
+        tenant,
+        None,
+        run,
+        reason_code,
+        message,
+        display_bar,
+        role,
+    )
+    .await
+}
+
+/// `abstain` for the account's writer: refused with `Fenced` inside the same transaction unless
+/// `epoch` is still the account's writer epoch (R-D 11).
+#[allow(clippy::too_many_arguments)]
+pub async fn abstain_fenced(
+    pool: &PgPool,
+    tenant: TenantId,
+    account: AccountId,
+    epoch: i64,
+    run: RunId,
+    reason_code: &str,
+    message: &str,
+    display_bar: u32,
+    role: i16,
+) -> Result<(), StorageError> {
+    abstain_with(
+        pool,
+        tenant,
+        Some((account, epoch)),
+        run,
+        reason_code,
+        message,
+        display_bar,
+        role,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn abstain_with(
+    pool: &PgPool,
+    tenant: TenantId,
+    fence: Option<(AccountId, i64)>,
+    run: RunId,
+    reason_code: &str,
+    message: &str,
+    display_bar: u32,
+    role: i16,
+) -> Result<(), StorageError> {
     // A wall-clock (Market) run's bars are session minutes 0..389; fixture sessions have 0..23.
     let refuse = || {
         api(
@@ -2084,6 +2202,9 @@ pub async fn abstain(
     tx::with_retry(pool, tenant, move |t| {
         let args = args.clone();
         async move {
+            if let Some((account, epoch)) = fence {
+                crate::lease::check(t, account, epoch).await?;
+            }
             let head = load_run(t, run).await?;
             if head.simulated && display_bar > 23 {
                 return Err(refuse());
@@ -2427,16 +2548,8 @@ async fn pin_snapshot(
         serde_json::from_value(stored).map_err(|e| invalid(format!("snapshot manifest: {e}")))?;
     // Cite what the new snapshot confirms about the instrument (as the proposal builder does):
     // a revised source replaces the one the original decision cited.
-    let pinned: Vec<_> = market::evidence_as_of(fx, stored.as_of)
-        .into_iter()
-        .filter(|e| e.instrument_id.as_deref() == Some(proposal.instrument_id.as_str()))
-        .filter(|e| stored.evidence_refs.contains(&e.r#ref))
-        .collect();
-    proposal.evidence_refs = market::resolve_syndication(&pinned)
-        .into_iter()
-        .filter(|e| e.confirmed)
-        .map(|e| e.evidence_ref)
-        .collect();
+    proposal.evidence_refs =
+        CitableEvidence::fixture(fx, Some(&stored), &proposal.instrument_id).allowed;
     if proposal.evidence_refs.is_empty() {
         return Err(api(
             ErrorCode::PolicyRejected,
@@ -2605,5 +2718,49 @@ mod tests {
         };
         assert_eq!(e.code, ErrorCode::PolicyRejected);
         assert_eq!(e.message, NATIVE_PROTECTION_MESSAGE);
+    }
+
+    fn refs(r: &[&str]) -> Vec<String> {
+        r.iter().map(|r| r.to_string()).collect()
+    }
+
+    /// R-F F7, Market: a proposal cites only the news refs its run's snapshot pinned.
+    #[test]
+    fn decisions_market_evidence_is_a_subset_of_the_run_snapshot() {
+        let seen = CitableEvidence::market(refs(&["N-1", "N-2"]));
+        assert!(seen.admits(&refs(&["N-1", "N-2"])));
+        assert!(seen.admits(&refs(&["N-2"])));
+        assert!(!seen.admits(&refs(&["N-3"])));
+        assert!(!seen.admits(&refs(&["N-1", "N-3"])));
+        assert!(!seen.admits(&[]), "a snapshot with news is cited");
+        // A run that saw no news pins none: the server-built proposal cites nothing.
+        let quiet = CitableEvidence::market(Vec::new());
+        assert!(quiet.admits(&[]));
+        assert!(!quiet.admits(&refs(&["N-1"])));
+    }
+
+    /// R-F F7, fixture: only confirmed releases about the instrument in the pinned snapshot.
+    #[test]
+    fn decisions_fixture_evidence_is_the_confirmed_releases_of_the_snapshot() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let fx = market::load_by_id(&fixtures, domain::enums::FixtureId::EarningsSession)
+            .expect("fixture");
+        let snap = market::freeze(&fx, fx.decision_cutoff, &[]);
+        let kite = CitableEvidence::fixture(&fx, Some(&snap), "SYN:KITE");
+        assert_eq!(kite.allowed, ["E-14@1"]);
+        assert!(kite.admits(&refs(&["E-14@1"])));
+        for bad in [
+            &[][..],
+            &["E-14S1@1"],
+            &["E-90@1"],
+            &["E-14@2"],
+            &["E-14@1", "X"],
+        ] {
+            assert!(!kite.admits(&refs(bad)), "{bad:?}");
+        }
+        // No snapshot, or another instrument: nothing can be cited, so nothing is admitted.
+        assert!(!CitableEvidence::fixture(&fx, None, "SYN:KITE").admits(&refs(&["E-14@1"])));
+        let other = CitableEvidence::fixture(&fx, Some(&snap), "SYN:NONE");
+        assert!(other.allowed.is_empty() && !other.admits(&[]));
     }
 }

@@ -132,6 +132,18 @@ describe('CrewView', () => {
     expect(document.querySelector('.ctlrow .meta')!.textContent).toBe(`${d.label(10)} ET · 1 handoff so far · latest: Coordinator → News, release verified`);
   });
 
+  // deviation: room-crew-auto-sending-line-real
+  test('real-stack copy on an automatic run: the Planning thought is the planner event summary, not the mock sentence', () => {
+    // crates/storage runs_room.rs `thoughts()`: one thought per research role event, its summary, with no branch on the
+    // mandate's authority. The fixture provider's planner summary (fixtures/earnings-session/session.json
+    // fixture_provider_outputs.portfolio_planner.summary) is the same on a review and on an automatic run.
+    const summary = 'Sized 40 whole shares at a $50.05 entry limit and $2,003 reservation.';
+    render(view(withExtras(d, { thoughts: [thought(10, 10, 6, summary, { origin: 'fixture', untrusted: false })] }), 10));
+    expect(say(6)).toBe(summary);
+    expect(document.body.textContent).not.toContain('so I am sending it');
+    expect(document.body.textContent).not.toContain('so I am asking you');
+  });
+
   test('no handoffs: the empty copy and "0 handoffs so far"', () => {
     render(view(withExtras(d, { handoffs: [] }), 2));
     expect(document.querySelector('[aria-label="Handoffs"] .empty')!.textContent).toBe('No handoffs yet at this point in the run.');

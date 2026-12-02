@@ -78,7 +78,7 @@ What `restore` does, in order:
 </Step>
 <Step>
 
-**Check the stack.** `deploy/.env` must exist ("run deskctl init first"). If `api`, `account-worker` or `research` is running, restore refuses ("the desk is running: restore needs a new stack (docker compose down -v)").
+**Check the stack.** `deploy/.env` must exist ("run deskctl init first"). If any container of the Compose project is running (every service, overlays such as `account-worker-live` included), restore refuses ("the desk is running ... restore needs a new stack (docker compose down -v)").
 
 </Step>
 <Step>
@@ -98,7 +98,7 @@ What `restore` does, in order:
 </Step>
 <Step>
 
-**Fence everything.** In one transaction it sets `egress_enabled = false` and increments `writer_epoch` on every `desk.account`, and expires every `desk.account_writer_lease` immediately. Any earlier writer is fenced by the higher epoch, and nothing can reach a broker until an operator reconciles.
+**Fence everything.** In one transaction it sets `egress_enabled = false` and increments `writer_epoch` on every `desk.account`, and expires every `desk.account_writer_lease` immediately. Any earlier writer is fenced by the higher epoch, and nothing can reach a broker until an operator reconciles. The same transaction revokes live access: on every live account it turns entries off (with a disabled reason), clears the unlock and records the revoke ("restored from backup", with an audit event). A backup never brings back an unlocked live account.
 
 </Step>
 <Step>
@@ -128,7 +128,9 @@ What `restore` does, in order:
 
 <Callout type="warn" title="Live accounts after a restore">
 
-A restore never re-enables live. Egress is disabled on every account, and live orders additionally need `DESK_LIVE_TRADING=enabled`, an unexpired and unrevoked authority and an active Alpaca live connection. Alpaca live has never been exercised against the real service, so there is no tested live recovery procedure. Treat any live account as needing a fresh review.
+A restore never re-enables live. Egress is disabled on every account, the live unlock is cleared and the live authority is revoked ("restored from backup"), and live orders additionally need `DESK_LIVE_TRADING=enabled`, an unexpired and unrevoked authority and an active Alpaca live connection. Alpaca live has never been exercised against the real service, so there is no tested live recovery procedure. Treat any live account as needing a fresh review.
+
+`deskctl reconcile` handles paper accounts only. For each live account it prints that the account was skipped: its egress stays disabled, so even stops and exits cannot leave until you compare the books with the broker and enable them yourself (`POST /v1/admin/accounts/{id}/reconcile`, then `POST /v1/admin/accounts/{id}/egress` with `enable: true` and a disposition; scope `admin:operate`). New live entries need GO LIVE again.
 
 </Callout>
 

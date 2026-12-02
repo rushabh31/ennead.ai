@@ -40,6 +40,8 @@ pub(crate) async fn venue(
         anyhow::bail!("the live keys reach another Alpaca account: live lease released");
     }
     let mut cash_broker = None;
+    let mut deferred: Option<anyhow::Error> = None;
+    let mut fills_failed = false;
     let binding = if crate::shared(ctx.cfg.gateway) {
         crate::shared_binding_of(ctx, tenant, account).await?
     } else {
@@ -52,17 +54,77 @@ pub(crate) async fn venue(
             .into_iter()
             .find_map(|(a, env)| (a == account).then_some(env))
         {
-            booking::sync_shared(ctx, tenant, account, env, ctx.adapter.as_ref()).await?;
-            crate::feed::check_working(ctx, tenant, account, env).await?;
+            // R-D 7: a failed read of the venue is remembered, not fatal: the unresolved
+            // orders of the sessions below are still looked up, and the sweep reports the
+            // failure at its end (without stamping a broker read).
+            let fills = booking::sync_shared(ctx, tenant, account, env, ctx.adapter.as_ref()).await;
+            if let Err(error) = fills {
+                // The order lookups below would settle orders before their fills are booked:
+                // they wait for a sweep whose fill sync worked.
+                fills_failed = true;
+                deferred = defer(deferred, error)?;
+            }
+            if let Err(error) = crate::feed::check_working(ctx, tenant, account, env).await {
+                deferred = defer(deferred, error)?;
+            }
             // Only a clear binding is compared: an ambiguous one already holds a break open.
             if binding == storage::booking::VenueBinding::Bound {
-                cash_broker = compare_shared(ctx, tenant, account).await;
+                // W10-2: a venue whose account, positions or open orders cannot be read was
+                // not compared: the sweep failed (no broker read is stamped, and the caller
+                // holds `venue:sweep_failed`). The order lookups below still run.
+                match compare_shared(ctx, tenant, account).await {
+                    Ok(cash) => cash_broker = Some(cash),
+                    Err(error) => deferred = defer(deferred, error)?,
+                }
             }
         }
     }
     // Only sessions traded here: after a routing switch this venue knows nothing of the others.
     for run_id in
         storage::connections::venue_runs(&ctx.pool, tenant, account, ctx.cfg.gateway).await?
+    {
+        if fills_failed {
+            break;
+        }
+        match venue_run(ctx, tenant, account, run_id, epoch).await {
+            Ok(()) => {}
+            Err(error) => deferred = defer(deferred, error)?,
+        }
+    }
+    if let Some(error) = deferred {
+        // The local books are still checked (a break opened there is the point of the sweep),
+        // but no broker read is recorded for a sweep that could not read the venue.
+        if let Err(books) = sweep(&ctx.pool, tenant, account).await {
+            tracing::warn!(%books, %account, "local books not checked after a failed venue sweep");
+        }
+        return Err(error);
+    }
+    storage::reconcile::record_broker_read(&ctx.pool, tenant, account, ctx.cfg.gateway).await?;
+    let mut report = sweep(&ctx.pool, tenant, account).await?;
+    report.cash_broker = cash_broker.or(report.cash_broker);
+    Ok(report)
+}
+
+/// Keeps the first failure of a sweep to report at its end; a fence ends the sweep at once.
+fn defer(
+    deferred: Option<anyhow::Error>,
+    error: anyhow::Error,
+) -> anyhow::Result<Option<anyhow::Error>> {
+    if crate::is_fenced(&error) {
+        return Err(error);
+    }
+    tracing::warn!(error = %format!("{error:#}"), "venue sweep step failed");
+    Ok(deferred.or(Some(error)))
+}
+
+/// The part of a sweep that belongs to one session traded on this venue.
+async fn venue_run(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    account: AccountId,
+    run_id: domain::ids::RunId,
+    epoch: i64,
+) -> anyhow::Result<()> {
     {
         let run = storage::clock::run_state(&ctx.pool, tenant, run_id).await?;
         let adapter = gateway::adapter_for(ctx, tenant, &run).await?;
@@ -123,32 +185,53 @@ pub(crate) async fn venue(
             .await?;
         }
     }
-    storage::reconcile::record_broker_read(&ctx.pool, tenant, account, ctx.cfg.gateway).await?;
-    let mut report = sweep(&ctx.pool, tenant, account).await?;
-    report.cash_broker = cash_broker.or(report.cash_broker);
-    Ok(report)
+    Ok(())
 }
 
 /// R2-7: reads the shared broker account's cash, positions and open orders and compares them with
-/// the books. Returns the broker's cash. A venue that cannot be read is only logged (an
-/// unreadable listing also opens a schema-drift break): recovery and the protection of open
-/// positions must not wait for a comparison.
-async fn compare_shared(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) -> Option<String> {
+/// the books. Returns the broker's cash. A venue that cannot be read, or a comparison that could
+/// not be made, is an error (an unreadable listing also opens a schema-drift break): the sweep
+/// that asked for it failed, since nothing was compared. The caller defers the error, so recovery
+/// and the protection of open positions never wait for a comparison.
+pub(crate) async fn compare_shared(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    account: AccountId,
+) -> anyhow::Result<String> {
     let adapter = ctx.adapter.as_ref();
     let read = async {
-        let account = adapter.read_account().await?;
+        let read = adapter.read_account().await?;
+        // R-A 10: a paper account that would accept a short sale is a warning, never a block.
+        if let Err(error) =
+            storage::reconcile::note_paper_shorting(&ctx.pool, tenant, account, read.no_shorting)
+                .await
+        {
+            tracing::warn!(%error, %account, "short-sale setting not recorded");
+        }
+        let account = read;
         let positions = adapter.list_positions().await?;
         let open_orders = adapter.list_open_orders().await?;
-        Ok::<_, BrokerError>(SharedVenueReading {
-            cash: account.cash,
-            positions: positions
-                .into_iter()
-                .map(|p| (p.instrument_id, p.qty))
-                .collect(),
-            open_orders: open_orders.into_iter().map(|o| o.client_order_id).collect(),
-        })
+        // R-A 6: each order's desk symbol, when the venue reports one (a missing one fails
+        // closed in the comparison).
+        let order_symbols: Vec<(String, String)> = open_orders
+            .iter()
+            .filter_map(|o| Some((o.client_order_id.clone(), o.symbol.clone()?)))
+            .collect();
+        Ok::<_, BrokerError>((
+            SharedVenueReading {
+                cash: account.cash,
+                // R-A 2: under the venue's own symbol; the comparison maps each desk
+                // instrument forward to it.
+                positions: positions
+                    .into_iter()
+                    .map(|p| (p.venue_key().to_owned(), p.qty))
+                    .collect(),
+                open_orders: open_orders.into_iter().map(|o| o.client_order_id).collect(),
+            },
+            order_symbols,
+        ))
     };
-    let reading = match read.await {
+    let (reading, order_symbols) = match read.await {
         Ok(reading) => reading,
         Err(error) => {
             tracing::warn!(%error, %account, "shared venue not compared");
@@ -165,15 +248,34 @@ async fn compare_shared(ctx: &WorkerCtx, tenant: TenantId, account: AccountId) -
                     tracing::error!(%error, %account, "schema drift not recorded");
                 }
             }
-            return None;
+            return Err(anyhow::Error::new(error).context("shared venue not read"));
         }
     };
-    let cash = Some(reading.cash.round_dp(2).to_string());
-    match storage::reconcile::compare_shared_venue(&ctx.pool, tenant, account, &reading).await {
+    let cash = reading.cash.round_dp(2).to_string();
+    // The map this worker's adapter sends under (configured, extended by the connection's).
+    let sent_under = ctx
+        .cfg
+        .alpaca
+        .as_ref()
+        .map(|alpaca| alpaca.symbol_map.clone())
+        .unwrap_or_default();
+    let compared = storage::reconcile::compare_shared_venue_mapped(
+        &ctx.pool,
+        tenant,
+        account,
+        &reading,
+        &order_symbols,
+        &sent_under,
+    )
+    .await;
+    match compared {
         Ok(balanced) => {
             tracing::debug!(%account, balanced, "shared venue compared");
         }
-        Err(error) => tracing::error!(%error, %account, "shared venue comparison failed"),
+        Err(error) => {
+            tracing::error!(%error, %account, "shared venue comparison failed");
+            return Err(anyhow::Error::new(error).context("shared venue not compared"));
+        }
     }
-    cash
+    Ok(cash)
 }

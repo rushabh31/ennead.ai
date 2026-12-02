@@ -185,6 +185,12 @@ async fn set_mandate_paused(
 ) -> ApiResult<Response> {
     principal.require("risk:pause")?;
     let (tenant, user) = (principal.tenant, principal.user);
+    // The path is exempt from the rate limit because pausing reduces risk; a resume adds it and is limited.
+    if !body.paused {
+        if let Err(refused) = crate::ratelimit::charge_write(&state, tenant) {
+            return Ok(refused);
+        }
+    }
     let mandate = MandateId::from_uuid(mandate);
     let dto = tx::with_retry(&state.pool, tenant, move |t| {
         let reason = body.reason.clone();

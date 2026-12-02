@@ -46,7 +46,7 @@ describe('rail and top bar', () => {
     expect(links.map((a) => a.querySelector('.navlabel')!.textContent)).toEqual(MOCK_ORDER.map((k) => names[k as keyof typeof names]));
     expect(links.filter((a) => a.hasAttribute('aria-current')).map((a) => a.getAttribute('href'))).toEqual(['#orders']);
     expect([...document.querySelectorAll('#nav .navgroup')].map((g) => g.textContent)).toEqual(['Trading', 'Agents & research', 'Administration']);
-    expect($('#nav a.brand').getAttribute('aria-label')).toBe('Ennead home');
+    expect($('#nav a.brand').getAttribute('aria-label')).toBe('Ennead AI home');
     expect($('#nav').className).toBe('rail');
   });
 
@@ -96,8 +96,13 @@ describe('v8 shell: phone brand and the Ask button', () => {
     expect(brand.className).toBe('mbrand');
     expect(brand.getAttribute('href')).toBe('#desk');
     expect(brand.getAttribute('aria-label')).toBe('Ennead home');
-    expect(brand.querySelectorAll('.mark i.on')).toHaveLength(9);
-    expect(brand.querySelector(':scope > b')!.outerHTML).toBe('<b>Ennead</b>');
+    // Ennead_10 brand: the animated nine-dot logo and the wordmark (mock brandHTML)
+    expect(brand.querySelector('svg.logo')!.getAttribute('viewBox')).toBe('0 0 30 30');
+    expect(brand.querySelectorAll('svg.logo circle.lg-dot')).toHaveLength(8);
+    expect(brand.querySelectorAll('svg.logo circle.lg-mid')).toHaveLength(1);
+    expect(brand.querySelectorAll('svg.logo circle.lg-ring')).toHaveLength(1);
+    expect(brand.querySelector('circle.lg-mid')!.getAttribute('style')).toContain('fill: var(--accent)');
+    expect(brand.querySelector(':scope > b')!.outerHTML).toBe('<b class="wordmark">Ennead<span class="ai">AI</span></b>');
     // the rest of the top bar keeps the v8 order
     expect([...$('header.top').children].map((c) => c.className)).toEqual(['mbrand', 'crumb', 'cmd', 'topright']);
   });
@@ -212,13 +217,13 @@ describe('routing', () => {
     const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     const { mock } = await renderApp('desk');
     await navigate(mock, 'mandates');
-    expect(document.title).toBe('Mandates · Ennead');
+    expect(document.title).toBe('Mandates · Ennead AI');
     expect($('#crumb').textContent).toBe('Mandates');
     expect(document.activeElement).toBe($('#main'));
     expect(scroll).toHaveBeenCalledWith(0, 0);
     expect($('#nav a[aria-current=page]').getAttribute('href')).toBe('#mandates');
     await navigate(mock, 'nope');
-    expect(document.title).toBe('Desk · Ennead');
+    expect(document.title).toBe('Desk · Ennead AI');
     expect($('#crumb').textContent).toBe('Desk');
     await navigate(mock, 'guard');
     expect($('#main h1').textContent).toBe('Safety controls');

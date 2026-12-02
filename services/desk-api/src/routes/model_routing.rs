@@ -21,7 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/model-routing/summary", get(get_routing_summary))
         .route("/v1/model-routing/presets", get(list_routing_presets))
         .route(
-            "/v1/model-routing/presets/{key}/stage",
+            "/v1/model-routing/presets/{presetKey}/stage",
             post(stage_routing_preset),
         )
         .route("/v1/model-routing/discard", post(discard_routing))

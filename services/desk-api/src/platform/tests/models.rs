@@ -388,3 +388,26 @@ async fn models_are_tenant_isolated(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+/// W10-4: a model check is created by routes that need `models:test` (probe, profile test), and
+/// reading one needs the same scope. The scope is checked before the row is looked up.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn reading_a_model_check_needs_the_test_scope(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let path = format!("/v1/model-checks/{}", uuid::Uuid::new_v4());
+    let session = |scopes: &'static [&'static str]| {
+        storage::seed::issue_session(
+            &app.pool,
+            app.seeded.ids.tenant,
+            app.seeded.ids.user,
+            scopes,
+            1,
+        )
+    };
+    let without = session(&["research:read", "models:write"]).await.unwrap();
+    let (status, body) = as_token(&app, &without, Method::GET, &path, None, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let with = session(&["models:test"]).await.unwrap();
+    let (status, body) = as_token(&app, &with, Method::GET, &path, None, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}

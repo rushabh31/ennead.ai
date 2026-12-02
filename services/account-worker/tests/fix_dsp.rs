@@ -57,6 +57,7 @@ async fn a_gateway_mismatch_is_refused_locally_and_the_entry_stays_queued(owner:
             reconcile_interval: Duration::from_secs(30),
             sim_faults: SimFaults::default(),
             decision_deadline: Duration::from_secs(345),
+            live_trading: false,
         }),
         clock: Arc::new(domain::time::SystemClock),
         adapter: Arc::new(unused),

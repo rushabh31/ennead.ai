@@ -1,7 +1,7 @@
 /** Route table and hash navigation (reference: docs/design/ennead-reference.html). */
 import { closeDialog } from './shell/dialog';
 
-export const APP = 'Ennead';
+export const APP = 'Ennead AI';
 
 /** Route table of the reference mock (`names`, in rail order: desk first, audit last). */
 export const names = {

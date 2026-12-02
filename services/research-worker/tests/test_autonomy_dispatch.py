@@ -189,12 +189,26 @@ def test_the_team_run_gets_its_outcome_review_so_the_receipt_can_finalise(monkey
             return {}
 
     api, saver = Reviewing(make_ctx()), InMemorySaver()
+    settings = make_settings()
+
+    def review() -> bool:
+        return dispatch.review_run(
+            api,  # type: ignore[arg-type]
+            Gateway(api, settings),  # type: ignore[arg-type]
+            settings,
+            saver,
+            api.ctx.tenant_id,
+            api.ctx.run_id,
+            1,
+        )
+
     # not a team run yet: the review job is not ours
-    assert dispatch.review_run(api, saver, api.ctx.tenant_id, api.ctx.run_id) is False  # type: ignore[arg-type]
+    assert review() is False and api.reviews == []
     assert run_with(api, saver, monkeypatch) is True
     assert saver.get_tuple({"configurable": {"thread_id": thread_id(api.ctx)}}) is not None
-    assert dispatch.review_run(api, saver, api.ctx.tenant_id, api.ctx.run_id) is True  # type: ignore[arg-type]
-    assert api.reviews == [(api.ctx.run_id, None)]
+    assert review() is True
+    assert len(api.reviews) == 1 and api.reviews[0][0] == api.ctx.run_id
+    assert "SYN:KITE" in api.reviews[0][1]
 
 
 def anthropic_ctx(**over: Any):

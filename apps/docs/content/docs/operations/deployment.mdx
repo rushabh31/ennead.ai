@@ -127,7 +127,7 @@ This overlay adds a separate worker `account-worker-live` (profile `live`, gatew
 
 </Callout>
 
-Without `--profile live` the live worker never starts; without the flag it refuses to start. Unset live key files mount `/dev/null`, which also fails closed. Do not treat this overlay as a recommendation: read [Live trading](/docs/live-trading) first and start, if at all, with the smallest limits you can set.
+Without `--profile live` the live worker never starts; without the flag it starts exits-only (stops, exits, cancels and flatten for existing live exposure, never entries). Unset live key files mount `/dev/null`, which also fails closed. Do not treat this overlay as a recommendation: read [Live trading](/docs/live-trading) first and start, if at all, with the smallest limits you can set.
 
 ## Optional local inference
 

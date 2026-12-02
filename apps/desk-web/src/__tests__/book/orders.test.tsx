@@ -82,3 +82,57 @@ describe('orders: actions', () => {
     expect(document.querySelector('#dialog')?.hasAttribute('open')).toBe(true);
   });
 });
+
+describe('orders: the flatten plan is account-wide (R-H 3) and the answer is "requested" (R-H 4)', () => {
+  const open = async (prepare: (m: any) => void) => {
+    const { mock } = await mountRoute('orders', {}, (m) => {
+      driveTo('Open')(m);
+      prepare(m);
+    });
+    await click($('[data-do=flatten][data-arg=R-1042]'));
+    await act(async () => void (await new Promise((d) => setTimeout(d, 30))));
+    return mock;
+  };
+  const twoPositions = (j: any) => ({
+    ...j,
+    lines: [
+      { instrument_id: 'SYN:KITE', sell_qty: 40, held_qty: 40 },
+      { instrument_id: 'SYN:ORLN', sell_qty: 12, held_qty: 12 },
+    ],
+    cancels: ['a', 'b', 'c'],
+    cancel_leaves: [
+      { intent_id: 'a', leaves_qty: 10, kind: 'entry' },
+      { intent_id: 'b', leaves_qty: 5, kind: 'entry' },
+      { intent_id: 'c', leaves_qty: 40, kind: 'protective' },
+    ],
+  });
+
+  test('two open positions: not titled as one instrument, each line labelled, every cancel leaf listed', async () => {
+    await open((m) => m.override('previewFlatten', twoPositions));
+    expect(dialogTitle()).toBe('Flatten all positions');
+    const rows = [...document.querySelectorAll('#dialogBody .row')].map((r) => r.textContent);
+    expect(rows).toEqual(
+      expect.arrayContaining(['Shares to sell · KITE40', 'Shares to sell · ORLN12', 'Working entry to cancel10 shares', 'Working entry to cancel5 shares', 'Protective stop to cancel40 shares']),
+    );
+  });
+
+  test('one position keeps the reference title and rows', async () => {
+    await open(() => undefined);
+    expect(dialogTitle()).toBe('Flatten KITE position');
+    expect(document.querySelectorAll('#dialogBody .row')[0]!.textContent).toBe('Shares to sell40');
+  });
+
+  test('Flatten now says requested with the returned cancel count, and opens no receipt while the run is not Closed', async () => {
+    const mock = await open((m) => {
+      m.override('previewFlatten', twoPositions);
+      m.override('executeFlatten', twoPositions);
+      m.override('getRun', (j: any) => ({ ...j, status: 'Exiting' }));
+    });
+    await click($('[data-do=flattenGo]'));
+    await settled(mock);
+    await act(async () => void (await new Promise((d) => setTimeout(d, 60))));
+    expect($('#toast').textContent).toBe('Flatten requested. 3 working orders are being cancelled. The broker acknowledgement and the fill follow.');
+    expect(document.querySelector('#dialog')?.hasAttribute('open')).toBe(false);
+    expect(dialogTitle()).not.toContain('Closed');
+  });
+});

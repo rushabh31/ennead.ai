@@ -1,6 +1,6 @@
 /**
  * Starts, on 127.0.0.1 with ephemeral ports:
- *  - a static server that serves docs/design/ennead-v8-reference.html byte for byte
+ *  - a static server that serves docs/design/ennead-v10-reference.html byte for byte
  *  - the app (Vite dev server, VITE_MOCK=1) unless PARITY_SUBJECT=ref or PARITY_APP_URL is given
  * The URLs reach the workers through process.env.
  */

@@ -206,8 +206,9 @@ async fn reference_load_is_idempotent(pool: PgPool) {
     let (f, s) = (root().join("fixtures"), root().join("strategies"));
     let first = storage::reference::load(&pool, &f, &s).await.unwrap();
     // Four fixture versions (event-continuation@5 since Ennead_8) plus the four market-only
-    // versions (strategies/market/, BE-STRAT; event-continuation@6 since Ennead_8).
-    assert_eq!(first.strategies, 8);
+    // versions (strategies/market/, BE-STRAT; event-continuation@6 since Ennead_8) plus the seven
+    // TA-library Market versions (ema-crossover ... squeeze-breakout).
+    assert_eq!(first.strategies, 15);
     assert_eq!(first.evidence, 5);
     // 24 marks per fixture session (earnings, earnings-session-t2, wide-spread).
     assert_eq!(first.marks, 72);
@@ -215,7 +216,7 @@ async fn reference_load_is_idempotent(pool: PgPool) {
     assert_eq!((again.strategies, again.evidence, again.marks), (0, 0, 0));
     assert_eq!(
         count(&pool, "SELECT count(*) FROM desk.strategy_version").await,
-        8
+        15
     );
     let fixture_only = format!(
         "SELECT count(*) FROM desk.strategy_version WHERE {}",

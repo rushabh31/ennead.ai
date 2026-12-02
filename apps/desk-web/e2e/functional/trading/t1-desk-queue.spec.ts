@@ -64,19 +64,25 @@ test.describe('[T1][S1] desk queue (mock world)', () => {
     await expect(queue(page).locator('.listrow small')).toHaveText('The crew can research but cannot propose orders until you resume it.');
     await queue(page).getByRole('button', { name: 'Resume entries' }).click();
     await expect(toast(page)).toHaveText('Entries resumed');
-    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText('Nothing needs you right now.');
+    // Ennead_10: the empty queue is the autonomous panel (reference line 1275), here for the declined run (line 1285)
+    await expect(queue(page).locator('.qhead')).toHaveCount(0);
+    await expect(queue(page).getByRole('heading', { level: 2 })).toHaveText('No trade was placed on KITE.');
   });
 
-  test('[T1][D-11] all clear: card, no h1 or nav, announce only after a change', async ({ page }) => {
+  // Ennead_10 (reference lines 1275, 1280-1293): with nothing queued the card is `autoPanel(r)`, not the v8 "All clear"
+  // card: the authority pill, the run's headline, the limits and "Start a new run" / "Edit limits" / the authority toggle.
+  test('[T1][D-11] all clear: the autonomous panel, no h1 or nav, announce only after a change', async ({ page }) => {
     await open(page, 'room');
     await declineBtn(page).click();
     await go(page, 'desk');
     const card = queue(page).locator('section.card.clear');
-    await expect(card.locator('.pill')).toHaveText('All clear');
-    await expect(card.getByRole('heading', { level: 2 })).toHaveText('Nothing needs you right now.');
-    await expect(card.locator('p')).toHaveText('No approvals are waiting and no shares are held.');
-    await expect(card.getByRole('button', { name: 'Start a research run' })).toHaveClass(/primary/);
-    await expect(card.getByText('Open Agent Room')).toBeVisible();
+    await expect(card.locator('.pill')).toHaveText('Review mode · asks before each order'); // a finished run: no "Trading now" pill
+    await expect(card.getByRole('heading', { level: 2 })).toHaveText('No trade was placed on KITE.');
+    await expect(card.locator('.eyebrow')).toHaveText('The limits you set · the crew cannot trade outside them');
+    await expect(card.locator('.quad.quad4 > div')).toHaveCount(4);
+    await expect(card.getByRole('button', { name: 'Start a new run' })).toHaveClass(/primary/);
+    await expect(card.getByRole('button', { name: 'Edit limits' })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Let the crew trade on its own' })).toBeVisible();
     await expect(queue(page).locator('.qhead')).toHaveCount(0);
     await expect(page.locator('[data-do=deskNav]')).toHaveCount(0);
     await expect(announce(page)).not.toHaveText('All clear. Nothing needs you right now.');

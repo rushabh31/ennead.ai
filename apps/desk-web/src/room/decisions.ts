@@ -136,6 +136,8 @@ export async function approve(
   }
   setUi({ reload: Date.now() });
   refetch();
+  // Exact as is: the reference's own announcement (`approve`, reference line 1117: EC()+' order approved. Entry submitted.'),
+  // said when the approval is admitted, as the mock says it before any gateway answer. No deviation row: the copy is the reference's.
   announce((d.live ? 'Live' : 'Paper') + ' order approved. Entry submitted.');
   return { ok: true };
 }

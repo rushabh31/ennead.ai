@@ -13,7 +13,7 @@
     "name": { "type": "string", "description": "Prototype display name: 'Event continuation' | 'Range breakout' | 'Trend following'." },
     "semver": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
-    "implementation": { "type": "string", "enum": ["event_continuation", "range_breakout", "trend_following"] },
+    "implementation": { "type": "string", "enum": ["event_continuation", "range_breakout", "trend_following", "ema_crossover", "opening_range_breakout", "macd_adx_trend", "rsi_bollinger_reversion", "vwap_reversion", "zscore_reversion", "squeeze_breakout"] },
     "source_commit": { "type": "string" },
     "build_toolchain": { "type": "string" },
     "feature_dependencies": { "type": "array", "items": { "type": "string" } },
@@ -109,6 +109,16 @@
           "description": "Optional Target 2 (Ennead_8). Resolved at the entry anchor with the same level rule as scale_out and rounded to the tick; the resolved ExitPolicy.final_target.trigger_close_gte must be above the resolved scale-out trigger.",
           "properties": {
             "trigger_offset_bp": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "Positive basis points from the average entry, e.g. \"213.87\" (51.10 at an anchor of 50.03)." }
+          }
+        },
+        "chandelier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["atr_period", "atr_mult"],
+          "description": "Optional ATR chandelier trail (LeBeau). At each bar close of a held Market position the supervisor raises the resolved trailing_exit level to the highest close since entry less atr_mult * ATR(atr_period) (Wilder), floored to the tick; it is never lowered. Absent: the trailing level stays where it was resolved.",
+          "properties": {
+            "atr_period": { "type": "integer", "minimum": 2, "maximum": 100 },
+            "atr_mult": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "ATR multiple in (0, 10], e.g. \"3\"." }
           }
         }
       }

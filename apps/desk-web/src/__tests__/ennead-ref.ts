@@ -1,17 +1,17 @@
 /**
- * Runs the Ennead_8 reference mock (docs/design/ennead-v8-reference.html) in jsdom so unit tests can
+ * Runs the Ennead_10 reference mock (docs/design/ennead-v10-reference.html) in jsdom so unit tests can
  * compare a screen's markup with the reference. Run from apps/desk-web. Shared by every screen
  * slice: do not edit it for one slice's needs, wrap it in your own test helper instead.
  *
- * The mock keeps its state in localStorage under `ennead-desk-v2` (shape: its `initial()`), so a
+ * The mock keeps its state in localStorage under `ennead-desk-v3` (shape: its `initial()`), so a
  * test seeds state by passing `patch`, which receives the mock's own initial state to mutate.
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
-const HTML = resolve(process.cwd(), '../../docs/design/ennead-v8-reference.html');
-export const ENNEAD_STATE_KEY = 'ennead-desk-v2';
+const HTML = resolve(process.cwd(), '../../docs/design/ennead-v10-reference.html');
+export const ENNEAD_STATE_KEY = 'ennead-desk-v3';
 
 const tick = () => new Promise<void>((done) => setTimeout(done, 0));
 
@@ -22,6 +22,19 @@ export interface EnneadOptions {
   route?: string;
   /** Mutate the mock's `initial()` state before it renders (theme, env, runs, live, ...). */
   patch?: (state: EnneadState) => void;
+  /**
+   * Keep Ennead_10's own seed (the mandate on Automatic execution and an automatic run mid-research). By default the
+   * Ennead_8 seed (Review every proposal, a proposal waiting) is restored, so the tests written against v8 behaviour
+   * keep their start state; v10 changed only the mock's seed there, not the screens they compare.
+   */
+  native?: boolean;
+}
+
+/** The v8 seed of the mock's `initial()`, which v10 replaced (mock-only change: the app has no such fixture). */
+function restoreV8Seed(state: EnneadState): void {
+  state.mandates[0].authority = 'Review every proposal';
+  state.runs = [{ id: 'R-1042', mandate: 'm1', status: 'Review ready', created: '2026-11-20T15:10:00Z', profiles: null, auto: false }];
+  state.activity = [{ time: '2026-11-20T15:10:00Z', message: 'R-1042 · KITE proposal ready for review', kind: 'Research' }];
 }
 
 export interface EnneadPage {
@@ -82,14 +95,15 @@ function build(route: string, stored: string | null): { dom: JSDOM; errors: Erro
 export async function ennead(options: EnneadOptions = {}): Promise<EnneadPage> {
   const route = options.route ?? 'desk';
   let stored: string | null = null;
-  if (options.patch) {
+  if (options.patch || !options.native) {
     // First pass: let the mock write nothing, read its own initial() to patch.
     const probe = build('desk', null);
     await tick();
     const initial = (probe.dom.window as unknown as { eval(code: string): unknown }).eval('JSON.stringify(initial())') as string;
     probe.dom.window.close();
     const state = JSON.parse(initial) as EnneadState;
-    options.patch(state);
+    if (!options.native) restoreV8Seed(state);
+    options.patch?.(state);
     stored = JSON.stringify(state);
   }
   const { dom, errors } = build(route, stored);

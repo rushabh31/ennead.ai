@@ -38,6 +38,7 @@ async fn an_alpaca_worker_refuses_to_start_on_an_account_routed_to_the_simulator
         reconcile_interval: Duration::from_secs(30),
         sim_faults: sim::SimFaults::default(),
         decision_deadline: Duration::from_secs(345),
+        live_trading: false,
     };
     let result = tokio::time::timeout(
         Duration::from_secs(5),

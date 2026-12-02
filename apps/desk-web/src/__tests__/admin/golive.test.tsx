@@ -89,6 +89,30 @@ describe('live access: states against the reference', () => {
 });
 
 describe('live access: flow', () => {
+  test('typing go live, then replacing it with GO LIVE on the same field enables the button; a refusal leaves it usable', async () => {
+    const { mock } = await mountRoute('golive', {}, (m) => m.finishRun('Closed'));
+    await saveBroker(mock);
+    await submit($('#liveLimitsForm'));
+    await settled(mock);
+    await submit($('#liveAuthForm'));
+    await settled(mock);
+    const arm = $<HTMLButtonElement>('#armBtn');
+    await fill('#armText', 'go live');
+    expect(arm.disabled).toBe(true);
+    await fill('#armText', 'GO LIVE');
+    expect(arm.disabled).toBe(false);
+    // a refused unlock must not leave the button busy: the same phrase can be sent again
+    mock.failNext('unlockLiveAccess', 403, 'LIVE_DISABLED', 'Live trading is locked.');
+    await click(arm);
+    await settled(mock);
+    expect($<HTMLInputElement>('#armText').value).toBe('GO LIVE');
+    expect($<HTMLButtonElement>('#armBtn').disabled).toBe(false);
+    await fill('#armText', 'go live');
+    expect($<HTMLButtonElement>('#armBtn').disabled).toBe(true);
+    await fill('#armText', 'GO LIVE');
+    expect($<HTMLButtonElement>('#armBtn').disabled).toBe(false);
+  });
+
   test('five steps, then GO LIVE unlocks and the page head offers Switch to Live', async () => {
     const { mock } = await mountRoute('golive', {}, (m) => m.finishRun('Closed'));
     await saveBroker(mock);
@@ -103,11 +127,18 @@ describe('live access: flow', () => {
     expect(document.querySelector('[data-do=env][data-arg=live].primary')).toBeNull();
     await fill('#armText', 'go lives');
     expect(arm.disabled).toBe(true);
+    // deviation: golive-exact-phrase
+    // R-H 8: only the exact phrase enables the button, and it is sent as typed (no upper-casing, no trimming)
+    await fill('#armText', 'go live');
+    expect(arm.disabled).toBe(true);
+    await fill('#armText', ' GO LIVE');
+    expect(arm.disabled).toBe(true);
     await fill('#armText', 'GO LIVE');
     expect(arm.disabled).toBe(false);
     await click(arm);
     await settled(mock);
     expect(mock.calls.filter((c) => c.operation === 'unlockLiveAccess')).toHaveLength(1);
+    expect(mock.calls.find((c) => c.operation === 'unlockLiveAccess')!.body).toEqual({ confirm: 'GO LIVE' });
     expect(toastText()).toBe('Live trading unlocked. Use the Paper / Live switch at the top.');
     expect(text()).toContain('Live trading is unlocked. Revoke any time from Safety controls.');
     expect($('#main [data-do=env][data-arg=live]').textContent).toBe('Switch to Live');

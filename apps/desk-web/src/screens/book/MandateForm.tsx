@@ -18,8 +18,8 @@ type Authority = Mandate['authority'];
 
 /** The mock's labels; the contract's `Authority` values are on the left. */
 export const AUTHORITY: Record<Authority, string> = {
-  review: 'Review every proposal',
   auto_paper: 'Automatic execution',
+  review: 'Review every proposal',
   research_only: 'Research only',
 };
 const STRATEGIES = ['Event continuation', 'Range breakout', 'Trend following'];
@@ -30,7 +30,9 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
   const { accountId, refetch, summary } = useStore();
   const { env } = useBookData();
   const [busy, setBusy] = useState(false);
-  const m = mandate ?? { ...DEFAULTS, strategy: STRATEGIES[0]!, authority: 'review' as Authority };
+  // Ennead_10: a new mandate starts on Automatic execution. The live book keeps the safer default (the crew never
+  // starts on its own there; widening authority is a Live access step, not a form default).
+  const m = mandate ?? { ...DEFAULTS, strategy: STRATEGIES[0]!, authority: (env === 'live' ? 'review' : 'auto_paper') as Authority };
   const reset = summary?.daily_loss?.reset_label;
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -110,7 +112,7 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
       </fieldset>
       <fieldset>
         <legend>4 · Authority</legend>
-        <Field label="Execution authority" help="Review every proposal asks you in the Agent Room before any order is sent.">
+        <Field label="Execution authority" help="Automatic execution lets the crew trade on its own inside these limits. Review every proposal asks you before any order is sent.">
           <Select name="authority" options={Object.values(AUTHORITY)} value={AUTHORITY[m.authority]} />
         </Field>
       </fieldset>
@@ -119,6 +121,34 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
       </button>
     </form>
   );
+}
+
+/**
+ * Desk "Ask me before each order" / "Let the crew trade on its own" (mock `authToggle`): the same mandate with only its
+ * authority changed, saved through the existing update and activate calls. True when both calls were accepted.
+ */
+export async function setMandateAuthority(mandate: Mandate, authority: Authority): Promise<boolean> {
+  const input: Schemas['MandateInput'] = {
+    name: mandate.name,
+    capital: mandate.capital,
+    planned_loss: mandate.planned_loss,
+    stress_limit: mandate.stress_limit,
+    daily_loss: mandate.daily_loss,
+    daily_model_budget: mandate.daily_model_budget,
+    strategy: mandate.strategy,
+    authority,
+  };
+  let saved: Mandate | undefined;
+  const ok = await attempt(async () => {
+    saved = await api.patchMandate(
+      { mandateId: mandate.mandate_id },
+      { ...input, policy: mandate.policy, reason: 'Authority changed from the Desk' },
+      { ifMatch: mandate.revision },
+    );
+  });
+  if (!ok || !saved) return false;
+  const done = saved;
+  return attempt(() => api.activateMandate({ mandateId: done.mandate_id }, { policy_digest: done.policy_digest }, { ifMatch: done.revision }));
 }
 
 export function openMandateForm(mandate?: Mandate): void {

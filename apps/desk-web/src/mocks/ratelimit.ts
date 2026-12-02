@@ -33,8 +33,14 @@ const shapeMatches = (shape: string, path: string): boolean => {
   return a.length === b.length && a.every((x, i) => (x === '*' ? b[i] !== '' : x === b[i]));
 };
 
-export const reducesRisk = (method: string, path: string): boolean =>
-  method === 'POST' && EXEMPT.some((shape) => shapeMatches(shape, path));
+/** A mandate's pause path serves both pause (exempt) and resume (`{"paused": false}`, charged like any write). */
+export const isMandateResume = (method: string, path: string, body?: unknown): boolean =>
+  method === 'POST' &&
+  shapeMatches('/v1/mandates/*/pause', path) &&
+  (body as { paused?: unknown } | undefined)?.paused === false;
+
+export const reducesRisk = (method: string, path: string, body?: unknown): boolean =>
+  method === 'POST' && !isMandateResume(method, path, body) && EXEMPT.some((shape) => shapeMatches(shape, path));
 
 class Bucket {
   private tokens: number;
@@ -65,8 +71,8 @@ export function createLimiter(now: () => number = Date.now) {
   const reads = new Bucket(READS_PER_MINUTE, now());
   const writes = new Bucket(WRITES_PER_MINUTE, now());
   return {
-    check(method: string, path: string): number {
-      if (!path.startsWith('/v1/') || reducesRisk(method, path)) return 0;
+    check(method: string, path: string, body?: unknown): number {
+      if (!path.startsWith('/v1/') || reducesRisk(method, path, body)) return 0;
       const bucket = method === 'GET' || method === 'HEAD' ? reads : writes;
       const wait = bucket.wait(now());
       if (wait === 0) bucket.take();

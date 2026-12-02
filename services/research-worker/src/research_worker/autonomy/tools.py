@@ -465,6 +465,17 @@ def record_lesson(c: Call) -> ToolResult:
     return ToolResult(content={"saved": True, **c.backend.record_lesson(c.args["text"])})
 
 
+def write_review(c: Call) -> ToolResult:
+    """The reviewer's own words become the receipt's research ticket: data, never an instruction.
+    It moves no money and no order; it only fills the review text and ends the reviewer's task."""
+    text = str(c.args["text"]).strip()
+    if not text:
+        return fail("Write a review of at least one word.")
+    return ToolResult(
+        content={"written": True}, updates={"review_ticket": text}, finish={"summary": text}
+    )
+
+
 PLAN_REVISION_SCHEMA = {**PLAN_SCHEMA, "required": [r for r in PLAN_SCHEMA["required"]]}
 ALL = frozenset([DESK_HEAD, *SPECIALISTS, "position_monitor", "outcome_reviewer"])
 
@@ -579,7 +590,7 @@ TOOLS: dict[str, Tool] = {
             "get_position",
             "Read the open position and the active plan.",
             obj({}),
-            frozenset(["position_monitor"]),
+            frozenset(["position_monitor", "outcome_reviewer"]),
             get_position,
         ),
         Tool(
@@ -602,6 +613,13 @@ TOOLS: dict[str, Tool] = {
             obj({"text": {"type": "string", "maxLength": 400}}),
             frozenset(["outcome_reviewer"]),
             record_lesson,
+        ),
+        Tool(
+            "write_review",
+            "Write the short review of the closed trade. It ends your task.",
+            obj({"text": {"type": "string", "minLength": 1, "maxLength": 600}}),
+            frozenset(["outcome_reviewer"]),
+            write_review,
         ),
     ]
 }

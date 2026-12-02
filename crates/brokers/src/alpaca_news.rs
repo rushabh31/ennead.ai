@@ -26,6 +26,10 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 const MAX_PAGES: usize = 100;
+/// Alpaca news allows a `limit` of 1-50 (the bars' `page_limit` of up to 10,000 is not valid
+/// here, R-E 1).
+pub const NEWS_PAGE_LIMIT: u32 = 50;
+const _: () = assert!(NEWS_PAGE_LIMIT >= 1 && NEWS_PAGE_LIMIT <= 50);
 
 #[derive(Deserialize)]
 struct RawNews {
@@ -95,7 +99,7 @@ impl AlpacaNewsClient {
                 ("symbols", wanted.join(",")),
                 ("start", rfc3339_seconds(start)),
                 ("end", rfc3339_seconds(end)),
-                ("limit", self.http.cfg.page_limit.to_string()),
+                ("limit", NEWS_PAGE_LIMIT.to_string()),
                 ("sort", "asc".to_string()),
                 ("include_content", "false".to_string()),
             ];

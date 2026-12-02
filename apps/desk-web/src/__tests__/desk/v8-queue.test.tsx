@@ -123,7 +123,7 @@ describe('[T1][D-07] mandate paused', () => {
     expect(text('.listrow small')).toBe('The crew can research but cannot propose orders until you resume it.');
     await press(mock, $('[data-do=pause]'));
     expect(text('#toast')).toBe('Entries resumed');
-    await waitFor(() => expect(text('.clear h2')).toBe('Nothing needs you right now.'));
+    await waitFor(() => expect(text('.clear h2')).toBe('No trade was placed on KITE.'));
   });
 });
 
@@ -186,13 +186,11 @@ describe('[T1][D-10] all five kinds', () => {
 describe('[T1][D-11][D-12][D-13] all clear', () => {
   test('[T1][D-11] empty: all-clear card, no h1/nav, announce only after a change', async () => {
     const { mock } = await renderDesk('desk', driveWorld.quiet);
-    expect(document.querySelector('section.card.clear .pill.mint')!.textContent).toBe('All clear');
-    expect(text('.clear h2')).toBe('Nothing needs you right now.');
-    expect(text('.clear p')).toBe('No approvals are waiting and no shares are held.');
+    expect(document.querySelector('section.card.clear .pill.mint')).toBeNull();
+    expect(text('.clear h2')).toBe('No trade was placed on KITE.');
     const prim = $('.clear [data-do=newRun]');
-    expect(prim.textContent).toBe('Start a research run');
+    expect(prim.textContent).toBe('Start a new run');
     expect(prim.classList.contains('primary')).toBe(true);
-    expect(all('.clear a, .clear button').map((e) => e.textContent)).toContain('Open Agent Room');
     expect(document.querySelector('.qhead h1')).toBeNull();
     expect(document.querySelector('[data-do=deskNav]')).toBeNull();
     expect(await announced()).toBe('');
@@ -205,26 +203,25 @@ describe('[T1][D-11][D-12][D-13] all clear', () => {
       driveWorld.paused(m);
     });
     await press(mock, $('[data-do=pause]'));
-    await waitFor(() => expect(text('.clear h2')).toBe('Nothing needs you right now.'));
+    await waitFor(() => expect(text('.clear h2')).toBe('No trade was placed on KITE.'));
     expect(await announced()).toBe('All clear. Nothing needs you right now.');
   });
 
-  test('[T1][D-12] in play: copy and Watch the trade', async () => {
+  test('[T1][D-12] in play: copy and Watch it live', async () => {
     const { mock } = await renderDesk('desk', driveWorld.active);
-    expect(text('.clear p')).toMatch(
-      /^KITE is in play with \d+ shares held\. The crew is managing it against the plan and will raise a hand here if a decision becomes yours\.$/,
-    );
+    expect(text('.clear h2')).toMatch(/^The crew holds \d+ KITE and is managing it\. [+−]\$\d+\.\d\d so far\.$/);
     const watch = $('.clear [data-do=openRun]');
-    expect(watch.textContent).toBe('Watch the trade');
+    expect(watch.textContent).toBe('Watch it live');
     expect(watch.classList.contains('primary')).toBe(true);
     location.hash = '';
     await press(mock, watch);
     expect(location.hash).toBe('#room');
   });
 
-  test('[T1][D-13] closed trade: reconciled copy', async () => {
+  test('[T1][D-13] closed trade: the net after every cost and the receipt button', async () => {
     await renderDesk('desk', driveWorld.closed);
-    expect(text('.clear p')).toMatch(/^The last trade is closed and reconciled at [+−]\$\d+\.\d\d after every cost\. The crew is scanning for the next setup\.$/);
+    await waitFor(() => expect(text('.clear h2')).toMatch(/^The crew closed KITE at [+−]\$\d+\.\d\d after every cost\.$/));
+    expect($('.clear [data-do=receipt]').textContent).toBe('See the receipt');
   });
 });
 
@@ -241,7 +238,7 @@ describe('[T1][D-14] delayed reads', () => {
       expect(text('.deskq')).toContain('Loading…');
       release();
       await appSettled(mock);
-      expect(text('.clear h2')).toBe('Nothing needs you right now.');
+      expect(text('.clear h2')).toBe('No trade was placed on KITE.');
     });
 });
 

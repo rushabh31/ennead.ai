@@ -347,9 +347,18 @@ async fn venue_errors_map_to_broker_errors() {
             .respond_with(r)
             .mount(&data)
             .await;
-        let e = c.latest_quotes(&syms(&["AAPL"])).await.unwrap_err();
+        // A refused feed is left alone for a while, so each case has a fresh client.
+        let e = client(&data, &trading)
+            .latest_quotes(&syms(&["AAPL"]))
+            .await
+            .unwrap_err();
         match status {
-            401 | 403 => assert!(matches!(e, BrokerError::AuthExpired), "{status} {e:?}"),
+            401 => assert!(matches!(e, BrokerError::AuthExpired), "{status} {e:?}"),
+            // A 403 that is not the credential refusal is a feed the subscription lacks.
+            403 => assert!(
+                matches!(&e, BrokerError::Rejected { code, .. } if code == "feed_not_covered"),
+                "{e:?}"
+            ),
             429 => assert!(matches!(
                 e,
                 BrokerError::Throttled {
@@ -423,7 +432,7 @@ async fn news_pages_and_labels_every_item_vendor_reported() {
         .and(query_param("symbols", "AAPL,MSFT"))
         .and(query_param("start", "2026-12-01T11:00:00Z"))
         .and(query_param("end", "2026-12-01T15:00:00Z"))
-        .and(query_param("limit", "2"))
+        .and(query_param("limit", "50"))
         .and(query_param("sort", "asc"))
         .and(query_param("include_content", "false"))
         .and(query_param_is_missing("page_token"))
@@ -504,4 +513,39 @@ async fn news_refuses_fixture_symbols_without_a_request() {
         c.news(&syms(&["SYN:KITE"]), now(), now()).await,
         Err(BrokerError::Scope(_))
     ));
+}
+
+#[tokio::test]
+async fn a_403_for_an_uncovered_feed_is_a_refusal_with_backoff_and_a_bare_forbidden_is_auth() {
+    use market::source::{MarketDataSource, SourceError};
+    let (data, trading) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "code": 40310000, "message": "subscription does not permit querying recent SIP data"
+        })))
+        .expect(1)
+        .mount(&data)
+        .await;
+    let c = client(&data, &trading);
+    let first = MarketDataSource::latest_quotes(&c, &syms(&["AAPL"]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        first,
+        SourceError::Refused("subscription does not cover feed".into())
+    );
+    // Asked again at once: not sent (the mock expects exactly one request).
+    let again = MarketDataSource::latest_quotes(&c, &syms(&["AAPL"]))
+        .await
+        .unwrap_err();
+    assert_eq!(again, first);
+
+    data.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "forbidden."})))
+        .mount(&data)
+        .await;
+    let c = client(&data, &trading);
+    let e = c.latest_quotes(&syms(&["AAPL"])).await.unwrap_err();
+    assert!(matches!(e, BrokerError::AuthExpired), "{e:?}");
 }

@@ -122,12 +122,19 @@ def test_outage_uses_listed_fallback_on_same_budget(desk, api):
     with respx.mock() as router:
         router.post(PRIMARY).mock(return_value=httpx.Response(503))
         router.post(FALLBACK).mock(return_value=chat_response(json.dumps(OUTPUT)))
-        invoke(gateway(api), ctx)
+        invoke(gateway(api, sleep=lambda _: None), ctx)
     attempts = list(desk.attempts.values())
-    assert [a["route"] for a in attempts] == ["primary", f"fallback:{FALLBACK_ID}"]
-    assert [a["attempt_no"] for a in attempts] == [1, 2]
+    # a 5xx is retried within max_attempts (2) before the fallback is used
+    assert [a["route"] for a in attempts] == ["primary", "primary", f"fallback:{FALLBACK_ID}"]
+    assert [a["attempt_no"] for a in attempts] == [1, 2, 3]
     assert len({a["reservation_id"] for a in attempts}) == 1
-    assert [s["finality"] for _, s in desk.settles] == ["failed_unbilled", "pending"]
+    # a 5xx may come after the provider generated and charged: unknown billing is never booked
+    # as zero, so both failed attempts stay `pending` for the reconciler (lookup or cap)
+    assert [s["finality"] for _, s in desk.settles] == [
+        "pending",
+        "pending",
+        "pending",
+    ]
 
 
 def test_without_egress_a_live_profile_is_an_outage(desk, api, monkeypatch):

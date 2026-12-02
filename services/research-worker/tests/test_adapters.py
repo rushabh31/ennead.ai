@@ -158,7 +158,10 @@ def test_adapter_request_and_normalized_usage(provider, monkeypatch):
         assert sent["think"] is True and sent["stream"] is False
         assert sent["format"] == SCHEMA
     elif provider == "groq":
-        assert sent["reasoning_effort"] == "low"
+        # R-F F3: the recording's model is not one known to accept `reasoning_effort`
+        # (tests/test_round3_models.py covers the models that are).
+        assert "reasoning_effort" not in sent
+        assert sent["max_completion_tokens"] and "max_tokens" not in sent
     else:
         assert sent["messages"][0]["role"] == "system"
     assert "k-123" not in json.dumps(sent)

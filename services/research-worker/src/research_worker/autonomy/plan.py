@@ -260,7 +260,17 @@ class Envelope(BaseModel):
         unknown = [r for r in plan.evidence_refs if r not in self.evidence]
         if unknown:
             out.append(f"Cited evidence was never read: {', '.join(unknown)}.")
-        if not any(self._is_issuer_release(r, plan.instrument_id) for r in plan.evidence_refs):
+        # The desk checks the proposal's refs against the run's pinned snapshot and refuses it
+        # (422, the run ends TERMS_INVALID) unless EVERY cited ref is a confirmed issuer release
+        # about the instrument. The same rule here, by ref, so that the model can correct it.
+        read = [r for r in plan.evidence_refs if r in self.evidence]
+        other = [r for r in read if not self._is_issuer_release(r, plan.instrument_id)]
+        if other:
+            out.append(
+                f"Cite only issuer releases about {plan.instrument_id}: drop "
+                f"{', '.join(other)} (a syndicated copy, commentary or another instrument)."
+            )
+        elif not read:
             out.append(
                 f"Cite at least one issuer release about {plan.instrument_id} "
                 "(not a syndicated copy or commentary)."

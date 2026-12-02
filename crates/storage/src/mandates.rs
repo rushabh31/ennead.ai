@@ -626,6 +626,64 @@ pub async fn activate_gated(
             "Capital is below the amount already reserved by open orders.",
         ));
     }
+    // R-C 2: the capital of the revision being replaced. A re-activation moves the allocation by
+    // the change in capital; resetting it to `capital - reserved` would forget the cost of open
+    // lots and realized P&L.
+    let previous: Option<Decimal> = sqlx::query_scalar(
+        "SELECT capital_usd FROM desk.mandate_version
+          WHERE tenant_id = $1 AND mandate_id = $2 AND status = 'active'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let existing: Option<(Decimal, Decimal)> = sqlx::query_as(
+        "SELECT available_usd, reserved_usd FROM desk.mandate_allocation
+          WHERE tenant_id = $1 AND mandate_id = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let available = match (existing, previous) {
+        (Some((available, _)), Some(old)) => available + (capital - old),
+        (Some((_, reserved)), None) => capital - reserved,
+        (None, _) => capital,
+    };
+    if available < Decimal::ZERO {
+        return Err(api(
+            ErrorCode::Conflict,
+            "Capital is below the amount already committed to open orders and positions.",
+        ));
+    }
+    if previous.is_some_and(|old| capital > old) {
+        // The allocations of an account may not promise more than its cash.
+        let (allocated, own, cash): (Decimal, Decimal, Decimal) = sqlx::query_as(
+            "SELECT COALESCE(SUM(al.available_usd + al.reserved_usd), 0),
+                    COALESCE(SUM(al.available_usd + al.reserved_usd)
+                             FILTER (WHERE m.mandate_id = $2), 0),
+                    a.available_usd + a.reserved_usd
+               FROM desk.account a
+               JOIN desk.mandate m
+                 ON m.tenant_id = a.tenant_id AND m.account_id = a.account_id
+               LEFT JOIN desk.mandate_allocation al
+                 ON al.tenant_id = m.tenant_id AND al.mandate_id = m.mandate_id
+              WHERE a.tenant_id = $1 AND a.account_id = $3
+              GROUP BY a.available_usd, a.reserved_usd",
+        )
+        .bind(tenant.as_uuid())
+        .bind(id.as_uuid())
+        .bind(current.account_id.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        let reserved = existing.map_or(Decimal::ZERO, |(_, r)| r);
+        if allocated - own + available + reserved > cash {
+            return Err(api(
+                ErrorCode::Conflict,
+                "The mandates' capital on this account would exceed its cash.",
+            ));
+        }
+    }
     sqlx::query(
         "UPDATE desk.mandate_version SET status = 'superseded'
           WHERE tenant_id = $1 AND mandate_id = $2 AND status = 'active'",
@@ -655,11 +713,11 @@ pub async fn activate_gated(
         "INSERT INTO desk.mandate_allocation (tenant_id, mandate_id, available_usd, reserved_usd)
          VALUES ($1,$2,$3,0)
          ON CONFLICT (tenant_id, mandate_id)
-         DO UPDATE SET available_usd = $3 - desk.mandate_allocation.reserved_usd",
+         DO UPDATE SET available_usd = $3",
     )
     .bind(tenant.as_uuid())
     .bind(id.as_uuid())
-    .bind(capital)
+    .bind(available)
     .execute(&mut **tx)
     .await?;
     crate::activity::log(

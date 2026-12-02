@@ -8,6 +8,7 @@ provider type's default host or to a local host, and in clear text only to a loc
 
 import json
 import os
+import re
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -23,9 +24,11 @@ from research_worker.gateway.base import (
     ModelResult,
     NormalizedUsage,
     ProviderError,
+    ProviderReplyInvalid,
     ProviderTimeout,
     Tariff,
     estimate_tokens,
+    refusal_billed,
 )
 from research_worker.gateway.usage import MILLION
 from research_worker.models import ModelProfile, ProviderCredential
@@ -70,12 +73,63 @@ def parse_json(text: str, parse_float: type[Decimal] | None = None) -> dict | No
     return value if isinstance(value, dict) else None
 
 
+MAX_ERROR_TEXT = 300
+_DURATION = re.compile(r"(?:(\d+(?:\.\d+)?)(ms|h|m|s))")
+
+
+def parse_wait(value: str | None) -> float | None:
+    """Seconds from a Retry-After or x-ratelimit-reset value: `7`, `2.5s`, `1m30.5s`, `250ms`."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    parts = _DURATION.findall(value)
+    if not parts or "".join(n + u for n, u in parts) != value:
+        return None
+    scale = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    return sum(float(n) * scale[u] for n, u in parts)
+
+
+def _clean(text: object) -> str:
+    return " ".join(str(text).split())[:MAX_ERROR_TEXT]
+
+
+def provider_error_detail(response: httpx.Response, *, auth: bool = False) -> tuple[str, dict]:
+    """`HTTP 400 invalid_request_error/response_format: <message>` from the provider's error
+    body: only its code, type, param and a truncated message. Never the request or any header.
+    For an auth failure (`auth`) only the code and type are kept: a rejected-credential message
+    can echo part of the key."""
+    detail = f"HTTP {response.status_code}"
+    try:
+        body = response.json()
+    except ValueError:
+        return detail, {}
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, str):
+        err = {"message": err}
+    if not isinstance(err, dict):
+        return detail, {}
+    keys = ("code", "type") if auth else ("code", "type", "param")
+    tags = "/".join(_clean(err[k]) for k in keys if err.get(k))
+    message = "" if auth else _clean(err.get("message", ""))
+    if tags:
+        detail += f" {tags}"
+    if message:
+        detail += f": {message}"
+    return detail, err
+
+
 class HttpAdapter:
     provider_type: str
     default_endpoint: ClassVar[str] = ""
     reasoning_kinds: ClassVar[tuple[str, ...]] = ("effort",)
     needs_key: ClassVar[bool] = True
     models_path: ClassVar[str] = "/models"
+    # the top-level request field that carries the reasoning setting, when there is one
+    reasoning_param: ClassVar[str | None] = None
 
     def __init__(
         self,
@@ -197,11 +251,11 @@ class HttpAdapter:
         **kwargs: Any,
     ) -> dict:
         if not self._egress:
-            raise ProviderError("egress_disabled", "model egress is not enabled")
+            raise ProviderError("egress_disabled", "model egress is not enabled", billed=False)
         if self.needs_key and not self._key:
-            raise ProviderError("auth", f"no credential for {self.provider_type}")
+            raise ProviderError("auth", f"no credential for {self.provider_type}", billed=False)
         if refusal := self.key_refusal(url):
-            raise ProviderError("forbidden_endpoint", refusal)
+            raise ProviderError("forbidden_endpoint", refusal, billed=False)
         try:
             # a clear-text local call must not be routed through an environment proxy
             response = httpx.request(
@@ -213,23 +267,49 @@ class HttpAdapter:
                 **kwargs,
             )
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-            raise ProviderError("outage", type(e).__name__) from e
+            raise ProviderError("outage", type(e).__name__, billed=False) from e  # never connected
         except httpx.TimeoutException as e:
             raise ProviderTimeout(type(e).__name__) from e
         except httpx.TransportError as e:
             # the request may have reached the provider
             raise ProviderTimeout(type(e).__name__) from e
         status = response.status_code
-        if status in (401, 403):
-            raise ProviderError("auth", f"HTTP {status}")
-        if status == 429 or status >= 500:
-            raise ProviderError("outage", f"HTTP {status}")
         if status >= 300:
-            raise ProviderError("invalid_request", f"HTTP {status}")
+            self._refuse(response)
         data = parse_json(response.text, parse_float)
         if data is None:
             raise ProviderTimeout("unreadable provider response")
         return data
+
+    def _refuse(self, response: httpx.Response) -> None:
+        status = response.status_code
+        detail, err = provider_error_detail(response, auth=status in (401, 403))
+        if status in (401, 403):
+            raise ProviderError("auth", detail, billed=False)
+        # A reply the provider itself refused (bad JSON, or a tool call when none was offered) is a
+        # bad reply, not an outage: it feeds the one repair turn.
+        if status == 400 and err.get("code") in ("json_validate_failed", "tool_use_failed"):
+            raise ProviderReplyInvalid(detail, str(err.get("failed_generation") or ""))
+        if status == 429 or status == 413 or status >= 500:
+            headers = response.headers
+            wait = parse_wait(headers.get("retry-after"))
+            if wait is None:
+                wait = parse_wait(
+                    headers.get("x-ratelimit-reset-tokens")
+                    or headers.get("x-ratelimit-reset-requests")
+                )
+            raise ProviderError(
+                "rate_limited" if status in (429, 413) else "outage",
+                detail,
+                retryable=True,
+                retry_after=wait,
+                # A 429 or 413 turns the request away before it runs. A 5xx may come after the
+                # model generated (and the provider charged): its billing is unknown.
+                billed=refusal_billed(status),
+            )
+        # A 400 (with any code) can come after generation: unknown, like every status not known
+        # to turn the request away before it runs. Only a 404 here is certainly unbilled.
+        raise ProviderError("invalid_request", detail, billed=refusal_billed(status))
 
     def lookup_cost(self, provider_request_id: str) -> Decimal | None:
         """The charge the provider recorded for a request; None when it cannot tell."""
@@ -241,7 +321,19 @@ class HttpAdapter:
     def invoke(self, request: ModelRequest, attempt_id: UUID) -> ModelResult:
         path, body = self.build(request)
         started = time.monotonic()
-        data = self._send("POST", self.endpoint + path, request.timeout_s, json=body)
+        try:
+            data = self._send("POST", self.endpoint + path, request.timeout_s, json=body)
+        except ProviderError as e:
+            # R-F F3: a model that does not accept the reasoning setting refuses the whole
+            # request (HTTP 400 naming the parameter; a refused request is not billed). The
+            # setting is dropped and the call sent once more, instead of failing the role.
+            param = self.reasoning_param
+            if e.kind != "invalid_request" or param is None or param not in body:
+                raise
+            if param not in str(e):
+                raise
+            body = {k: v for k, v in body.items() if k != param}
+            data = self._send("POST", self.endpoint + path, request.timeout_s, json=body)
         latency = int((time.monotonic() - started) * 1000)
         try:
             text, request_id, model, raw = self.parse(data)
@@ -267,6 +359,7 @@ def _effort(request: ModelRequest) -> str | None:
 class OpenAIAdapter(HttpAdapter):
     provider_type = "openai"
     default_endpoint = "https://api.openai.com/v1"
+    reasoning_param = "reasoning"
 
     def build(self, request):
         body: dict[str, Any] = {
@@ -481,6 +574,7 @@ class CustomAdapter(ChatAdapter):
 class OpenRouterAdapter(ChatAdapter):
     provider_type = "openrouter"
     default_endpoint = "https://openrouter.ai/api/v1"
+    reasoning_param = "reasoning"
 
     def build(self, request):
         path, body = super().build(request)
@@ -512,14 +606,29 @@ class OpenRouterAdapter(ChatAdapter):
             return None
 
 
+# Groq model ids that accept `reasoning_effort` low/medium/high. Needs verification against the
+# real API: Groq documents the parameter for its `openai/gpt-oss-*` models. The fixture catalog's
+# demo model keeps the control it always had. Mirrors storage::providers::model_reasoning.
+GROQ_EFFORT_PREFIX = "openai/gpt-oss"
+GROQ_EFFORT_MODELS = frozenset({"groq-reasoning-demo"})
+
+
+def groq_accepts_effort(model: str) -> bool:
+    return model.startswith(GROQ_EFFORT_PREFIX) or model in GROQ_EFFORT_MODELS
+
+
 class GroqAdapter(ChatAdapter):
     provider_type = "groq"
     default_endpoint = "https://api.groq.com/openai/v1"
+    reasoning_param = "reasoning_effort"
 
     def build(self, request):
         path, body = super().build(request)
         body["max_completion_tokens"] = body.pop("max_tokens")
-        if effort := _effort(request):
+        # Reasoning is a property of the model on Groq: an unknown model gets no
+        # `reasoning_effort`, whatever the profile says (it is not a reason to fail the route).
+        effort = _effort(request)
+        if effort and groq_accepts_effort(request.model):
             body["reasoning_effort"] = effort
         return path, body
 

@@ -40,7 +40,7 @@ async fn desk(owner: PgPool) -> Desk {
             pace_mode: PaceMode::Seed,
             trigger: "test".into(),
             seed: 42,
-            idempotency_key: "run-tq".into(),
+            idempotency_key: "run-team-question".into(),
             request_hash: "h".into(),
             evaluation: None,
         },
@@ -80,7 +80,10 @@ impl Desk {
         tq::ask(&self.api, self.t.ids.tenant, self.run, i, at).await
     }
     async fn count(&self, sql: &str) -> i64 {
-        sqlx::query_scalar(sql).fetch_one(&self.owner).await.unwrap()
+        sqlx::query_scalar(sql)
+            .fetch_one(&self.owner)
+            .await
+            .unwrap()
     }
 }
 
@@ -88,7 +91,10 @@ impl Desk {
 async fn ask_stores_the_question_and_the_timeout_job_once(owner: PgPool) {
     let d = desk(owner).await;
     let a = d.ask(input("q-0000000000000001"), now()).await.unwrap();
-    assert_eq!((a.status, a.answer.as_deref(), a.timed_out), ("open", None, None));
+    assert_eq!(
+        (a.status, a.answer.as_deref(), a.timed_out),
+        ("open", None, None)
+    );
     assert_eq!(a.deadline_at, now() + Duration::seconds(600));
     // Idempotent: a repeat (even with other text) returns the stored row, no second job.
     let mut other = input("q-0000000000000001");
@@ -110,7 +116,8 @@ async fn ask_stores_the_question_and_the_timeout_job_once(owner: PgPool) {
         serde_json::json!({"question_id": "q-0000000000000001", "timed_out": true})
     );
     assert_eq!(
-        d.count("SELECT count(*) FROM desk.research_job WHERE kind = 'run.answer'").await,
+        d.count("SELECT count(*) FROM desk.research_job WHERE kind = 'run.answer'")
+            .await,
         1
     );
 }
@@ -120,26 +127,41 @@ async fn ask_refuses_bad_input_unknown_runs_and_live_runs(owner: PgPool) {
     let d = desk(owner).await;
     let mut bad = input("q-1");
     bad.default = "maybe".into();
-    assert_eq!(api_error(d.ask(bad, now()).await).code, ErrorCode::Validation);
+    assert_eq!(
+        api_error(d.ask(bad, now()).await).code,
+        ErrorCode::Validation
+    );
     let mut one = input("q-2");
     one.options = vec!["only".into()];
     one.default = "only".into();
-    assert_eq!(api_error(d.ask(one, now()).await).code, ErrorCode::Validation);
+    assert_eq!(
+        api_error(d.ask(one, now()).await).code,
+        ErrorCode::Validation
+    );
     let mut seven = input("q-3");
     seven.options = (0..7).map(|i| format!("o{i}")).collect();
     seven.default = "o0".into();
-    assert_eq!(api_error(d.ask(seven, now()).await).code, ErrorCode::Validation);
+    assert_eq!(
+        api_error(d.ask(seven, now()).await).code,
+        ErrorCode::Validation
+    );
     let mut blank = input("q-4");
     blank.options = vec!["a".into(), " ".into()];
     blank.default = "a".into();
-    assert_eq!(api_error(d.ask(blank, now()).await).code, ErrorCode::Validation);
+    assert_eq!(
+        api_error(d.ask(blank, now()).await).code,
+        ErrorCode::Validation
+    );
     let mut zero = input("q-5");
     zero.deadline_s = 0;
-    assert_eq!(api_error(d.ask(zero, now()).await).code, ErrorCode::Validation);
-    let unknown = tq::ask(&d.api, d.t.ids.tenant, RunId::new(), input("q-6"), now()).await;
+    assert_eq!(
+        api_error(d.ask(zero, now()).await).code,
+        ErrorCode::Validation
+    );
+    let unknown = tq::ask(&d.api, d.t.ids.tenant, RunId::new_v4(), input("q-6"), now()).await;
     assert_eq!(api_error(unknown).code, ErrorCode::NotFound);
     // A run in the live book: refused, nothing stored.
-    let live = RunId::new();
+    let live = RunId::new_v4();
     sqlx::query(
         "INSERT INTO desk.workflow_run
          SELECT (jsonb_populate_record(r, jsonb_build_object('run_id', $2::text,
@@ -164,22 +186,55 @@ async fn answer_is_recorded_once_with_its_resume_job(owner: PgPool) {
     d.ask(input("q-a"), now()).await.unwrap();
     let t = d.t.ids.tenant;
     let at = now() + Duration::seconds(30);
-    let item = tq::answer(&d.api, t, d.run, "q-a", "yes", at).await.unwrap();
-    assert_eq!((item.status, item.answer.as_deref(), item.answered_by), ("answered", Some("yes"), Some("user")));
-    let (job,): (serde_json::Value,) = sqlx::query_as(
-        "SELECT payload FROM desk.research_job WHERE dedupe_key = 'answer:q-a' AND kind = 'run.answer'",
-    )
-    .fetch_one(&d.owner)
-    .await
-    .unwrap();
-    assert_eq!(job, serde_json::json!({"question_id": "q-a", "answer": "yes"}));
+    // The job the worker resumes the team on: the question's own, waiting for the deadline.
+    const JOB: &str = "SELECT payload, next_attempt_at, clock_timestamp() FROM desk.research_job
+          WHERE dedupe_key = 'timeout:q-a' AND kind = 'run.answer'";
+    type Job = (serde_json::Value, DateTime<Utc>, DateTime<Utc>);
+    let (payload, waiting, before): Job = sqlx::query_as(JOB).fetch_one(&d.owner).await.unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"question_id": "q-a", "timed_out": true})
+    );
+    assert_eq!(waiting, now() + Duration::seconds(600));
+    let item = tq::answer(&d.api, t, d.run, "q-a", "yes", at)
+        .await
+        .unwrap();
+    assert_eq!(
+        (item.status, item.answer.as_deref(), item.answered_by),
+        ("answered", Some("yes"), Some("user"))
+    );
+    // The answer releases the question's waiting job (no second job: a run's jobs run in order):
+    // it is due from the moment of the answer, not from the deadline, and it is the same job. The
+    // worker reads the stored answer, so the row carries it.
+    let (payload, released, after): Job = sqlx::query_as(JOB).fetch_one(&d.owner).await.unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"question_id": "q-a", "timed_out": true})
+    );
+    assert_ne!(released, waiting, "the answer did not release the job");
+    assert!(
+        before <= released && released <= after,
+        "{before} {released} {after}"
+    );
+    assert_eq!(
+        d.count(
+            "SELECT count(*) FROM desk.team_question
+              WHERE question_id = 'q-a' AND answer = 'yes' AND answered_by = 'user'"
+        )
+        .await,
+        1
+    );
     // Exactly once: a second answer (same or different) is refused, no second job.
     for again in ["yes", "no"] {
         let e = api_error(tq::answer(&d.api, t, d.run, "q-a", again, at).await);
         assert_eq!(e.code, ErrorCode::Conflict);
         assert!(e.message.starts_with("ALREADY_ANSWERED"));
     }
-    assert_eq!(d.count("SELECT count(*) FROM desk.research_job WHERE dedupe_key = 'answer:q-a'").await, 1);
+    assert_eq!(
+        d.count("SELECT count(*) FROM desk.research_job WHERE kind = 'run.answer'")
+            .await,
+        1
+    );
     // The answer is listed, oldest first.
     let mut tx = tx::scoped_snapshot(&d.api, t).await.unwrap();
     let items = tq::list(&mut tx, d.run, at).await.unwrap();
@@ -201,7 +256,7 @@ async fn answer_validates_option_and_deadline_and_lists_timeouts_lazily(owner: P
         ErrorCode::NotFound
     );
     assert_eq!(
-        api_error(tq::answer(&d.api, t, RunId::new(), "q-b", "yes", now()).await).code,
+        api_error(tq::answer(&d.api, t, RunId::new_v4(), "q-b", "yes", now()).await).code,
         ErrorCode::NotFound
     );
     // Past the deadline nothing can be answered; the list reports the default as a timeout.
@@ -211,15 +266,42 @@ async fn answer_validates_option_and_deadline_and_lists_timeouts_lazily(owner: P
     let mut tx = tx::scoped_snapshot(&d.api, t).await.unwrap();
     let items = tq::list(&mut tx, d.run, late).await.unwrap();
     assert_eq!(
-        (items[0].status, items[0].answer.as_deref(), items[0].answered_by),
+        (
+            items[0].status,
+            items[0].answer.as_deref(),
+            items[0].answered_by
+        ),
         ("answered", Some("no"), Some("timeout"))
+    );
+    // The list derives the timeout and writes nothing: unanswered, before the deadline, the same
+    // question is open.
+    let mut tx = tx::scoped_snapshot(&d.api, t).await.unwrap();
+    assert_eq!(
+        tq::list(&mut tx, d.run, now()).await.unwrap()[0].status,
+        "open"
     );
     // A repeat ask after the deadline reports the timeout too.
     let again = d.ask(input("q-b"), late).await.unwrap();
-    assert_eq!((again.status, again.answer.as_deref(), again.timed_out), ("answered", Some("no"), Some(true)));
-    // Unanswered, before the deadline: open.
+    assert_eq!(
+        (again.status, again.answer.as_deref(), again.timed_out),
+        ("answered", Some("no"), Some(true))
+    );
+    // That read wrote the timeout, so it stands whatever clock a later reader uses.
     let mut tx = tx::scoped_snapshot(&d.api, t).await.unwrap();
-    assert_eq!(tq::list(&mut tx, d.run, now()).await.unwrap()[0].status, "open");
+    let after = &tq::list(&mut tx, d.run, now()).await.unwrap()[0];
+    assert_eq!(
+        (after.status, after.answered_by),
+        ("answered", Some("timeout"))
+    );
+    // A fresh question, unanswered and before its deadline, is open.
+    d.ask(input("q-c"), now()).await.unwrap();
+    let mut tx = tx::scoped_snapshot(&d.api, t).await.unwrap();
+    let open = tq::list(&mut tx, d.run, now()).await.unwrap();
+    let states: Vec<_> = open
+        .iter()
+        .map(|q| (q.question_id.as_str(), q.status))
+        .collect();
+    assert_eq!(states, [("q-b", "answered"), ("q-c", "open")]);
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
@@ -248,7 +330,9 @@ async fn questions_are_tenant_scoped_and_roles_are_limited(owner: PgPool) {
     // The worker and research roles have no access to the table.
     for role in ["desk_worker", "desk_research"] {
         let pool = role_pool(&d.owner, role).await;
-        let r = sqlx::query("SELECT 1 FROM desk.team_question").execute(&pool).await;
+        let r = sqlx::query("SELECT 1 FROM desk.team_question")
+            .execute(&pool)
+            .await;
         assert!(r.is_err(), "{role} must not read desk.team_question");
     }
     // The CHECK on research_job kinds knows run.answer.
@@ -256,4 +340,60 @@ async fn questions_are_tenant_scoped_and_roles_are_limited(owner: PgPool) {
         d.count("SELECT count(*) FROM pg_constraint WHERE conname = 'research_job_kind_check' AND pg_get_constraintdef(oid) LIKE '%run.answer%'").await,
         1
     );
+}
+
+/// A person's answer and the timeout settle on one row: whichever is recorded first stands, and
+/// the other can never also take effect (a stale clock on the answer path does not help it).
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_recorded_timeout_cannot_be_overridden_by_a_late_answer(owner: PgPool) {
+    let d = desk(owner).await;
+    let t = d.t.ids.tenant;
+    d.ask(input("q-r"), now()).await.unwrap();
+    let late = now() + Duration::seconds(10_000);
+    // the worker's job reads the record past the deadline: the timeout is written
+    let timed = d.ask(input("q-r"), late).await.unwrap();
+    assert_eq!((timed.status, timed.timed_out), ("answered", Some(true)));
+    assert_eq!(
+        d.count("SELECT count(*) FROM desk.team_question WHERE answered_by = 'timeout'")
+            .await,
+        1
+    );
+    // an answer whose handler captured its clock before the deadline still loses
+    let stale = now() + Duration::seconds(1);
+    let e = api_error(tq::answer(&d.api, t, d.run, "q-r", "yes", stale).await);
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.starts_with("ALREADY_ANSWERED"));
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_recorded_answer_is_what_a_late_read_returns(owner: PgPool) {
+    let d = desk(owner).await;
+    let t = d.t.ids.tenant;
+    d.ask(input("q-u"), now()).await.unwrap();
+    tq::answer(&d.api, t, d.run, "q-u", "yes", now() + Duration::seconds(1))
+        .await
+        .unwrap();
+    let read = d
+        .ask(input("q-u"), now() + Duration::seconds(10_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        (read.status, read.answer.as_deref(), read.timed_out),
+        ("answered", Some("yes"), None)
+    );
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_run_that_has_ended_refuses_an_answer(owner: PgPool) {
+    let d = desk(owner).await;
+    let t = d.t.ids.tenant;
+    d.ask(input("q-e"), now()).await.unwrap();
+    sqlx::query("UPDATE desk.workflow_run SET status = 'Abstained' WHERE run_id = $1")
+        .bind(d.run.as_uuid())
+        .execute(&d.owner)
+        .await
+        .unwrap();
+    let e = api_error(tq::answer(&d.api, t, d.run, "q-e", "yes", now()).await);
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.starts_with("RUN_ENDED"));
 }

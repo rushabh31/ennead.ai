@@ -100,6 +100,13 @@ fn old_manifests_parse_unchanged_and_carry_no_final_target() {
             if m.version >= 5 && m.strategy_version_id.starts_with("event-continuation") {
                 continue;
             }
+            // Nor is a technical-analysis library version (it ships Target 2 and a chandelier).
+            if m.relative_exit
+                .as_ref()
+                .is_some_and(|r| r.chandelier.is_some())
+            {
+                continue;
+            }
             assert!(
                 m.exit_policy.final_target.is_none(),
                 "{}",

@@ -11,7 +11,8 @@ export function BookBridge(): null {
   const data = useBookData();
   const { env: dataEnv, setEnv: setDataEnv, liveReady } = data;
 
-  // The switch drives the store's book.
+  // The switch drives the store's book, one effect later (R-H 9): a component that shows store data must name its book
+  // from the store (`useStore().mode`), never from the switch, or its label can be a frame ahead of its figures.
   useEffect(() => {
     if (env !== dataEnv) setDataEnv(env);
   }, [env, dataEnv, setDataEnv]);

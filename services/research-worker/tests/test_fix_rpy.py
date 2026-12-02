@@ -12,6 +12,7 @@ from conftest import RUN_ID, SESSION, TENANT, make_settings, profile
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg_pool import ConnectionPool
 
+from research_worker import cli
 from research_worker.cli import Worker, main, parser, provider_mode
 from research_worker.gateway.base import Abstain, ModelRequest, ProviderError, Tariff
 from research_worker.gateway.providers import ADAPTERS
@@ -407,6 +408,10 @@ TARIFFS = {
 }
 
 
+# What one profile test reserves with TARIFFS: the adapter's upper bound for the test request.
+PROFILE_TEST_BOUND = "0.030784"
+
+
 def packet_output():
     """A news analyst reply that cites the standard evidence packet."""
     body = {**OUTPUT["output"], "evidence_ids": ["E-901@1"], "contradiction_ids": []}
@@ -550,14 +555,51 @@ def test_profile_test_timeout_is_charged_the_upper_bound(pool, desk, api):
     assert Decimal(result["cost_usd"]) > 0
 
 
+def test_profile_test_5xx_is_charged_the_upper_bound(pool, desk, api):
+    """W9: a 5xx may come after the provider generated and charged: never booked as zero."""
+    check_detail(desk)
+    with respx.mock(assert_all_called=False) as router:
+        router.post(OPENAI_URL).mock(return_value=httpx.Response(503))
+        run_check(pool, api, tariffs=TARIFFS)
+    ((_, result),) = desk.check_results
+    assert result["passed"] is False and result["detail"]["error"] == "outage"
+    assert result["detail"]["cost_basis"] == "upper_bound"
+    assert result["cost_usd"] == PROFILE_TEST_BOUND
+
+
+def test_profile_test_400_is_charged_the_upper_bound(pool, desk, api):
+    """W10-3: a 400 with any code may come after generation: unknown billing, never zero."""
+    check_detail(desk)
+    with respx.mock(assert_all_called=False) as router:
+        router.post(OPENAI_URL).mock(
+            return_value=httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        )
+        run_check(pool, api, tariffs=TARIFFS)
+    ((_, result),) = desk.check_results
+    assert result["passed"] is False and result["detail"]["error"] == "invalid_request"
+    assert result["detail"]["cost_basis"] == "upper_bound"
+    assert result["cost_usd"] == PROFILE_TEST_BOUND
+
+
+def test_profile_test_refused_request_costs_nothing(pool, desk, api):
+    check_detail(desk)
+    with respx.mock(assert_all_called=False) as router:
+        router.post(OPENAI_URL).mock(return_value=httpx.Response(429))
+        run_check(pool, api, tariffs=TARIFFS)
+    ((_, result),) = desk.check_results
+    assert (result["passed"], result["cost_usd"]) == (False, "0")
+
+
 def test_profile_test_rejects_unusable_output(pool, desk, api):
     check_detail(desk)
     with respx.mock(assert_all_called=False) as router:
-        router.post(OPENAI_URL).mock(return_value=openai_response({"summary": "no"}))
+        route = router.post(OPENAI_URL).mock(return_value=openai_response({"summary": "no"}))
         run_check(pool, api, tariffs=TARIFFS)
     ((_, result),) = desk.check_results
     assert result["passed"] is False and result["detail"]["error"] == "invalid_output"
-    assert result["cost_usd"] == "0.0028"
+    # the one repair turn was also paid for
+    assert route.call_count == 2
+    assert result["cost_usd"] == "0.0056"
 
 
 def test_retried_profile_test_never_pays_twice(pool, desk, api):
@@ -565,7 +607,7 @@ def test_retried_profile_test_never_pays_twice(pool, desk, api):
     desk.errors["check_result"] = (503, "UNAVAILABLE")
     enqueue_check(pool)
     with respx.mock(assert_all_called=False) as router:
-        route = router.post(OPENAI_URL).mock(return_value=openai_response())
+        route = router.post(OPENAI_URL).mock(return_value=openai_response(packet_output()))
         worker = check_worker(pool, api, tariffs=TARIFFS)
         worker.run_once()
         assert job_status(pool) == "pending"
@@ -605,10 +647,12 @@ def pending(desk, provider="fixture", request_id=None, run_id=RUN_ID):
             "reserved_usd": "0.06",
         }
     )
+    # the desk knows the attempt: a settle of it (the upper-bound cap) is accepted
+    desk.attempts[attempt] = {"logical_invocation": f"pending:{attempt}", "attempt_no": 1}
     return attempt
 
 
-def test_reconciles_on_startup_and_every_ten_minutes(pool, desk, api):
+def test_reconciles_on_startup_and_every_interval(pool, desk, api):
     enqueue_check(pool)  # the queue names the tenants
     now = [1000.0]
     worker = check_worker(pool, api, clock=lambda: now[0])
@@ -618,7 +662,7 @@ def test_reconciles_on_startup_and_every_ten_minutes(pool, desk, api):
         (first, {"finality": "final", "cost_usd": "0.06", "provider_request_id": None})
     ]
     second = pending(desk)
-    now[0] += 599
+    now[0] += cli.RECONCILE_S - 1
     worker.reconcile_if_due()
     assert len(desk.reconciles) == 1
     now[0] += 1
@@ -641,9 +685,9 @@ def test_openrouter_is_reconciled_by_request_id_and_unknown_stays_pending(
         secret_ref="vault:or",
     )
     known = pending(desk, "openrouter", "gen-1")
-    pending(desk, "openrouter", "gen-missing")
-    pending(desk, "openrouter", None)
-    pending(desk, "openai", "resp_1")
+    missing = pending(desk, "openrouter", "gen-missing")
+    no_id = pending(desk, "openrouter", None)
+    no_lookup = pending(desk, "openai", "resp_1")
     enqueue_check(pool)
     with respx.mock(assert_all_called=False) as router:
         router.get(f"{endpoint}/generation", params={"id": "gen-1"}).mock(
@@ -656,7 +700,15 @@ def test_openrouter_is_reconciled_by_request_id_and_unknown_stays_pending(
     assert desk.reconciles == [
         (known, {"finality": "final", "cost_usd": "0.0012", "provider_request_id": "gen-1"})
     ]
-    assert len(desk.pending) == 3
+    # R-F F10: a record that may still appear keeps its attempt pending (its age is unknown
+    # here); one that can never be looked up (no request id, or a provider with no cost lookup)
+    # is settled at its reserved upper bound instead of staying pending for ever.
+    assert [p["attempt_id"] for p in desk.pending] == [missing, no_id, no_lookup]
+    cap = {"finality": "final", "raw_usage": None, "cost_basis": "upper_bound"}
+    assert desk.settles == [
+        (no_id, cap),
+        (no_lookup, {**cap, "provider_request_id": "resp_1"}),
+    ]
 
 
 def test_reconcile_failure_does_not_stop_the_worker(pool, desk, api):
@@ -685,3 +737,104 @@ def test_cli_starts_with_the_compose_provider(pool, database, desk, monkeypatch,
     monkeypatch.setenv("DESK_RESEARCH_DSN", database)
     assert main(["--provider", name, "--once"]) == 0
     assert desk.heartbeats[-1]["provider"] == "profile"
+
+
+# --- W10-3: unknown billing is the default ----------------------------------------------
+
+
+def _openai_profile() -> ModelProfile:
+    return ModelProfile.model_validate(
+        profile(
+            "challenger",
+            endpoint="https://api.openai.com/v1",
+            credential_method="vault",
+            secret_ref="vault:test",
+        )
+    )
+
+
+def test_a_provider_error_is_of_unknown_billing_unless_the_raise_site_says_otherwise():
+    from research_worker.autonomy.turns import SpendRefused
+    from research_worker.gateway.base import refusal_billed
+
+    assert ProviderError("anything").billed is None
+    assert ProviderError("auth", billed=False).billed is False
+    # refused locally, before anything was sent
+    assert SpendRefused("over the cap").billed is False
+    assert [refusal_billed(s) for s in (401, 403, 404, 413, 429)] == [False] * 5
+    assert [refusal_billed(s) for s in (400, 402, 408, 409, 422, 500, 503)] == [None] * 7
+
+
+@pytest.mark.parametrize(
+    ("effect", "kind", "billed"),
+    [
+        (httpx.ConnectError("down"), "outage", False),
+        (httpx.Response(401), "auth", False),
+        (httpx.Response(403), "auth", False),
+        (httpx.Response(404), "invalid_request", False),
+        (httpx.Response(413), "rate_limited", False),
+        (httpx.Response(429), "rate_limited", False),
+        (httpx.Response(400, json={"error": {"code": "context_length_exceeded"}}), None, None),
+        (httpx.Response(400), "invalid_request", None),
+        (httpx.Response(422), "invalid_request", None),
+        (httpx.Response(503), "outage", None),
+    ],
+)
+def test_the_http_adapter_marks_only_certain_refusals_unbilled(effect, kind, billed, monkeypatch):
+    monkeypatch.setenv("DESK_MODEL_KEY_OPENAI", "k")
+    monkeypatch.setenv("DESK_ALLOW_MODEL_EGRESS", "1")
+    adapter = adapter_for(_openai_profile(), make_settings(provider="live"), {})
+    request = ModelRequest(model="m", messages=[{"role": "user", "content": "x"}])
+    with respx.mock() as router:
+        route = router.post(OPENAI_URL)
+        if isinstance(effect, httpx.Response):
+            route.mock(return_value=effect)
+        else:
+            route.mock(side_effect=effect)
+        with pytest.raises(ProviderError) as err:
+            adapter.invoke(request, uuid.uuid4())
+    assert err.value.billed is billed
+    if kind:
+        assert err.value.kind == kind
+
+
+def test_a_local_refusal_before_sending_is_unbilled(monkeypatch):
+    monkeypatch.delenv("DESK_ALLOW_MODEL_EGRESS", raising=False)
+    monkeypatch.setenv("DESK_MODEL_KEY_OPENAI", "k")
+    adapter = adapter_for(_openai_profile(), make_settings(provider="live"), {})
+    request = ModelRequest(model="m", messages=[{"role": "user", "content": "x"}])
+    with pytest.raises(ProviderError) as err:
+        adapter.invoke(request, uuid.uuid4())
+    assert (err.value.kind, err.value.billed) == ("egress_disabled", False)
+
+
+@pytest.mark.parametrize(
+    ("status", "billed"), [(400, None), (401, False), (404, False), (429, False), (422, None)]
+)
+def test_both_autonomy_clients_agree_with_the_gateway_on_refusals(status, billed):
+    from research_worker.autonomy.openai_turns import OpenAITurns
+    from research_worker.autonomy.turns import AnthropicTurns
+
+    def client():
+        return httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(status)))
+
+    tariff = Tariff("t1", Decimal(2), Decimal("0.5"), Decimal(0), Decimal(8))
+    messages = [{"role": "system", "content": "p"}, {"role": "user", "content": "task"}]
+    models = [
+        AnthropicTurns(
+            model="claude-x", api_key="k", tariff=tariff, per_call_cap=Decimal(1), client=client()
+        ),
+        OpenAITurns(
+            provider_type="groq",
+            endpoint="https://api.groq.com/openai/v1",
+            model="m",
+            api_key="k",
+            tariff=tariff,
+            per_call_cap=Decimal(1),
+            client=client(),
+        ),
+    ]
+    for model in models:
+        with pytest.raises(ProviderError) as err:
+            model.next_turn("coordinator", messages, [], 0)
+        assert (err.value.kind, err.value.billed) == (f"http_{status}", billed)

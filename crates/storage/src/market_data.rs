@@ -54,17 +54,30 @@ pub async fn set_universe(
     .bind(&symbols)
     .execute(&mut **tx)
     .await?;
+    // R-E 8: a symbol added later takes the connection's feed, not the column default, so one
+    // connection never holds symbols on two feeds (read after the disable: enabled rows first).
+    let feed: String = sqlx::query_scalar(
+        "SELECT feed FROM desk.market_universe
+          WHERE tenant_id = desk.current_tenant() AND connection_id = $1
+          ORDER BY enabled DESC, symbol LIMIT 1",
+    )
+    .bind(connection.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or_else(|| "iex".into());
     for symbol in &symbols {
         sqlx::query(
-            "INSERT INTO desk.market_universe (tenant_id, connection_id, symbol, max_quote_age_ms)
-             VALUES (desk.current_tenant(), $1, $2, COALESCE($3, 60000))
+            "INSERT INTO desk.market_universe (tenant_id, connection_id, symbol, max_quote_age_ms, feed)
+             VALUES (desk.current_tenant(), $1, $2, COALESCE($3, 60000), $4)
              ON CONFLICT (tenant_id, connection_id, symbol) DO UPDATE
                SET enabled = true,
+                   feed = $4,
                    max_quote_age_ms = COALESCE($3, desk.market_universe.max_quote_age_ms)",
         )
         .bind(connection.as_uuid())
         .bind(symbol)
         .bind(max_quote_age_ms)
+        .bind(&feed)
         .execute(&mut **tx)
         .await?;
     }
@@ -185,6 +198,14 @@ const LISTED: &str = "EXISTS (SELECT 1 FROM desk.market_universe u
      WHERE u.tenant_id = desk.current_tenant() AND u.connection_id = $1 AND u.symbol = $2
        AND u.enabled)";
 
+/// The connection's current feed (the one `universe_feed` reports). A stored row carries the feed
+/// of the request that fetched it (`$5`), and a batch fetched from any other feed than this one
+/// is discarded: one connection's observations never mix feeds (R-E 8), and rows fetched before a
+/// feed switch are never labelled with the new feed.
+const CONN_FEED: &str = "(SELECT u.feed FROM desk.market_universe u
+     WHERE u.tenant_id = desk.current_tenant() AND u.connection_id = $1 AND u.enabled
+     ORDER BY u.symbol LIMIT 1)";
+
 /// Whether quotes from `feed` are indicative: only SIP is the national best bid and offer; IEX
 /// (one exchange) and anything else is not (R3-10).
 pub fn indicative_feed(feed: &str) -> bool {
@@ -234,26 +255,75 @@ fn recordable(q: &MarketQuote) -> bool {
     q.bid >= z && q.ask >= z && q.bid_size >= z && q.ask_size >= z
 }
 
-/// Inserts the quotes of listed symbols; returns how many were new. A usable quote (two-sided,
-/// uncrossed) is executable; a one-sided, zero or crossed one is stored as not executable
-/// (0019, R3-10) so that it supersedes the last good quote and blocks new entries. Rows with
-/// negative values are skipped rather than failing the poll.
+/// Quote condition codes that mean the symbol is not trading: a regulatory or news halt, an
+/// order imbalance or influx, no open / no resume, or a volatility (LULD) trading pause.
+///
+/// NEEDS VERIFICATION AGAINST THE REAL API: these are the CTA (CQS) and UTP (UQDF) halt-type
+/// quote condition letters as remembered from the SIP specifications, chosen so that none is a
+/// regular-quote code (`R`, `A`, `B`, `H`, `O`, `C`, `L`, `N`, `Y`, ...). Whether Alpaca's
+/// `c` array on a latest quote carries them during a halt (rather than only its trading-status
+/// stream), and with exactly these letters, has not been checked against Alpaca
+/// (`GET /v2/stocks/meta/conditions/quote` lists the venue's own table).
+pub const HALT_QUOTE_CONDITIONS: [&str; 11] =
+    ["D", "I", "J", "K", "M", "P", "Q", "S", "V", "X", "Z"];
+
+/// The condition codes the venue put on one quote, keyed by the quote's symbol and venue time
+/// (`market::MarketQuote` has no field for them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteConditions {
+    pub symbol: String,
+    pub venue_ts: DateTime<Utc>,
+    pub codes: Vec<String>,
+}
+
+/// Whether any of `codes` is a halt or trading-pause condition ([`HALT_QUOTE_CONDITIONS`]).
+pub fn halted(codes: &[String]) -> bool {
+    codes
+        .iter()
+        .any(|code| HALT_QUOTE_CONDITIONS.contains(&code.trim()))
+}
+
+/// Whether a quote is executable (R3-10, R-E 9): usable (two-sided, uncrossed) and not carrying
+/// a halt or trading-pause condition. Codes of another quote (another symbol or venue time) say
+/// nothing about this one.
+pub fn quote_executable(quote: &MarketQuote, conditions: &[QuoteConditions]) -> bool {
+    quote.is_usable()
+        && !conditions
+            .iter()
+            .any(|c| c.symbol == quote.symbol && c.venue_ts == quote.venue_ts && halted(&c.codes))
+}
+
+/// [`record_quotes_with_conditions`] for quotes without condition codes.
 pub async fn record_quotes(
     tx: &mut Tx<'_>,
     connection: ConnectionId,
     quotes: &[MarketQuote],
+) -> Result<u64, StorageError> {
+    record_quotes_with_conditions(tx, connection, quotes, &[]).await
+}
+
+/// Inserts the quotes of listed symbols; returns how many were new. A usable quote (two-sided,
+/// uncrossed) that carries no halt condition is executable; a one-sided, zero or crossed one, or
+/// one the venue marked halted or paused (R-E 9, [`quote_executable`]), is stored as not
+/// executable (0019, R3-10) so that it supersedes the last good quote and blocks new entries.
+/// Rows with negative values are skipped rather than failing the poll.
+pub async fn record_quotes_with_conditions(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    quotes: &[MarketQuote],
+    conditions: &[QuoteConditions],
 ) -> Result<u64, StorageError> {
     let mut new = 0;
     for q in quotes
         .iter()
         .filter(|q| recordable(q) && is_venue_symbol(&q.symbol))
     {
-        new += sqlx::query(&format!(
+        let inserted = sqlx::query(&format!(
             "INSERT INTO desk.market_observation
                (tenant_id, connection_id, symbol, kind, venue_ts, received_at, feed,
                 bid, ask, bid_size, ask_size, executable)
              SELECT desk.current_tenant(), $1, $2, 'quote', $3, $4, $5, $6, $7, $8, $9, $10
-              WHERE {LISTED}
+              WHERE {LISTED} AND {CONN_FEED} = $5
              ON CONFLICT DO NOTHING"
         ))
         .bind(connection.as_uuid())
@@ -265,10 +335,35 @@ pub async fn record_quotes(
         .bind(q.ask)
         .bind(q.bid_size)
         .bind(q.ask_size)
-        .bind(q.is_usable())
+        .bind(quote_executable(q, conditions))
         .execute(&mut **tx)
         .await?
         .rows_affected();
+        new += inserted;
+        // R-E 4: a poll that returns a quote it already holds (a conflict, nothing inserted)
+        // confirms it. A new quote needs no confirmation: its own venue time is the basis.
+        // Only a newer (venue_ts, confirmed_at) replaces a row.
+        if inserted > 0 {
+            continue;
+        }
+        sqlx::query(&format!(
+            "INSERT INTO desk.market_quote_confirmation
+               (tenant_id, connection_id, symbol, venue_ts, confirmed_at)
+             SELECT desk.current_tenant(), $1, $2, $3, $4
+              WHERE {LISTED} AND {CONN_FEED} = $5
+             ON CONFLICT (tenant_id, connection_id, symbol) DO UPDATE
+               SET venue_ts = EXCLUDED.venue_ts, confirmed_at = EXCLUDED.confirmed_at
+             WHERE (EXCLUDED.venue_ts, EXCLUDED.confirmed_at)
+                 > (desk.market_quote_confirmation.venue_ts,
+                    desk.market_quote_confirmation.confirmed_at)"
+        ))
+        .bind(connection.as_uuid())
+        .bind(&q.symbol)
+        .bind(q.venue_ts)
+        .bind(q.received_at)
+        .bind(&q.feed)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(new)
 }
@@ -287,7 +382,7 @@ pub async fn record_trades(
             "INSERT INTO desk.market_observation
                (tenant_id, connection_id, symbol, kind, venue_ts, received_at, feed, price, size)
              SELECT desk.current_tenant(), $1, $2, 'trade', $3, $4, $5, $6, $7
-              WHERE {LISTED}
+              WHERE {LISTED} AND {CONN_FEED} = $5
              ON CONFLICT DO NOTHING"
         ))
         .bind(connection.as_uuid())
@@ -322,7 +417,7 @@ pub async fn record_bars(
                (tenant_id, connection_id, symbol, kind, venue_ts, received_at, feed,
                 open, high, low, close, volume, trade_count, vwap)
              SELECT desk.current_tenant(), $1, $2, 'bar_1m', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
-              WHERE {LISTED}
+              WHERE {LISTED} AND {CONN_FEED} = $5
              ON CONFLICT DO NOTHING"
         ))
         .bind(connection.as_uuid())
@@ -540,6 +635,17 @@ impl MarketStaleness {
     }
 }
 
+/// The longest a quote can be kept fresh by confirmations alone, from its own venue time:
+/// 10 x the universe's `max_quote_age_ms`, never more than 15 minutes.
+pub const MAX_CONFIRMATION_CEILING_MS: i64 = 15 * 60 * 1000;
+
+/// See [`MAX_CONFIRMATION_CEILING_MS`].
+pub fn confirmation_ceiling_ms(max_age_ms: i64) -> i64 {
+    max_age_ms
+        .saturating_mul(10)
+        .clamp(0, MAX_CONFIRMATION_CEILING_MS)
+}
+
 /// Freshness of `symbol`'s newest quote for `account` at wall-clock `now`. Fails closed:
 /// `NotAllowed` when no non-withdrawn Alpaca connection of the account lists the symbol, `NoData`
 /// when nothing was ingested. The connection is `symbol_connection`'s.
@@ -562,11 +668,18 @@ pub async fn staleness(
     };
     out.connection_id = Some(connection);
     out.max_age_ms = max_age_ms;
-    let newest: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
-        "SELECT venue_ts, executable FROM desk.market_observation
-          WHERE tenant_id = desk.current_tenant() AND connection_id = $1 AND symbol = $2
-            AND kind = 'quote'
-          ORDER BY venue_ts DESC LIMIT 1",
+    // Age is measured from the newest quote's venue time, or, when a later poll returned that
+    // same quote again (R-E 4), from that poll's time: never later than `now`, and only for the
+    // newest quote, so a dead poller still lets the data age into stale.
+    let newest: Option<(DateTime<Utc>, bool, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT o.venue_ts, o.executable,
+                (SELECT c.confirmed_at FROM desk.market_quote_confirmation c
+                  WHERE c.tenant_id = o.tenant_id AND c.connection_id = o.connection_id
+                    AND c.symbol = o.symbol AND c.venue_ts = o.venue_ts)
+           FROM desk.market_observation o
+          WHERE o.tenant_id = desk.current_tenant() AND o.connection_id = $1 AND o.symbol = $2
+            AND o.kind = 'quote'
+          ORDER BY o.venue_ts DESC LIMIT 1",
     )
     .bind(connection.as_uuid())
     .bind(symbol)
@@ -574,8 +687,22 @@ pub async fn staleness(
     .await?;
     out.latest_venue_ts = newest.map(|n| n.0);
     out.executable = newest.is_none_or(|n| n.1);
+    // A confirmation extends freshness only while the quote itself is younger than a hard
+    // ceiling (10 x the universe's max age, at most 15 minutes): a feed that keeps answering
+    // with a frozen quote, or a halted symbol, goes stale whatever the poller says.
+    let ceiling = chrono::Duration::milliseconds(confirmation_ceiling_ms(out.max_age_ms));
+    let basis = newest.map(|(venue_ts, _, confirmed)| match confirmed {
+        // A confirmation stamped ahead of the reader's clock is a clock fault: ignored.
+        Some(c)
+            if c <= now + chrono::Duration::milliseconds(MAX_FUTURE_SKEW_MS)
+                && now - venue_ts < ceiling =>
+        {
+            venue_ts.max(c.min(now))
+        }
+        _ => venue_ts,
+    });
     out.freshness = assess(
-        out.latest_venue_ts,
+        basis,
         now,
         StalenessLimits {
             max_age_ms: out.max_age_ms,

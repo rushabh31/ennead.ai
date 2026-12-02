@@ -11,7 +11,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema
 
 _DECIMAL = re.compile(r"-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?")
 
@@ -24,10 +24,19 @@ def _parse_decimal(value: object) -> Decimal:
     raise ValueError("expected a decimal string such as '2003.00'")
 
 
+# A model told only "string" wrote a JSON number (found on the real Groq API, G5): the schema
+# sent to a provider names the pattern and says the value is quoted.
 DecimalStr = Annotated[
     Decimal,
     BeforeValidator(_parse_decimal),
     PlainSerializer(lambda d: format(d, "f"), return_type=str, when_used="json"),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "pattern": r"^-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,8})?$",
+            "description": 'a decimal number written as a quoted string, such as "2003.00"',
+        }
+    ),
 ]
 
 
@@ -174,18 +183,30 @@ class NewsFinding(Model):
     kind: Literal["news_analyst"]
     claim: str
     novelty: Literal["new_information", "already_known", "commentary", "ambiguous"]
-    evidence_ids: list[str] = Field(min_length=1)
+    evidence_ids: list[str] = Field(
+        min_length=1,
+        description="evidence refs copied exactly from the ref attribute of the evidence"
+        ' blocks, such as "E-901@1"',
+    )
     observed_at: datetime
-    contradiction_ids: list[str]
+    contradiction_ids: list[str] = Field(
+        description="evidence refs (exactly as shown) that contradict the claim; may be empty"
+    )
     missing_inputs: list[str]
 
 
 class TechnicalFinding(Model):
     kind: Literal["technical_analyst"]
-    computation_ids: list[str] = Field(min_length=1)
-    horizon: str
-    invalidation_level: DecimalStr
-    spread_ok: bool
+    computation_ids: list[str] = Field(
+        min_length=1,
+        description="ids of the feature computations you used; copy them from the tool results"
+        " or the snapshot features, or use a short placeholder id when none is shown",
+    )
+    horizon: str = Field(description='how long the view holds, such as "intraday"')
+    invalidation_level: DecimalStr = Field(
+        description="the price at which the view is wrong, as a quoted decimal string"
+    )
+    spread_ok: bool = Field(description="true when the quoted spread is acceptable")
 
 
 class QuantFinding(Model):
@@ -212,7 +233,9 @@ class SelectorOutput(Model):
 class Objection(Model):
     type: Literal["stale_data", "weak_sample", "regime_break", "correlated_exposure", "gap_risk"]
     claim: str
-    evidence_ids: list[str]
+    evidence_ids: list[str] = Field(
+        description="evidence refs copied exactly from the ref attribute of the evidence blocks"
+    )
 
 
 class ChallengeOutput(Model):
@@ -225,9 +248,13 @@ class ChallengeOutput(Model):
 
 class PlannerOutput(Model):
     kind: Literal["portfolio_planner"]
-    sizing_id: str
+    sizing_id: str = Field(description="the sizing id returned by the size_preview tool result")
     explanation: str
-    citations: list[str] = Field(min_length=1)
+    citations: list[str] = Field(
+        min_length=1,
+        description="evidence refs copied exactly from the ref attribute of the evidence"
+        ' blocks shown to you, such as "E-901@1"; never an id you made up',
+    )
 
 
 class MonitorOutput(Model):
@@ -260,7 +287,9 @@ type RoleOutputBody = Annotated[
 class RoleDisplay(Model):
     # 0..23 on a fixture clock; 0..389 (session minute) on a Market run's wall clock.
     bar: int = Field(ge=0, le=389)
-    kind: TapeKind
+    # role-outputs.v1 `display.kind`: the kinds a role may store. The projected transcript
+    # (`TapeDisplay`) keeps every `TapeKind`.
+    kind: Literal["Observe", "Decision", "Review"]
     title: str
     detail: str
     tape: bool = True
@@ -550,6 +579,11 @@ class PendingUsageAttempt(Model):
     provider_type: str
     provider_request_id: str | None
     reserved_usd: DecimalStr
+    # When the provider request was sent: the reconciler's grace period counts from here.
+    requested_at: datetime | None = _omittable()
+    # "upper_bound": already settled at the reserved worst case; listed only so that a late
+    # provider record can still correct it.
+    cost_basis: Literal["upper_bound"] | None = _omittable()
 
 
 class UsageReconcile(Model):
@@ -741,6 +775,9 @@ class UsageSettle(Model):
     price_table_version: str | None = _omittable()
     pricing_sku: str | None = _omittable()
     observed_latency_ms: int | None = _omittable()
+    # "upper_bound" with finality "final": the billing of a pending attempt cannot be learned, so
+    # the desk settles it at its reserved max_cost (the amount is the desk's, never the worker's).
+    cost_basis: Literal["upper_bound"] | None = _omittable()
 
 
 class ProposalOutcome(Model):

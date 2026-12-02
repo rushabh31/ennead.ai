@@ -43,6 +43,24 @@ describe('mandates: form', () => {
     same(dialogHtml(), ref.dialog().html);
   });
 
+  test('Ennead_10 authority: Automatic execution first and the default of a new mandate, with the new help text', async () => {
+    await mountRoute('mandates');
+    await click($('[data-do=mandate][data-arg=""]'));
+    const sel = $<HTMLSelectElement>('#mandateForm [name=authority]');
+    expect([...sel.options].map((o) => o.textContent)).toEqual(['Automatic execution', 'Review every proposal', 'Research only']);
+    expect(sel.value).toBe('Automatic execution');
+    expect($('#mandateForm fieldset:last-of-type small').textContent).toBe(
+      'Automatic execution lets the crew trade on its own inside these limits. Review every proposal asks you before any order is sent.',
+    );
+  });
+
+  // deviation: form-new-mandate-authority-live
+  test('a new mandate in the live book keeps Review every proposal as its default', async () => {
+    await mountRoute('mandates', { env: 'live' });
+    await click($('[data-do=mandate][data-arg=""]'));
+    expect($<HTMLSelectElement>('#mandateForm [name=authority]').value).toBe('Review every proposal');
+  });
+
   test('edit form markup', async () => {
     const ref = await reference('mandates');
     await mountRoute('mandates');

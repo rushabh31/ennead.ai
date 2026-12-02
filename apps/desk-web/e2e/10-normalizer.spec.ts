@@ -2,7 +2,7 @@
 import { expect, test } from '@playwright/test';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { applyOpsToPage, buildState, captureRoots } from './driver';
+import { DESK_STATES, DESK_STATE_RUN, applyOpsToPage, buildState, captureRoots } from './driver';
 import { applyDeviations, findHits, parseSelector, validateDeviations } from './deviate';
 import { DEVIATIONS, entriesFor, renderDeviationsMarkdown, type Deviation } from './deviations';
 import { ROOT, ROUTES } from './env';
@@ -123,6 +123,50 @@ test.describe('[normalizer]', () => {
     expect(closed.runs[0]).toMatchObject({ status: 'Closed', bar: 23, answer: 'approve' });
     expect(initial.runs[0].status).toBe('Review ready'); // input untouched
     expect(buildState(initial, { paperRun: 'Declined' }).runs[0]).toMatchObject({ status: 'Declined', answer: 'decline' });
+  });
+
+  test("deviation 'seed-paper-book-review': a seeded reference opens on the app's seeded paper book, in either env", () => {
+    // the three things Ennead_10's initial() changed from Ennead_8 (reference lines 744-746)
+    const v10 = {
+      v: 3, theme: 'light', env: 'paper',
+      mandates: [{ id: 'm1', authority: 'Automatic execution' }],
+      runs: [{ id: 'R-1042', mandate: 'm1', status: 'Researching', bar: 0, created: '2026-11-20T15:00:00Z', auto: true }],
+      activity: [{ time: '2026-11-20T15:00:00Z', message: 'R-1042 · Research started under the mandate', kind: 'Research' }],
+      other: { runs: [{ id: 'L-2001', status: 'Review ready' }], mandates: [{ id: 'lm1', authority: 'Review every proposal' }] },
+      live: { armed: false },
+    };
+    const want = { status: 'Review ready', bar: 10, auto: false, created: '2026-11-20T15:10:00Z' };
+    const paper = buildState(v10, {});
+    expect(paper.mandates[0].authority).toBe('Review every proposal');
+    expect(paper.runs[0]).toMatchObject(want);
+    expect(paper.activity[0]).toMatchObject({ time: '2026-11-20T15:10:00Z', message: 'R-1042 · KITE proposal ready for review' });
+    const live = buildState(v10, { env: 'live' });
+    expect(live.runs[0].id).toBe('L-2001');
+    expect(live.other.runs[0]).toMatchObject(want);
+    expect(live.other.mandates[0].authority).toBe('Review every proposal');
+    // opt out: the reference's own autonomous book
+    const auto = buildState(v10, { paperAuto: true });
+    expect(auto.mandates[0].authority).toBe('Automatic execution');
+    expect(auto.runs[0]).toMatchObject({ status: 'Researching', bar: 0, auto: true });
+    expect(v10.runs[0].status).toBe('Researching'); // input untouched
+    // the Desk states of the autonomous panel: the reference's own automatic book, moved as its own tick moves it
+    const run = (desk: (typeof DESK_STATES)[number]) => buildState(v10, { desk });
+    expect(DESK_STATES).toEqual(['researching', 'cleared', 'accepted', 'managing', 'closed', 'abstained', 'declined']);
+    for (const desk of DESK_STATES) expect(run(desk).runs[0]).toMatchObject(DESK_STATE_RUN[desk]);
+    expect(run('researching')).toEqual(auto);
+    expect(run('cleared').runs[0]).toMatchObject({ status: 'Researching', bar: 10, auto: true });
+    expect(run('accepted').runs[0]).toMatchObject({ status: 'Accepted', bar: 11, auto: true });
+    expect(run('managing').runs[0]).toMatchObject({ status: 'Open', bar: 13, auto: true });
+    expect(run('managing').runs[0].answer).toBeUndefined(); // an automatic run is never answered
+    expect(run('closed').runs[0]).toMatchObject({ status: 'Closed', bar: 23 });
+    expect(run('abstained').runs[0]).toMatchObject({ status: 'Abstained', bar: 6, reason: 'Spread of 24 bp exceeds the 15 bp ceiling.' });
+    for (const desk of ['researching', 'cleared', 'accepted', 'managing', 'closed', 'abstained'] as const) expect(run(desk).mandates[0].authority).toBe('Automatic execution');
+    expect(run('declined').mandates[0].authority).toBe('Review every proposal');
+    expect(run('declined').runs[0]).toMatchObject({ status: 'Declined', bar: 10, auto: false, answer: 'decline' });
+    // the live book's run, for the live authority control
+    const declinedLive = buildState(v10, { env: 'live', liveRun: 'Declined' });
+    expect(declinedLive.runs[0]).toMatchObject({ id: 'L-2001', status: 'Declined', answer: 'decline' });
+    expect(declinedLive.other.runs[0]).toMatchObject(want);
   });
 });
 

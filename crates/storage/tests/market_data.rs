@@ -521,3 +521,206 @@ async fn the_guard_and_the_price_read_the_same_connection(owner: PgPool) {
         "the price comes from the same connection"
     );
 }
+
+/// R-E 4: an unchanged quote inserts nothing, but a poll that returns it again confirms it, so a
+/// quiet symbol with a healthy poller stays fresh; a dead poller still ages into stale.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_repolled_unchanged_quote_stays_fresh_until_the_poller_stops(owner: PgPool) {
+    let (p, a, _) = setup(&owner).await;
+    let (c, account) = (alpaca(&a), a.ids.paper_account);
+    let tenant = a.ids.tenant;
+    list(&p.api, tenant, c, &["AAPL"], Some(5_000)).await;
+    let quiet = now() - Duration::seconds(30);
+    let record = |q: MarketQuote| {
+        let worker = p.worker.clone();
+        async move {
+            let mut t = worker_tx(&worker, tenant).await;
+            let n = md::record_quotes(&mut t, c, &[q]).await.unwrap();
+            t.commit().await.unwrap();
+            n
+        }
+    };
+    assert_eq!(record(quote("AAPL", quiet)).await, 1);
+    assert_eq!(
+        staleness_at(&p.api, tenant, account, "AAPL", now())
+            .await
+            .freshness,
+        Freshness::Stale { age_ms: 30_000 }
+    );
+    // The next poll returns the same quote: nothing is inserted, the symbol is confirmed.
+    let mut again = quote("AAPL", quiet);
+    again.received_at = now() - Duration::seconds(1);
+    assert_eq!(record(again.clone()).await, 0);
+    let st = staleness_at(&p.api, tenant, account, "AAPL", now()).await;
+    assert_eq!(st.freshness, Freshness::Fresh { age_ms: 1_000 }, "{st:?}");
+    assert_eq!(st.latest_venue_ts, Some(quiet));
+    // Poller dies: the confirmation ages like any quote.
+    let st = staleness_at(
+        &p.api,
+        tenant,
+        account,
+        "AAPL",
+        now() + Duration::seconds(10),
+    )
+    .await;
+    assert_eq!(st.freshness, Freshness::Stale { age_ms: 11_000 });
+    // An older confirmation never replaces a newer one.
+    let mut older = quote("AAPL", quiet);
+    older.received_at = now() - Duration::seconds(20);
+    record(older).await;
+    assert_eq!(
+        staleness_at(&p.api, tenant, account, "AAPL", now())
+            .await
+            .freshness,
+        Freshness::Fresh { age_ms: 1_000 }
+    );
+    // A confirmation stamped from the future is a clock fault: ignored, so it fails closed.
+    let mut future = quote("AAPL", quiet);
+    future.received_at = now() + Duration::minutes(10);
+    record(future).await;
+    assert_eq!(
+        staleness_at(&p.api, tenant, account, "AAPL", now())
+            .await
+            .freshness,
+        Freshness::Stale { age_ms: 30_000 }
+    );
+    // A newer quote supersedes: confirmations of the older quote no longer count.
+    let newer = now() - Duration::seconds(3);
+    assert_eq!(record(quote("AAPL", newer)).await, 1);
+    assert_eq!(
+        staleness_at(&p.api, tenant, account, "AAPL", now())
+            .await
+            .freshness,
+        Freshness::Fresh { age_ms: 3_000 }
+    );
+    // The API role cannot write confirmations, and research sees nothing.
+    let mut t = tx::scoped(&p.api, tenant).await.unwrap();
+    let r = sqlx::query("UPDATE desk.market_quote_confirmation SET confirmed_at = now()")
+        .execute(&mut *t)
+        .await;
+    assert!(matches!(r, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")));
+    let mut t = tx::scoped_read(&p.research, tenant).await.unwrap();
+    let r = sqlx::query("SELECT 1 FROM desk.market_quote_confirmation")
+        .execute(&mut *t)
+        .await;
+    assert!(matches!(r, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")));
+}
+
+/// R-E 8 (fix2): a stored row carries the feed of the request that fetched it, and a batch from
+/// any other feed than the connection's current one is discarded (so a late poll of the old feed
+/// never lands under the new label, and never confirms a quote).
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn stored_rows_carry_the_requests_feed_and_other_feeds_are_discarded(owner: PgPool) {
+    let (p, a, _) = setup(&owner).await;
+    let (c, tenant) = (alpaca(&a), a.ids.tenant);
+    list(&p.api, tenant, c, &["AAPL"], None).await;
+    let mut t = tx::scoped(&p.api, tenant).await.unwrap();
+    md::set_universe_feed(&mut t, c, "sip").await.unwrap();
+    t.commit().await.unwrap();
+    let mut t = worker_tx(&p.worker, tenant).await;
+    // The poll that named iex is a batch of the old feed: nothing is stored, nothing confirmed.
+    let old = quote("AAPL", now());
+    assert_eq!(
+        md::record_quotes(&mut t, c, std::slice::from_ref(&old))
+            .await
+            .unwrap(),
+        0
+    );
+    let mut sip = quote("AAPL", now());
+    sip.feed = "sip".into();
+    assert_eq!(
+        md::record_quotes(&mut t, c, &[sip.clone()]).await.unwrap(),
+        1
+    );
+    // The same quote again from the old feed must not confirm the stored one.
+    assert_eq!(md::record_quotes(&mut t, c, &[old]).await.unwrap(), 0);
+    let trade = |feed: &str| MarketTrade {
+        symbol: "AAPL".into(),
+        price: dec!(189.3),
+        size: dec!(10),
+        venue_ts: now(),
+        received_at: now(),
+        feed: feed.into(),
+    };
+    assert_eq!(
+        md::record_trades(&mut t, c, &[trade("iex")]).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        md::record_trades(&mut t, c, &[trade("sip")]).await.unwrap(),
+        1
+    );
+    let mut old_bar = bar("AAPL", now() - Duration::minutes(5));
+    let mut new_bar = old_bar.clone();
+    new_bar.feed = "sip".into();
+    old_bar.feed = "iex".into();
+    assert_eq!(
+        md::record_bars(&mut t, c, &[old_bar], now()).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        md::record_bars(&mut t, c, &[new_bar], now()).await.unwrap(),
+        1
+    );
+    t.commit().await.unwrap();
+    let feeds: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT feed FROM desk.market_observation WHERE connection_id = $1",
+    )
+    .bind(c.as_uuid())
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(feeds, vec!["sip".to_string()]);
+    let confirmations: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM desk.market_quote_confirmation")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    assert_eq!(confirmations, 0, "a discarded batch confirms nothing");
+}
+
+/// Fix2 item 4: a confirmation keeps a quote fresh only while the quote is younger than a hard
+/// ceiling of 10 x the universe's max age (capped at 15 minutes); beyond it the symbol is stale
+/// whatever the poller says.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_confirmed_frozen_quote_goes_stale_at_the_ceiling(owner: PgPool) {
+    let (p, a, _) = setup(&owner).await;
+    let (c, account, tenant) = (alpaca(&a), a.ids.paper_account, a.ids.tenant);
+    list(&p.api, tenant, c, &["AAPL", "MSFT"], Some(5_000)).await;
+    assert_eq!(md::confirmation_ceiling_ms(5_000), 50_000);
+    assert_eq!(md::confirmation_ceiling_ms(60_000), 600_000);
+    assert_eq!(
+        md::confirmation_ceiling_ms(200_000),
+        900_000,
+        "capped at 15 minutes"
+    );
+    let confirm = |symbol: &'static str, ts: DateTime<Utc>| {
+        let worker = p.worker.clone();
+        async move {
+            let mut t = worker_tx(&worker, tenant).await;
+            md::record_quotes(&mut t, c, &[quote(symbol, ts)])
+                .await
+                .unwrap();
+            let mut again = quote(symbol, ts);
+            again.received_at = now() - Duration::seconds(1);
+            md::record_quotes(&mut t, c, &[again]).await.unwrap();
+            t.commit().await.unwrap();
+        }
+    };
+    // 45 s old, inside the 50 s ceiling: the confirmation keeps it fresh.
+    confirm("AAPL", now() - Duration::seconds(45)).await;
+    assert_eq!(
+        staleness_at(&p.api, tenant, account, "AAPL", now())
+            .await
+            .freshness,
+        Freshness::Fresh { age_ms: 1_000 }
+    );
+    // The feed keeps answering the same quote: 55 s old, beyond the ceiling, it is stale.
+    confirm("MSFT", now() - Duration::seconds(55)).await;
+    let later = staleness_at(&p.api, tenant, account, "MSFT", now()).await;
+    assert_eq!(
+        later.freshness,
+        Freshness::Stale { age_ms: 55_000 },
+        "{later:?}"
+    );
+}

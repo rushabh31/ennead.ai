@@ -73,7 +73,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [instrument_id, strategy_version], properties: { instrument_id: { type: string }, strategy_version: { type: string } } } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/SizingResult' } } } }
-        '422': { description: Sizing rejected (ZERO_SIZE, INVALID_STOP) or gate failure, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: 'Sizing rejected (ZERO_SIZE, INVALID_STOP) or gate failure', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
         '409': { description: 'FIX3-NEWS. A Market run (run_source = market): the server scored, sized and gated it at start from its own snapshot, so this tool refuses with the reason; nothing is recomputed from newer data.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
   /internal/v1/scenarios/evaluate:
@@ -113,6 +113,9 @@ paths:
         'research.<role>', producer_key = logical_invocation. Re-posting the same logical_invocation returns the
         original seq (200). Also records node_result. Activity: '<display_id> · <title>' is NOT written for research
         events (prototype only logs paper-trace bars and status changes).
+        A role event's display.kind is limited to Observe, Decision, Review (the kinds a role may store); any other
+        TapeKind is refused 422 VALIDATION, never 500. Order, Buy, Sell and Gate are written by the server; Plan,
+        Dissent, Asked and Answered exist only in the projected transcript.
         FIX3-NEWS, Market run (run_source = market): only the news_analyst role is accepted (any other role is refused
         422 POLICY_REJECTED: its inputs are fixture-only or decided by the server at start); evidence ids must be pinned
         in the run's own snapshot (its run.created payload); occurred_at is bounded by the server to [run created_at,
@@ -161,6 +164,13 @@ paths:
       operationId: listPendingUsageAttempts
       x-owner: G
       summary: Attempts whose usage is still pending, for reconciliation.
+      description: >-
+        Pending attempts, oldest first (requested_at), followed by the attempts settled at their upper bound
+        (finality final, cost_basis upper_bound) that completed in the last 24 hours and carry a provider request id:
+        a late provider record may still correct those through reconcileUsageAttempt. An attempt listed with
+        cost_basis is never capped again. An attempt still in_flight more than 15 minutes after its requested_at
+        (database clock) is listed with the pending ones and settled the same way: at a known cost or at its
+        reserved upper bound, never as unbilled. 422 VALIDATION unless finality=pending.
       parameters:
         - { $ref: '#/components/parameters/Tenant' }
         - { name: finality, in: query, required: true, schema: { type: string, enum: [pending] } }
@@ -180,22 +190,34 @@ paths:
       operationId: settleUsageAttempt
       x-owner: G
       summary: Record raw + normalized usage and settle the reservation; finality pending keeps the reservation (never zero).
+      description: >-
+        With cost_basis upper_bound and finality final the server settles a pending attempt whose billing cannot be
+        learned at its reservation's max_cost (the amount is read from the reservation, never from the request) and
+        stores cost_basis upper_bound; the other body members are ignored. Repeating it on an
+        attempt already settled that way returns the same result. 409 CONFLICT when the attempt is neither pending
+        nor already settled at its upper bound. 422 VALIDATION for any other cost_basis value, or for cost_basis with another finality.
       parameters: [ { name: attemptId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UsageSettle' } } } }
       responses:
         '200': { description: Settled, content: { application/json: { schema: { $ref: '#/components/schemas/SettledAttempt' } } } }
+        '409': { description: 'cost_basis upper_bound on an attempt that is neither pending nor already settled at its upper bound', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: 'VALIDATION (cost_basis is not upper_bound, or its finality is not final)', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
   /internal/v1/usage/attempts/{attemptId}/reconcile:
     post:
       operationId: reconcileUsageAttempt
       x-owner: G
       summary: Settle a pending attempt from the provider's later usage record; publishes a new receipt revision.
+      description: >-
+        Also accepts, once, an attempt that is final with cost_basis upper_bound: the provider's real figure replaces
+        the reserved worst case and the attempt's cost basis becomes upper_bound_corrected, so a second correction is
+        409.
       parameters: [ { name: attemptId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Tenant' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/UsageReconcile' } } } }
       responses:
         '200': { description: Settled, content: { application/json: { schema: { $ref: '#/components/schemas/SettledAttempt' } } } }
         '404': { description: Unknown attempt, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
-        '409': { description: Attempt is not pending, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: Attempt is neither pending nor final with cost_basis upper_bound, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
   /internal/v1/providers/{providerId}/credential:
     get:
@@ -210,7 +232,7 @@ paths:
           headers: { Cache-Control: { schema: { const: no-store } } }
           content: { application/json: { schema: { $ref: '#/components/schemas/ProviderCredential' } } }
         '404': { description: Unknown provider, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
-        '409': { description: NO_CREDENTIAL (method session and no key in API memory), content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: 'NO_CREDENTIAL: the provider is disabled; or it is unverified, its method is not fixture and no provider probe is queued for it (a connection that changed serves no credential until it passes its check again; the queued probe itself is the one exception); or its method is session and no key is in API memory; or its endpoint changed while the credential was being read.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
   /internal/v1/model-checks/{checkId}:
     get:
@@ -287,7 +309,62 @@ paths:
       responses:
         '200': { description: Recorded (or already recorded), content: { application/json: { schema: { type: object, required: [seq, event_id, replayed], properties: { seq: { type: integer }, event_id: { type: string, format: uuid }, replayed: { type: boolean } } } } } }
         '409': { description: Not a Market run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
-        '422': { description: Unknown reason code, or a role that makes no model call on a Market run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: 'Unknown reason code, or a role that makes no model call on a Market run', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/questions:
+    post:
+      operationId: askTeamQuestion
+      x-owner: team-questions
+      summary: The autonomous team asks a person a question; the desk stores it and schedules the timeout.
+      description: |
+        Paper runs only (403 LIVE_DISABLED for a run in the live book; a question never unlocks live, changes limits or
+        widens authority). Idempotent on question_id: a repeat returns the stored row, status 'answered' (with
+        timed_out true when the deadline passed unanswered, answer = the default) or 'open'. On the first insert the
+        timeout job is enqueued in the same transaction: research_job kind 'run.answer', dedupe_key
+        'timeout:<question_id>', payload {question_id, timed_out: true}, next_attempt_at = deadline_at. That one job
+        resumes the team: an answer releases it early (a run's research jobs are leased in order, so no second job is
+        enqueued), and the worker repeats this call to read the record. A repeat past the deadline writes the timeout
+        (answered_by 'timeout', answer = the default), so an answer and the timeout settle on one row.
+        404 unknown run; 422 when default is not in options, options are not 2..6 non-empty strings, kind is unknown or
+        deadline_s is outside 1..3600.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [question_id, kind, question, options, default, deadline_s], properties: { question_id: { type: string }, kind: { type: string, enum: [question, budget, off_top_strategy, override_objection, lesson] }, question: { type: string }, options: { type: array, minItems: 2, maxItems: 6, items: { type: string, minLength: 1 } }, default: { type: string }, deadline_s: { type: integer, minimum: 1, maximum: 3600 }, plan_digest: { type: string } } } } } }
+      responses:
+        '200': { description: Stored (or already stored), content: { application/json: { schema: { type: object, required: [question_id, status, deadline_at], properties: { question_id: { type: string }, status: { type: string, enum: [open, answered] }, answer: { type: string }, timed_out: { type: boolean }, deadline_at: { type: string, format: date-time } } } } } }
+        '403': { description: LIVE_DISABLED (the run is not in the paper book), content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '404': { description: Unknown run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: Invalid question, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/runs/{runId}/exit:
+    post:
+      operationId: requestRunExit
+      x-owner: team-in-trade
+      summary: The position monitor asks the desk to sell part or all of the run's open position (paper only).
+      description: |
+        Queues a sell exit for `quantity` shares of the run's open position for the account worker, exactly as the
+        position supervisor queues a rule exit (same exit order and `exit.ready` command, same clamp that keeps exits
+        within the shares held, protective stop reduced first so stop and exit never sell the same shares). Marked
+        as requested by the team: trace event `position.reviewed` (the monitor's own event; deliberately not
+        `exit.triggered`) from producer `account.supervisor`, key `agent_exit`, payload rule `agent_exit`. The request
+        never suppresses the supervisor's own exit rules: a due time stop, target or trailing exit still fires on the
+        same bar for the shares left. No tape template exists for it (it emits no tape row). The agent never
+        places an order, never raises size and never touches the stop beyond that clamp.
+        Idempotent per run: one agent exit per run; a repeat returns the stored result and queues nothing. If less
+        than `quantity` is free (shares held minus exits already pending), `quantity` in the response is the
+        smaller amount actually queued.
+        403 LIVE_DISABLED when the run is not in the paper book; 404 unknown run; 409 CONFLICT when the run's mandate
+        is not on Automatic execution (`auto_paper`; the message starts `REVIEW_REQUIRED:`, nothing is queued, and
+        a later exit after the authority changes is not blocked by it), when the run holds no
+        shares, an exit for the whole position is already pending, or an order of unknown fate must settle first;
+        422 when `quantity` is below 1 or exceeds the shares held, or `reason` is not 1..200 characters.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [quantity, reason], properties: { quantity: { type: integer, minimum: 1 }, reason: { type: string, minLength: 1, maxLength: 200 } } } } } }
+      responses:
+        '200': { description: Queued (or already queued for this run), content: { application/json: { schema: { type: object, required: [queued, quantity], properties: { queued: { type: boolean, enum: [true] }, quantity: { type: integer, minimum: 1 } } } } } }
+        '403': { description: LIVE_DISABLED (the run is not in the paper book), content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '404': { description: Unknown run, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: CONFLICT, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '422': { description: Invalid quantity or reason, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
   /internal/v1/runs/{runId}/review:
     post:
@@ -488,13 +565,15 @@ components:
         key: { type: string, description: 'Only for method=session. Never present for vault, fixture or none. Never logged or persisted.' }
     PendingUsageAttempt:
       type: object
-      required: [attempt_id, run_id, provider_type, provider_request_id, reserved_usd]
+      required: [attempt_id, run_id, provider_type, provider_request_id, reserved_usd, requested_at]
       properties:
         attempt_id: { type: string, format: uuid }
         run_id: { type: string, format: uuid }
         provider_type: { type: string }
         provider_request_id: { type: [string, 'null'] }
         reserved_usd: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        requested_at: { type: string, format: date-time, description: 'When the provider request was sent; always sent. The reconciler counts its grace period from here.' }
+        cost_basis: { type: string, enum: [upper_bound], description: 'Present only on an attempt already settled at its reserved worst case: listed so that a late provider record can correct it; never capped again.' }
     UsageReconcile:
       type: object
       required: [finality, cost_usd, provider_request_id]
@@ -594,6 +673,7 @@ components:
         price_table_version: { type: [string, 'null'] }
         pricing_sku: { type: [string, 'null'] }
         observed_latency_ms: { type: integer }
+        cost_basis: { type: string, enum: [upper_bound], description: 'Only with finality final: the billing of a pending attempt cannot be learned, so the server charges the reservation max_cost. Any other value, or another finality, is 422 VALIDATION.' }
     ProposalOutcome:
       type: object
       required: [decision_id, proposal_digest, authority, status, expires_at, run_status]

@@ -32,10 +32,12 @@ function FinalLater({ r }: { r: Receipt }) {
 }
 
 function Actions({ runId, displayId }: { runId: string; displayId: string }) {
+  // the book being read: a live run's receipt is not found in the paper book (the server answers 404)
+  const { mode: environment } = useStore();
   const exportJson = async () => {
     let body: unknown;
     const ok = await attempt(async () => {
-      body = await api.exportRunReceipt({ runId });
+      body = await api.exportRunReceipt({ runId, environment });
     });
     if (ok) download(body, displayId + '-receipt.json');
   };
@@ -138,7 +140,12 @@ function Kept({ r, runId }: { r: Receipt; runId: string }) {
   );
 }
 
+/** bounded re-reads after a stream `end` while the receipt is still provisional */
+export const END_REREADS_MS = [1_000, 3_000, 8_000];
+
 export function ReceiptDialog({ runId, tradeId }: { runId: string; tradeId?: string }) {
+  const store = useStore();
+  const environment = store.mode;
   const [state, setState] = useState<{ data?: Receipt; error?: string }>({});
   // bumped when the receipt has a new revision: read it again (the figures on screen stay until the new ones arrive)
   const [revision, setRevision] = useState(0);
@@ -150,11 +157,11 @@ export function ReceiptDialog({ runId, tradeId }: { runId: string; tradeId?: str
     reading.current = true;
     // a 429 or a passing failure is tried again (room/retryRead.ts), so one refusal does not strand the dialog
     const failed = (e: Error) => alive && setState((s) => (s.data ? s : { error: e.message }));
-    retryRead(() => (tradeId ? api.getTradeReceipt({ tradeId }) : api.getRunReceipt({ runId })), 3, () => alive, (e) => failed(e as Error))
+    retryRead(() => (tradeId ? api.getTradeReceipt({ tradeId, environment }) : api.getRunReceipt({ runId, environment })), 3, () => alive, (e) => failed(e as Error))
       .then((data) => alive && setState({ data }), failed)
       .finally(() => alive && (reading.current = false));
     return () => void (alive = false);
-  }, [runId, tradeId, revision]);
+  }, [runId, tradeId, revision, environment]);
   const provisional = isProvisional(state.data?.status);
 
   // the run's event stream: while the receipt is provisional the dialog listens for `receipt.published` (one event per
@@ -162,13 +169,15 @@ export function ReceiptDialog({ runId, tradeId }: { runId: string; tradeId?: str
   // published. Its own stream, not the Room's feed: that one closes once the run is complete (the outcome review),
   // while a pending fee or model invoice can be booked later. From seq 0, so a revision published between the receipt
   // read and the stream opening is not missed; a final receipt closes it (no polling).
-  const store = useStore();
-  const environment = store.mode;
   const shownRevision = useRef(0);
   shownRevision.current = state.data?.revision ?? 0;
+  const stillProvisional = useRef(false);
+  stillProvisional.current = provisional;
   useEffect(() => {
     if (!provisional) return;
-    return trackStream(
+    // the re-reads after the stream ends are cancelled with the dialog (they would spend read budget for nothing)
+    const rereads: ReturnType<typeof setTimeout>[] = [];
+    const stop = trackStream(
       openRunStream(
         runId,
         0,
@@ -184,10 +193,18 @@ export function ReceiptDialog({ runId, tradeId }: { runId: string; tradeId?: str
           onRun: ignore,
           onConnection: ignore,
           onReset: ignore,
+          // the stream ended while the receipt is still provisional: read it again a few times, with growing waits
+          onEnd: () => {
+            for (const wait of END_REREADS_MS) rereads.push(setTimeout(() => stillProvisional.current && reread(), wait));
+          },
         },
         environment,
       ),
     );
+    return () => {
+      rereads.forEach(clearTimeout);
+      stop();
+    };
   }, [provisional, runId, environment]);
 
   // the store invalidates the receipts of the book (the stream, a write): read this one again; and a re-read archive

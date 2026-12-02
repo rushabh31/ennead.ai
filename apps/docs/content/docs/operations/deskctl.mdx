@@ -62,6 +62,8 @@ deskctl serve --listen 0.0.0.0:8080
 
 Exits on SIGINT or SIGTERM through a shared cancellation token.
 
+`serve` and `worker` refuse to start when the database role they connect as is a superuser or has BYPASSRLS (row-level security would not apply): use the `desk_api` and `desk_worker` roles. `migrate` is unaffected (owner connection).
+
 ### worker
 
 Runs the account worker (writer lease, session driver, dispatch, booking, supervisor, reconciler).
@@ -72,11 +74,11 @@ deskctl worker --gateway simulator
 
 | Flag | Values | Meaning |
 |---|---|---|
-| `--gateway <NAME>` | `simulator`, `alpaca-paper`, `robinhood-mcp` | Which venue adapter this worker serves. Overrides `DESK_GATEWAY`. |
+| `--gateway <NAME>` | `simulator`, `alpaca-paper`, `alpaca-live`, `robinhood-mcp` | Which venue adapter this worker serves. Overrides `DESK_GATEWAY`. `alpaca-live` without `DESK_LIVE_TRADING=enabled` starts exits-only (never entries). |
 
 <Callout type="warn" title="The alpaca-live gateway">
 
-`--gateway` does not list `alpaca-live` in clap, but `deploy/compose.live.yaml` starts a worker with `--gateway alpaca-live`, and the worker refuses to start unless `DESK_LIVE_TRADING=enabled`. Starting that gateway never authorises an order by itself: every live command still passes the live gate at send time. Alpaca live has never been exercised against the real service. See [Enabling live trading](/docs/live-trading/enabling).
+`--gateway` does not list `alpaca-live` in clap, but `deploy/compose.live.yaml` starts a worker with `--gateway alpaca-live`, and without `DESK_LIVE_TRADING=enabled` the worker runs exits-only (stops, exits, cancels and flatten for existing live exposure; it idles when there is none). Starting that gateway never authorises an order by itself: every live command still passes the live gate at send time. Alpaca live has never been exercised against the real service. See [Enabling live trading](/docs/live-trading/enabling).
 
 </Callout>
 
@@ -155,7 +157,7 @@ Anything missing counts as unhealthy. See [Troubleshooting](/docs/operations/tro
 
 ### replay
 
-Replays a fixture session unattended and prints its economic event digest. Details, flags and determinism rules are on [Fixtures and replay](/docs/operations/fixtures-and-replay).
+Replays a fixture session unattended and prints its economic event digest. It refuses unless the account routes to the simulator (the health report's gateway must be `simulator`). Details, flags and determinism rules are on [Fixtures and replay](/docs/operations/fixtures-and-replay).
 
 ```bash
 deskctl replay fixtures/earnings-session

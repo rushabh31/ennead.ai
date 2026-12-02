@@ -23,7 +23,7 @@ from langgraph.types import Command
 
 from research_worker.api_client import ApiError, InternalApi
 from research_worker.autonomy.backend import ApiBackend, DeskBackend
-from research_worker.autonomy.team import Limits, compiled_team, start
+from research_worker.autonomy.team import Limits, compiled_team, review, start, watch
 from research_worker.autonomy.turns import TurnModel
 from research_worker.gateway.registry import Gateway
 from research_worker.models import RunContext
@@ -50,12 +50,13 @@ ABSTAIN_CODE = {
 
 @dataclass
 class TeamOutcome:
-    status: str  # "proposed" | "awaiting_human" | "abstained"
+    status: str  # "proposed" | "awaiting_human" | "abstained" | "watched" | "reviewed"
     reason: str | None = None
     message: str = ""
     question: dict[str, Any] | None = None
     plan: dict[str, Any] | None = None
     commentary: list[dict[str, str]] = field(default_factory=list)
+    ticket: str | None = None  # a review wake: the text the outcome reviewer wrote, if any
 
 
 def thread_id(ctx: RunContext) -> str:
@@ -100,8 +101,16 @@ def run_team(
     answer: dict[str, Any] | None = None,
     backend: DeskBackend | None = None,
     clock: Callable[[], float] | None = None,
+    watching: bool = False,
+    reviewing: bool = False,
 ) -> TeamOutcome:
-    """Start the team, or resume it with a person's answer ({"answer": ...} or {"timed_out": True})."""
+    """Start the team, or resume it with a person's answer ({"answer": ...} or {"timed_out": True}).
+
+    `watching`: a position-monitor wake on the entry run's thread. It starts with `team.watch`
+    (unless a wake is already mid-way, which resumes), and its ending is never an abstain: the
+    run already traded, so a terminal like DONE is normal. `reviewing`: the same for the outcome
+    reviewer's wake (`team.review`); it returns the review text the reviewer wrote as `ticket`."""
+    wake = watching or reviewing
     graph = compiled_team(
         model,
         backend or ApiBackend(api, gateway, ctx),
@@ -124,12 +133,17 @@ def run_team(
                 commentary=list(saved.values.get("commentary") or []),
             )
         out = graph.invoke(Command(resume=answer), cfg)
-    elif started:
+    elif started and (saved.next or not wake):
         # a retry or restart continues from the checkpoint; it never repeats a paid turn
         out = graph.invoke(None, cfg)
     else:
         now = clock() if clock else None
-        out = graph.invoke(start(goal_for(ctx), limits_for(ctx), now=now), cfg)
+        if reviewing:
+            out = graph.invoke(review("Position closed.", limits_for(ctx), now=now), cfg)
+        elif watching:
+            out = graph.invoke(watch("Position opened.", limits_for(ctx), now=now), cfg)
+        else:
+            out = graph.invoke(start(goal_for(ctx), limits_for(ctx), now=now), cfg)
 
     commentary = list(out.get("commentary") or [])
     question = waiting(graph, cfg)
@@ -138,6 +152,15 @@ def run_team(
 
     reason = out.get("terminal") or "DONE"
     message = out.get("terminal_message") or ""
+    if wake:
+        return TeamOutcome(
+            "reviewed" if reviewing else "watched",
+            reason=reason,
+            message=message,
+            plan=out.get("plan"),
+            commentary=commentary,
+            ticket=out.get("review_ticket") if reviewing else None,
+        )
     if reason == "PROPOSED":
         return TeamOutcome(
             "proposed", reason=reason, message=message, plan=out.get("plan"), commentary=commentary

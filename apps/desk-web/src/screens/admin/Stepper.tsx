@@ -112,7 +112,7 @@ function AuthorityForm({ access, close, reload }: { access: LiveAccess; close: (
 
 const PHRASE = 'GO LIVE';
 
-function UnlockForm({ close, reload }: { close: () => void; reload: () => void }) {
+function UnlockForm({ close, reload, locked }: { close: () => void; reload: () => void; locked: boolean }) {
   const store = useStore();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -122,7 +122,7 @@ function UnlockForm({ close, reload }: { close: () => void; reload: () => void }
     setBusy(true);
     setProblem(undefined);
     const ok = await saveLive(store, reload, () =>
-      liveApi.unlock(text.trim().toUpperCase()).catch((e: unknown) => {
+      liveApi.unlock(text).catch((e: unknown) => {
         setProblem(e instanceof Error ? e.message : String(e));
         throw e;
       }),
@@ -137,14 +137,14 @@ function UnlockForm({ close, reload }: { close: () => void; reload: () => void }
     <>
       <label className="field" style={{ maxWidth: 340 }}>
         <span>Type GO LIVE to unlock the live book</span>
-        <input id="armText" autoComplete="off" placeholder="GO LIVE" onChange={(e) => setText(e.target.value)} />
+        <input id="armText" autoComplete="off" disabled={locked} placeholder="GO LIVE" onChange={(e) => setText(e.target.value)} />
       </label>
       <button
         type="button"
         className="btn primary lg"
         id="armBtn"
         data-do="liveArm"
-        disabled={busy || text.trim().toUpperCase() !== PHRASE}
+        disabled={locked || busy || text !== PHRASE}
         onClick={go}
       >
         <Icon k="live" />
@@ -155,7 +155,7 @@ function UnlockForm({ close, reload }: { close: () => void; reload: () => void }
   );
 }
 
-export function Stepper({ access, reload }: { access: LiveAccess; reload: () => void }) {
+export function Stepper({ access, reload, locked = false }: { access: LiveAccess; reload: () => void; locked?: boolean }) {
   const [editing, setEditing] = useState<number | null>(null);
   const s = stepsOf(access);
   const st = [s.broker.done, s.proof.done, s.limits.done, s.authority.done, s.unlock.done || access.unlocked];
@@ -174,7 +174,7 @@ export function Stepper({ access, reload }: { access: LiveAccess; reload: () => 
       ),
     () => <LimitsForm key={key} access={access} close={close} reload={reload} />,
     () => <AuthorityForm key={key} access={access} close={close} reload={reload} />,
-    () => <UnlockForm close={close} reload={reload} />,
+    () => <UnlockForm close={close} reload={reload} locked={locked} />,
   ];
   const n = s.proof.closed_trades;
   const meta: [string, ReactNode][] = [

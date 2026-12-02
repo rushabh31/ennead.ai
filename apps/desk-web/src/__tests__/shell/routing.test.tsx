@@ -14,14 +14,14 @@ test('hash routing: title, focus, scroll, dialog closing, unknown routes', async
   expect($('#dialog').hasAttribute('open')).toBe(true);
   await navigate(mock, 'mandates');
   expect($('#dialog').hasAttribute('open')).toBe(false);
-  expect(document.title).toBe('Mandates · Ennead');
+  expect(document.title).toBe('Mandates · Ennead AI');
   expect($('#crumb').textContent).toBe('Mandates');
   expect(document.activeElement).toBe($('#main'));
   expect(scroll).toHaveBeenCalledWith(0, 0);
   expect($('#nav a[aria-current=page]').getAttribute('href')).toBe('#mandates');
   await navigate(mock, 'nope');
   expect($('#crumb').textContent).toBe('Desk');
-  expect(document.title).toBe('Desk · Ennead');
+  expect(document.title).toBe('Desk · Ennead AI');
   scroll.mockRestore();
 });
 

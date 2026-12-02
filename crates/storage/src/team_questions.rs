@@ -192,6 +192,19 @@ async fn ask_in_tx(
         .execute(&mut **t)
         .await?;
     }
+    // Past the deadline the timeout is written, not just derived: a person's answer and the
+    // timeout then race on this one row, so exactly one of them takes effect: an answer whose
+    // handler read its clock before the deadline cannot land after the timeout was applied.
+    sqlx::query(
+        "UPDATE desk.team_question
+            SET answer = default_answer, answered_by = 'timeout', answered_at = $3
+          WHERE run_id = $1 AND question_id = $2 AND answer IS NULL AND deadline_at <= $3",
+    )
+    .bind(run.as_uuid())
+    .bind(&input.question_id)
+    .bind(now)
+    .execute(&mut **t)
+    .await?;
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM desk.team_question WHERE run_id = $1 AND question_id = $2"
     ))
@@ -264,6 +277,19 @@ async fn answer_in_tx(
     answer: &str,
     now: DateTime<Utc>,
 ) -> Result<QuestionDto, StorageError> {
+    // Fail closed here too: an answer is only ever taken for a paper run.
+    require_paper_run(t, run).await?;
+    // A run that has ended cannot use an answer: say so instead of accepting it silently.
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM desk.workflow_run WHERE run_id = $1")
+            .bind(run.as_uuid())
+            .fetch_one(&mut **t)
+            .await?;
+    if matches!(status.as_str(), "Closed" | "Declined" | "Abstained") {
+        return Err(StorageError::Conflict(format!(
+            "RUN_ENDED: the run is {status}; the question can no longer be answered."
+        )));
+    }
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM desk.team_question WHERE run_id = $1 AND question_id = $2
            FOR UPDATE"
@@ -297,14 +323,16 @@ async fn answer_in_tx(
     if done != 1 {
         return Err(already_answered());
     }
+    // Release the question's waiting job now. A run's research jobs are leased in order, so a
+    // second job would wait behind it until the deadline; the worker reads the stored answer.
     sqlx::query(
-        "INSERT INTO desk.research_job (tenant_id, run_id, kind, dedupe_key, payload)
-         VALUES ($1,$2,'run.answer',$3,$4) ON CONFLICT DO NOTHING",
+        "UPDATE desk.research_job SET next_attempt_at = now()
+          WHERE tenant_id = $1 AND run_id = $2 AND kind = 'run.answer' AND dedupe_key = $3
+            AND status = 'pending'",
     )
     .bind(tenant.as_uuid())
     .bind(run.as_uuid())
-    .bind(format!("answer:{question_id}"))
-    .bind(json!({ "question_id": question_id, "answer": answer }))
+    .bind(format!("timeout:{question_id}"))
     .execute(&mut **t)
     .await?;
     Ok(QuestionDto {

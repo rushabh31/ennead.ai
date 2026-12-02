@@ -203,7 +203,7 @@ test.describe('[performance]', () => {
     await setEnv(page, 'Live');
     await goto(page, 'performance');
     await expect(kpi(page, 'Net contribution')).toHaveText('+$0.00');
-    await expect(page.locator('#main h1 + p, .head .sub').first()).toHaveText('Closed fixture trades · attributed economics in USD');
+    await expect(page.locator('#main h1 + p, .head .sub').first()).toHaveText('Closed trades · attributed economics in USD');
     await expect(page.locator('#main table tbody tr').first().locator('td').nth(1)).toHaveText('0');
   });
 

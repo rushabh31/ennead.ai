@@ -114,6 +114,14 @@ services:
     networks: [book, front]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
+# Network isolation, as it really is:
+#  * `book` is internal: no route out of it. The account worker (simulator), the research worker,
+#    postgres and migrate sit only on it. Overlays add their own egress network to ONE service.
+#  * `front` is an ordinary bridge with outbound access. The API is on it (it publishes the port
+#    on 127.0.0.1), so the API process CAN reach the internet; it holds no broker secret here and
+#    only compose.live.yaml gives it the live key files (read once at GO LIVE).
+#  * `ollama` (optional profile) is on both: research reaches it over `book`, and it can pull
+#    models over `front`. Research itself has no route out without compose.model-egress.yaml.
 networks:
   book: {internal: true}
   front: {}

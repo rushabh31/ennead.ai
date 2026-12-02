@@ -147,9 +147,13 @@ async fn create_patch_activate_with_etags(pool: PgPool) {
     .unwrap();
     let (status, active2) = activate(&app, &second, "\"2\"", "act-key-4").await;
     assert_eq!(status, StatusCode::OK, "{active2}");
+    // R-C 2: a re-activation moves `available` by the change in capital (1500 - 1000), it does not
+    // reset it to `capital - reserved`. The test emptied `available` by hand (600 of capital is
+    // "committed" to open lots, 400 is reserved), so 0 + 500 = 500.00 is right; 1100.00 would
+    // hand the committed 600 back as spendable cash.
     assert_eq!(
         active2["allocation"],
-        json!({"available": "1100.00", "reserved": "400.00"})
+        json!({"available": "500.00", "reserved": "400.00"})
     );
     let statuses: Vec<String> = sqlx::query_scalar(
         "SELECT status FROM desk.mandate_version WHERE mandate_id = $1::uuid ORDER BY revision",

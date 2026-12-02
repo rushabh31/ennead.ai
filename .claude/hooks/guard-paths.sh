@@ -19,7 +19,7 @@ case "$rel" in
     decide deny "docs/requirements/** is the read-only spec input. Report gaps instead of editing it." ;;
   apps/desk-web/src/styles/vector.css)
     decide deny "vector.css is a byte-for-byte copy of the prototype CSS (sha256-checked). Never edit it." ;;
-  apps/desk-web/src/styles/ennead.css|docs/design/ennead-reference.html|apps/desk-web/src/styles/ennead7.css|docs/design/ennead-v7-reference.html|apps/desk-web/src/styles/ennead8.css|docs/design/ennead-v8-reference.html)
+  apps/desk-web/src/styles/ennead.css|docs/design/ennead-reference.html|apps/desk-web/src/styles/ennead7.css|docs/design/ennead-v7-reference.html|apps/desk-web/src/styles/ennead8.css|docs/design/ennead-v8-reference.html|apps/desk-web/src/styles/ennead10.css|docs/design/ennead-v10-reference.html)
     decide deny "The Ennead reference and its extracted stylesheet are sha256-checked copies. Never edit them." ;;
   .env|*/.env|.env.*|*/.env.*|secrets/*|*/secrets/*)
     decide deny "Secrets files are off-limits." ;;

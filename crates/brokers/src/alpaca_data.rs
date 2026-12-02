@@ -29,7 +29,7 @@ use serde::de::{DeserializeOwned, Deserializer};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 
@@ -186,7 +186,14 @@ pub(crate) struct DataHttp {
     pub(crate) trading: Url,
     http: reqwest::Client,
     pub(crate) clock: Arc<dyn Clock>,
+    /// Per path, until when a refusal for a feed the subscription does not cover is not asked again.
+    refused_until: Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
 }
+
+/// How long a feed the subscription does not cover is left alone after the venue refused it.
+const FEED_REFUSAL_BACKOFF_SECS: i64 = 60;
+/// The refusal of a feed the subscription does not cover (R-E 7). Not a credential failure.
+pub const FEED_NOT_COVERED: &str = "subscription does not cover feed";
 
 impl DataHttp {
     pub(crate) fn new(cfg: AlpacaDataConfig, clock: Arc<dyn Clock>) -> Result<Self, BrokerError> {
@@ -227,6 +234,7 @@ impl DataHttp {
             trading,
             http,
             clock,
+            refused_until: Mutex::new(Default::default()),
         })
     }
 
@@ -236,6 +244,20 @@ impl DataHttp {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, BrokerError> {
+        let refusal = || BrokerError::Rejected {
+            code: "feed_not_covered".into(),
+            message: FEED_NOT_COVERED.into(),
+        };
+        let now = self.clock.now();
+        if self
+            .refused_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .is_some_and(|t| now < *t)
+        {
+            return Err(refusal());
+        }
         let mut url = base
             .join(path)
             .map_err(|e| BrokerError::Unsupported(format!("url: {e}")))?;
@@ -252,8 +274,27 @@ impl DataHttp {
         })?;
         match status {
             s if s.is_success() => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(BrokerError::AuthExpired)
+            StatusCode::UNAUTHORIZED => return Err(BrokerError::AuthExpired),
+            StatusCode::FORBIDDEN => {
+                // R-E 7: Alpaca answers 403 both for bad credentials (code 40110000 or a bare
+                // "forbidden") and for a feed the subscription does not cover.
+                let message = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                let code = message["code"].to_string();
+                let text = message["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if code.starts_with("401") || matches!(text.trim(), "forbidden" | "forbidden.") {
+                    return Err(BrokerError::AuthExpired);
+                }
+                self.refused_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        path.to_string(),
+                        now + chrono::Duration::seconds(FEED_REFUSAL_BACKOFF_SECS),
+                    );
+                return Err(refusal());
             }
             StatusCode::TOO_MANY_REQUESTS => return Err(BrokerError::Throttled { retry_after_ms }),
             s if s.is_server_error() => {
@@ -381,6 +422,18 @@ struct RawQuote {
     bid_size: Decimal,
     #[serde(rename = "as", deserialize_with = "decimal")]
     ask_size: Decimal,
+    /// The venue's quote condition codes (`c`), kept as sent.
+    #[serde(default)]
+    c: Option<Vec<String>>,
+}
+
+/// The condition codes the venue put on one quote (R-E 9). `market::MarketQuote` has no field
+/// for them, so they travel beside it, keyed by the quote's symbol and venue time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteConditions {
+    pub symbol: String,
+    pub venue_ts: DateTime<Utc>,
+    pub codes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +518,9 @@ pub(crate) fn to_source_error(e: BrokerError) -> SourceError {
         BrokerError::AuthExpired => SourceError::Auth,
         BrokerError::Throttled { retry_after_ms } => SourceError::Throttled { retry_after_ms },
         BrokerError::RetryableRead(m) | BrokerError::UnknownWrite(m) => SourceError::Unavailable(m),
+        BrokerError::Rejected { code, .. } if code == "feed_not_covered" => {
+            SourceError::Refused(FEED_NOT_COVERED.into())
+        }
         BrokerError::Rejected { code, message } => {
             SourceError::Refused(format!("{code} {message}"))
         }
@@ -476,6 +532,8 @@ pub(crate) fn to_source_error(e: BrokerError) -> SourceError {
 
 pub struct AlpacaDataClient {
     http: DataHttp,
+    /// The condition codes of the newest quote read per symbol (R-E 9).
+    quote_conditions: Mutex<BTreeMap<String, QuoteConditions>>,
 }
 
 impl std::fmt::Debug for AlpacaDataClient {
@@ -491,7 +549,19 @@ impl AlpacaDataClient {
     pub fn new(cfg: AlpacaDataConfig, clock: Arc<dyn Clock>) -> Result<Self, BrokerError> {
         Ok(Self {
             http: DataHttp::new(cfg, clock)?,
+            quote_conditions: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// The condition codes of the newest quote [`Self::latest_quotes`] returned for each symbol
+    /// (R-E 9), for the caller that decides whether a quote is executable. A quote without
+    /// codes is listed with none.
+    pub fn quote_conditions(&self) -> Vec<QuoteConditions> {
+        let held = self
+            .quote_conditions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        held.values().cloned().collect()
     }
 
     pub fn venue(&self) -> AlpacaDataVenue {
@@ -516,6 +586,20 @@ impl AlpacaDataClient {
             )
             .await?;
         let received_at = self.http.clock.now();
+        {
+            let mut held = self
+                .quote_conditions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (symbol, q) in page.quotes.iter().filter(|(s, _)| wanted.contains(*s)) {
+                let read = QuoteConditions {
+                    symbol: symbol.clone(),
+                    venue_ts: q.t,
+                    codes: q.c.clone().unwrap_or_default(),
+                };
+                held.insert(symbol.clone(), read);
+            }
+        }
         Ok(page
             .quotes
             .into_iter()

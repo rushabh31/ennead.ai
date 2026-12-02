@@ -163,6 +163,34 @@ async fn a_universe_may_not_allow_quotes_older_than_a_minute(owner: PgPool) {
         .unwrap();
 }
 
+/// R-E 8: a symbol added after the feed was chosen takes the connection's feed.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_symbol_added_later_takes_the_connections_feed(owner: PgPool) {
+    let a = seeded(&owner).await;
+    let api = role_pool(&owner, "desk_api").await;
+    let mut t = tx::scoped(&api, a.ids.tenant).await.unwrap();
+    let one = Universe::new(["MSFT"]).unwrap();
+    md::set_universe(&mut t, alpaca(&a), &one, None)
+        .await
+        .unwrap();
+    md::set_universe_feed(&mut t, alpaca(&a), "sip")
+        .await
+        .unwrap();
+    let two = Universe::new(["AAPL", "MSFT"]).unwrap();
+    md::set_universe(&mut t, alpaca(&a), &two, None)
+        .await
+        .unwrap();
+    let feeds: Vec<String> = sqlx::query_scalar(
+        "SELECT feed FROM desk.market_universe WHERE connection_id = $1 AND enabled ORDER BY symbol",
+    )
+    .bind(alpaca(&a).as_uuid())
+    .fetch_all(&mut *t)
+    .await
+    .unwrap();
+    assert_eq!(feeds, ["sip", "sip"]);
+    assert_eq!(md::universe_feed(&mut t, alpaca(&a)).await.unwrap(), "sip");
+}
+
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn bar_resume_and_the_latest_bar_at_or_before(owner: PgPool) {
     let a = seeded(&owner).await;
@@ -395,7 +423,8 @@ mod market_reads {
         .unwrap();
         sqlx::query(
             "UPDATE desk.mandate_version SET strategy_version_ids =
-               ARRAY['event-continuation@4','range-breakout@3','trend-following@5']",
+               ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
+           policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\",\"MSFT\"]')",
         )
         .execute(&owner)
         .await
@@ -806,9 +835,15 @@ mod market_reads {
         .unwrap();
         w.commit().await.unwrap();
         for minute in [33, 34] {
-            storage::positions::supervise(&d.worker, d.t.ids.tenant, out.run_id, Some(minute))
-                .await
-                .unwrap();
+            storage::positions::supervise_wall(
+                &d.worker,
+                d.t.ids.tenant,
+                out.run_id,
+                Some(minute),
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
         }
         let exits: Vec<(String, i64)> = sqlx::query_as(
             "UPDATE desk.order_intent SET state = 'acknowledged', broker_order_id = 'X-' || quantity
@@ -1043,9 +1078,15 @@ mod market_reads {
         .unwrap();
         w.commit().await.unwrap();
         // Minutes 34 and 35 have no bar: minute 35 still sees 192.10 and scales out.
-        storage::positions::supervise(&d.worker, d.t.ids.tenant, out.run_id, Some(35))
-            .await
-            .unwrap();
+        storage::positions::supervise_wall(
+            &d.worker,
+            d.t.ids.tenant,
+            out.run_id,
+            Some(35),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         let exits: Vec<i64> = sqlx::query_scalar(
             "SELECT quantity FROM desk.order_intent WHERE kind = 'exit' AND run_id = $1",
         )

@@ -314,6 +314,56 @@ export const Mark = ({ states }: { states?: readonly CrewState[] | null }) => {
   );
 };
 
+/**
+ * Ennead_10 animated mark (mock `logoSVG`): nine agent dots that draw together into one decision and return to
+ * their posts; the centre dot is the accent, the others take the agent colours. Decorative.
+ */
+export const Logo = () => {
+  const { theme } = useTheme();
+  const P = [5, 15, 25];
+  const dots: ReactNode[] = [];
+  for (let r = 0; r < 3; r++)
+    for (let q = 0; q < 3; q++) {
+      const i = r * 3 + q;
+      const x = P[q]!;
+      const y = P[r]!;
+      const mid = i === 4;
+      dots.push(
+        <circle
+          key={i}
+          className={mid ? 'lg-mid' : 'lg-dot'}
+          cx={x}
+          cy={y}
+          r={mid ? 3.4 : 3}
+          style={
+            {
+              '--tx': (15 - x) * 0.44 + 'px',
+              '--ty': (15 - y) * 0.44 + 'px',
+              '--d': (Math.abs(q - 1) + Math.abs(r - 1)) * 0.07 + 's',
+              fill: mid ? 'var(--accent)' : agentColor(i, theme),
+            } as CSSProperties
+          }
+        />,
+      );
+    }
+  return (
+    <svg className="logo" viewBox="0 0 30 30" aria-hidden="true">
+      <circle className="lg-ring" cx={15} cy={15} r={3.4} />
+      {dots}
+    </svg>
+  );
+};
+
+/** Mock `brandHTML()`: the logo and the "Ennead AI" wordmark, used by the rail brand link and the mobile brand. */
+export const Brand = () => (
+  <>
+    <Logo />
+    <b className="wordmark">
+      Ennead<span className="ai">AI</span>
+    </b>
+  </>
+);
+
 /* ---------- tags ---------- */
 
 const TS = {

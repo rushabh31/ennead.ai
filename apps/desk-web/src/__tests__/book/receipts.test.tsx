@@ -90,6 +90,25 @@ describe('receipts: which read', () => {
     expect(mock.calls.filter((c) => c.operation === 'getRunReceipt')).toHaveLength(1);
   });
 
+  test('the receipt reads name the book: paper reads say paper, the live book says live', async () => {
+    const { mock } = await mountRoute('receipts', {}, driveTo('Closed'));
+    await click($('[data-do=receipt][data-arg=R-1042]'));
+    await settled(mock);
+    expect(mock.calls.find((c) => c.operation === 'getTradeReceipt')?.url).toContain('environment=paper');
+    await act(async () => showReceipt(mock.seedRunId));
+    await settled(mock);
+    expect(mock.calls.find((c) => c.operation === 'getRunReceipt')?.url).toContain('environment=paper');
+  });
+
+  test('in the live book every receipt read carries environment=live', async () => {
+    const { mock } = await mountRoute('receipts', { env: 'live' });
+    await act(async () => showReceipt('00000000-0000-4000-8000-0000000000aa'));
+    await act(async () => void (await new Promise((d) => setTimeout(d, 30))));
+    const read = mock.calls.find((c) => c.operation === 'getRunReceipt');
+    expect(read?.url).toContain('environment=live');
+    expect(mock.calls.some((c) => c.operation === 'getRunReceipt' && c.url.includes('environment=paper'))).toBe(false);
+  });
+
   test('showReceipt(runId) from any screen titles the dialog from the receipt itself', async () => {
     const { mock } = await mountRoute('orders', {}, driveTo('Closed'));
     await act(async () => showReceipt(mock.seedRunId));

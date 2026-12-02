@@ -476,6 +476,125 @@ async fn trading_flatten_preview_then_execute(pool: PgPool) {
     assert_eq!(status, StatusCode::ACCEPTED, "{out}");
 }
 
+/// User decision D3 (2026-12-01, exits-only supervisor): with DESK_LIVE_TRADING off, a live
+/// account with exposure may still be flattened (an exit), while approvals (entries) and GO LIVE
+/// stay 403 LIVE_DISABLED. With no exposure the flatten is refused 403 as before.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn trading_exits_only_allows_live_flatten_and_refuses_entries(pool: PgPool) {
+    // TestApp::new runs with live_trading: false (testkit::test_config).
+    let app = TestApp::new(pool).await;
+    let account = app.seeded.ids.live_account;
+    let flatten = |k: &'static str| {
+        let app = &app;
+        async move {
+            let (status, plan) = app
+                .request(
+                    Method::POST,
+                    &format!("/v1/accounts/{account}/flatten/preview"),
+                    None,
+                    &[],
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{plan}");
+            app.post(
+                &format!("/v1/accounts/{account}/flatten"),
+                json!({"plan_digest": plan["plan_digest"], "reason": "exits only"}),
+                &key(k),
+            )
+            .await
+        }
+    };
+    // Off: no live exposure, flag off: refused.
+    let (status, out) = flatten("flatten-off-0001").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["code"], "LIVE_DISABLED");
+    // Exits-only: an open live position.
+    let run = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO desk.workflow_run (tenant_id, run_id, display_id, account_id, environment,
+            mandate_id, mandate_revision, variant, fixture, trigger, status, profile_pins,
+            idempotency_key, request_hash, created_at)
+         VALUES ($1,$2,'R-9003',$3,'live',$4,1,'full_team','earnings-session','test','Accepted',
+            '[]','live-exits-only','h', now())",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(run)
+    .bind(account.as_uuid())
+    .bind(app.seeded.ids.mandate.as_uuid())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO desk.run_clock (tenant_id, run_id, clock_kind, session_start, bar, pace_mode)
+         VALUES ($1,$2,'simulated', now(), 13, 'instant')",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(run)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO desk.position_episode (tenant_id, episode_id, account_id, environment,
+           mandate_id, run_id, instrument_id, strategy_version_id, exit_policy, held_qty,
+           desired_protective_qty, confirmed_protective_qty, state, opened_at)
+         VALUES ($1, gen_random_uuid(), $2, 'live', $3, $4, 'AAPL',
+           'event-continuation@6', '{}', 5, 5, 0, 'open', now())",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(account.as_uuid())
+    .bind(app.seeded.ids.mandate.as_uuid())
+    .bind(run)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    // a past order of the position at the live venue (a flatten inherits the venue; a live entry
+    // row cannot be seeded without unlocked live access, so this is a finished exit)
+    sqlx::query(
+        "INSERT INTO desk.order_intent
+           (tenant_id, account_id, environment, intent_id, client_order_id, kind, side,
+            order_type, mandate_id, run_id, decision_digest, strategy_digest, instrument_id,
+            quantity, fee_cap_usd, expires_at, state, leaves_qty, filled_qty, gateway)
+         VALUES ($1, $2, 'live', gen_random_uuid(), 'exit-exits-only-0001', 'exit', 'sell',
+            'market', $3, $4, 'sha256:d', 'sha256:s', 'AAPL', 5, 0, now() + interval '1 day',
+            'filled', 0, 5, 'alpaca_live')",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(account.as_uuid())
+    .bind(app.seeded.ids.mandate.as_uuid())
+    .bind(run)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (status, out) = flatten("flatten-exits-0001").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+    // the exit was queued: one flatten intent of the live account, to sell what is held
+    let (queued, qty): (i64, Option<rust_decimal::Decimal>) = sqlx::query_as(
+        "SELECT count(*), sum(quantity) FROM desk.order_intent
+          WHERE account_id = $1 AND kind = 'flatten' AND side = 'sell'",
+    )
+    .bind(account.as_uuid())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1, "{out}");
+    assert_eq!(qty, Some(rust_decimal::Decimal::from(5)));
+    // Entries stay refused: a live approval is 403.
+    let (path, mut body) = pending(&app).await;
+    body["environment"] = json!("live");
+    body["live_acknowledged"] = json!(true);
+    let (status, out) = app
+        .post(&format!("{path}/approve"), body, &key("approve-exits-0001"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["code"], "LIVE_DISABLED");
+    // GO LIVE stays refused.
+    let (status, out) = app
+        .post("/v1/live-access/unlock", json!({"confirm": "GO LIVE"}), &[])
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["code"], "LIVE_DISABLED");
+}
+
 /// A refused approve stores nothing under its (deterministic) Idempotency-Key: after the
 /// refusal is cleared the same key and body succeed rather than replaying the refusal.
 #[sqlx::test(migrator = "storage::MIGRATOR")]
@@ -493,7 +612,11 @@ async fn trading_a_refused_approve_leaves_its_key_reusable(pool: PgPool) {
     set_paused(true).await.unwrap();
     let approve = format!("{path}/approve");
     let (status, refused) = app.post(&approve, body.clone(), &key("approve:crew")).await;
-    assert_ne!(status, StatusCode::OK, "paused account must refuse: {refused}");
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "paused account must refuse: {refused}"
+    );
     assert!(status.is_client_error(), "{status}: {refused}");
     set_paused(false).await.unwrap();
     let (status, out) = app.post(&approve, body, &key("approve:crew")).await;

@@ -86,6 +86,10 @@ fn usize_param(manifest: &StrategyManifest, name: &str) -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
+fn dec_param(manifest: &StrategyManifest, name: &str) -> Option<rust_decimal::Decimal> {
+    manifest.parameters.get(name).map(|p| p.value)
+}
+
 /// The entry signal of an eligible market version on the run's closed session `bars` (oldest
 /// first) with the features computed from them (`features::compute_from_bars`). Order: warmup,
 /// then every feature dependency present, then the version's own rule, which must say
@@ -95,6 +99,15 @@ fn usize_param(manifest: &StrategyManifest, name: &str) -> Option<usize> {
 /// previous bars' high); `trend_following` is time-series momentum over `slope_lookback_bars`
 /// (z >= 1). `event_continuation` needs `event_surprise`, which no real source provides, so it
 /// stops at its feature dependency.
+///
+/// The technical-analysis library (`strategies/market/*`, each parameter read from the manifest;
+/// a missing or malformed parameter means the version is unsupported, never a default):
+/// `ema_crossover` ([`trend::ma_crossover`]), `opening_range_breakout`
+/// ([`trend::opening_range_breakout`]), `macd_adx_trend` ([`trend::macd_adx_trend`]),
+/// `rsi_bollinger_reversion` ([`reversion::rsi_bollinger_reversion`]), `vwap_reversion`
+/// ([`reversion::vwap_reversion`]), `zscore_reversion` ([`reversion::zscore_reversion`]) and
+/// `squeeze_breakout` ([`regime::squeeze_release`]). ORB and VWAP read the slice from the
+/// session open, which is what a Market run passes.
 pub fn market_signal(
     manifest: &StrategyManifest,
     bars: &[market::Bar],
@@ -112,9 +125,11 @@ pub fn market_signal(
             return Err(MarketSignalAbstain::FeatureUnavailable(dependency.clone()));
         }
     }
-    use crate::signals::{trend, SignalSide};
+    use crate::signals::{regime, reversion, trend, SignalSide};
     let unsupported =
         || MarketSignalAbstain::UnsupportedImplementation(manifest.implementation.clone());
+    let n = |name: &str| usize_param(manifest, name).ok_or_else(unsupported);
+    let d = |name: &str| dec_param(manifest, name).ok_or_else(unsupported);
     let signal = match manifest.implementation.as_str() {
         "range_breakout" => {
             let n = usize_param(manifest, "range_lookback_bars").ok_or_else(unsupported)?;
@@ -138,6 +153,76 @@ pub fn market_signal(
                 false,
             )
         }
+        "ema_crossover" => trend::ma_crossover(
+            bars,
+            &trend::MaCrossoverParams {
+                fast: n("fast_period")?,
+                slow: n("slow_period")?,
+            },
+            false,
+        ),
+        "opening_range_breakout" => trend::opening_range_breakout(
+            bars,
+            &trend::OrbParams {
+                range_bars: n("range_bars")?,
+                min_rel_volume: d("min_relative_volume")?,
+                rvol_period: n("relative_volume_period")?,
+            },
+            false,
+        ),
+        "macd_adx_trend" => trend::macd_adx_trend(
+            bars,
+            &trend::MacdAdxParams {
+                fast: n("macd_fast")?,
+                slow: n("macd_slow")?,
+                signal: n("macd_signal")?,
+                adx_period: n("adx_period")?,
+                adx_min: d("adx_min")?,
+            },
+            false,
+        ),
+        "rsi_bollinger_reversion" => reversion::rsi_bollinger_reversion(
+            bars,
+            &reversion::RsiBollingerParams {
+                rsi_period: n("rsi_period")?,
+                rsi_oversold: d("rsi_oversold")?,
+                rsi_overbought: d("rsi_overbought")?,
+                bb_period: n("bollinger_period")?,
+                bb_k: d("bollinger_k")?,
+            },
+            false,
+        ),
+        "vwap_reversion" => reversion::vwap_reversion(
+            bars,
+            &reversion::VwapReversionParams {
+                entry_bp: d("entry_below_vwap_bp")?,
+                exit_bp: d("exit_vs_vwap_bp")?,
+                min_bars: n("min_bars")?,
+            },
+            false,
+        ),
+        "zscore_reversion" => reversion::zscore_reversion(
+            bars,
+            &reversion::ZScoreParams {
+                period: n("zscore_period")?,
+                entry_z: d("entry_z")?,
+                exit_z: d("exit_z")?,
+                half_life_bars: None,
+            },
+            false,
+        ),
+        "squeeze_breakout" => regime::squeeze_release(
+            bars,
+            &regime::SqueezeParams {
+                bb_period: n("bollinger_period")?,
+                bb_k: d("bollinger_k")?,
+                kc_ema_period: n("keltner_ema_period")?,
+                kc_atr_period: n("keltner_atr_period")?,
+                kc_mult: d("keltner_mult")?,
+                lookback: n("squeeze_lookback_bars")?,
+            },
+            false,
+        ),
         _ => return Err(unsupported()),
     };
     if signal.side == SignalSide::EnterLong {

@@ -381,7 +381,8 @@
             "run_id": "00000000-0000-4000-8000-000000001042",
             "provider_type": "openrouter",
             "provider_request_id": null,
-            "reserved_usd": "0.08"
+            "reserved_usd": "0.08",
+            "requested_at": "2026-11-20T15:10:00Z"
           }
         ]
       }

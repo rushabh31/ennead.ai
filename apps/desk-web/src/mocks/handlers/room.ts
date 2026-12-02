@@ -382,7 +382,9 @@ export function room(w: World): Record<string, Handler> {
       const g = m.env === 'live' ? w.gate(m, undefined, market) : null;
       if (g?.kind === 'live') w.refuse(g);
       const r = market ? w.newRun(m, '', { symbol: String(body.symbol).trim().toUpperCase() }) : w.newRun(m, body?.fixture ?? 'earnings-session');
-      return w.runView(r);
+      // contract (Run.terminal_reason_code): a fixture startRun response is the stored idempotent body and does not carry the code
+      const { terminal_reason_code: code, ...stored } = w.runView(r) as ReturnType<typeof w.runView> & { terminal_reason_code?: string };
+      return market && code ? { ...stored, terminal_reason_code: code } : stored;
     },
     controlRunClock: (p, body) => {
       const r = w.findIn(p.runId!, p.environment);

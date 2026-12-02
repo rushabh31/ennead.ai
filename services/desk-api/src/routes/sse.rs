@@ -27,6 +27,53 @@ const STREAM_BATCH: i64 = 500;
 const JSON_PAGE: i64 = 1000;
 const TICK: Duration = Duration::from_secs(1);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// R-G 10: open event streams one session may hold; more is a 429. One tab can hold the Desk's
+/// and the Room's run streams, the receipt dialog's and the account stream (the web keeps its own
+/// per-tab budget below this), so the server cap leaves room for a second tab.
+pub const MAX_STREAMS_PER_SESSION: usize = 16;
+/// What a client is told to wait before reconnecting after a stream ended on a terminal run.
+const RECONNECT_AFTER_END: Duration = Duration::from_secs(300);
+/// How long a terminal run must stay silent before its stream ends. The outcome review, the settled
+/// usage and the final receipt revision are all appended AFTER the run turns terminal, and an open
+/// page learns of them only through this stream: ending at the first terminal status left receipts
+/// showing "Provisional" until a reload (found by the real-backend suite, 2026-12-01).
+#[cfg(not(test))]
+const TERMINAL_QUIET: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const TERMINAL_QUIET: Duration = Duration::from_millis(300);
+
+fn open_streams() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::OnceLock::new();
+    OPEN.get_or_init(Default::default)
+}
+
+/// One open stream of a session; released when the stream is dropped.
+struct StreamSlot(String);
+
+impl StreamSlot {
+    fn acquire(session: &str) -> Option<Self> {
+        let mut open = crate::platform::lock(open_streams());
+        let n = open.entry(session.to_string()).or_insert(0);
+        if *n >= MAX_STREAMS_PER_SESSION {
+            return None;
+        }
+        *n += 1;
+        Some(Self(session.to_string()))
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut open = crate::platform::lock(open_streams());
+        if let Some(n) = open.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.0);
+            }
+        }
+    }
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/v1/runs/{runId}/events", get(stream_run_events))
@@ -76,7 +123,22 @@ async fn stream_run_events(
     let session = session_token(&headers)
         .map(|t| sha256_hex(t.as_bytes()))
         .unwrap_or_default();
-    let stream = events(state, principal.tenant, run, environment, after, session);
+    let Some(slot) = StreamSlot::acquire(&session) else {
+        return Err(ApiError::new(
+            ErrorCode::RateLimited,
+            "Too many open event streams for this session.",
+        )
+        .into());
+    };
+    let stream = events(
+        state,
+        principal.tenant,
+        run,
+        environment,
+        after,
+        session,
+        slot,
+    );
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("ka"))
         .into_response())
@@ -132,14 +194,18 @@ fn events(
     environment: Environment,
     mut sent: i64,
     session: String,
+    slot: StreamSlot,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
     let mut notified = state.sse.subscribe(run);
     let closed = state.sse.closed();
     async_stream::stream! {
+        let _slot = slot;
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut bar = None;
         let mut status = None;
+        // when the run was last seen terminal with nothing new to send
+        let mut quiet_since: Option<tokio::time::Instant> = None;
         while !closed.is_cancelled() && session_alive(&state, &session).await {
             let batch = match read(&state, tenant, run, environment, sent, STREAM_BATCH).await {
                 Ok(batch) => batch,
@@ -149,6 +215,9 @@ fn events(
                 }
             };
             let more = batch.events.len() as i64 == STREAM_BATCH;
+            if batch.events.iter().any(|event| event.seq > sent) {
+                quiet_since = None;
+            }
             for event in &batch.events {
                 if event.seq <= sent {
                     continue;
@@ -174,6 +243,21 @@ fn events(
                 if let Some(m) = message("run", &batch.run) {
                     yield Ok(m);
                 }
+            }
+            // R-G 10: a terminal run that has stayed silent for TERMINAL_QUIET ends the stream, and
+            // the client is told not to come straight back. Not at the first terminal status: the
+            // review, the usage settlement and the final receipt follow it.
+            if batch.run.status.is_terminal() {
+                let since = *quiet_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= TERMINAL_QUIET {
+                    yield Ok(Event::default()
+                        .event("end")
+                        .retry(RECONNECT_AFTER_END)
+                        .data("{}"));
+                    break;
+                }
+            } else {
+                quiet_since = None;
             }
             tokio::select! {
                 _ = closed.cancelled() => break,

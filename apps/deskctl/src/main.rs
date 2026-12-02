@@ -32,9 +32,11 @@ enum Command {
         #[arg(long)]
         listen: Option<SocketAddr>,
     },
-    /// Run the account worker.
+    /// Run the account worker. `alpaca-live` without DESK_LIVE_TRADING=enabled starts in
+    /// exits-only mode: it routes only stops, exits, cancels and flatten for existing live
+    /// exposure, never entries (it idles when there is none).
     Worker {
-        #[arg(long, value_parser = ["simulator", "alpaca-paper", "robinhood-mcp"])]
+        #[arg(long, value_parser = ["simulator", "alpaca-paper", "alpaca-live", "robinhood-mcp"])]
         gateway: Option<String>,
     },
     /// Apply migrations and optionally load data.
@@ -235,6 +237,38 @@ fn shutdown_token() -> anyhow::Result<CancellationToken> {
     Ok(token)
 }
 
+/// R-H 11: the API and the worker must connect as their own application role. A superuser or a
+/// role with BYPASSRLS skips row-level security, so tenancy would rest on the code alone.
+async fn ensure_unprivileged(conn: &mut sqlx::PgConnection) -> anyhow::Result<()> {
+    let (role, superuser, bypass): (String, bool, bool) = sqlx::query_as(
+        "SELECT rolname::text, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(conn)
+    .await
+    .context("read the database role")?;
+    if superuser || bypass {
+        bail!(
+            "refusing to start: the database role {role:?} is {}, which skips row-level security; \
+             connect as the application role (desk_api for serve, desk_worker for worker)",
+            if superuser {
+                "a superuser"
+            } else {
+                "BYPASSRLS"
+            }
+        );
+    }
+    Ok(())
+}
+
+async fn refuse_privileged_role(database_url: &str) -> anyhow::Result<()> {
+    let pool = storage::connect(database_url, 1).await?;
+    let mut conn = pool.acquire().await.context("connect to the database")?;
+    let checked = ensure_unprivileged(&mut conn).await;
+    drop(conn);
+    pool.close().await;
+    checked
+}
+
 /// Ready means the process answers and its database is migrated.
 async fn health() -> anyhow::Result<()> {
     let res = reqwest::Client::new()
@@ -270,10 +304,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if let Some(listen) = listen {
                 cfg.listen = listen;
             }
+            refuse_privileged_role(&cfg.database_url).await?;
             desk_api::serve(cfg, shutdown_token()?).await?;
         }
         Command::Worker { gateway } => {
             let cfg = account_worker::WorkerConfig::from_env_for(gateway.as_deref())?;
+            refuse_privileged_role(&cfg.database_url).await?;
             account_worker::run(cfg, shutdown_token()?).await?;
         }
         Command::Migrate {
@@ -430,6 +466,96 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Command, clap::Error> {
         Cli::try_parse_from([&["deskctl"], args].concat()).map(|cli| cli.command)
+    }
+
+    #[test]
+    fn the_worker_accepts_the_live_gateway_but_not_unknown_ones() {
+        for gateway in ["simulator", "alpaca-paper", "alpaca-live", "robinhood-mcp"] {
+            assert!(
+                matches!(
+                    parse(&["worker", "--gateway", gateway]),
+                    Ok(Command::Worker { gateway: Some(g) }) if g == gateway
+                ),
+                "{gateway}"
+            );
+        }
+        assert!(parse(&["worker", "--gateway", "alpaca"]).is_err());
+    }
+
+    /// User decision D3: an `alpaca-live` worker starts without the operator flag, in exits-only
+    /// mode (the config says `live_trading == false`); with the flag the config says true.
+    #[test]
+    fn the_live_worker_without_the_operator_flag_starts_exits_only() {
+        let flag = std::env::var("DESK_LIVE_TRADING").ok();
+        // The config reads the key files; the live key check needs readable, different ids.
+        let dir = std::env::temp_dir().join(format!("deskctl-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in [("paper", "P"), ("live", "L"), ("secret", "S")] {
+            std::fs::write(dir.join(name), value).unwrap();
+        }
+        let file = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let env = [
+            ("DESK_ALPACA_KEY_ID_FILE", file("paper")),
+            ("DESK_ALPACA_LIVE_KEY_ID_FILE", file("live")),
+            ("DESK_ALPACA_LIVE_SECRET_FILE", file("secret")),
+            (
+                "DESK_DATABASE_URL",
+                "postgres://u:p@127.0.0.1:1/d".to_string(),
+            ),
+        ];
+        for (k, v) in &env {
+            std::env::set_var(k, v);
+        }
+        std::env::remove_var("DESK_LIVE_TRADING");
+        let off = account_worker::WorkerConfig::from_env_for(Some("alpaca-live"));
+        std::env::set_var("DESK_LIVE_TRADING", "enabled");
+        let on = account_worker::WorkerConfig::from_env_for(Some("alpaca-live"));
+        match flag {
+            Some(v) => std::env::set_var("DESK_LIVE_TRADING", v),
+            None => std::env::remove_var("DESK_LIVE_TRADING"),
+        }
+        for (k, _) in &env {
+            std::env::remove_var(k);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!off.expect("starts without the flag").live_trading);
+        assert!(on.expect("starts with the flag").live_trading);
+    }
+
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_superuser_or_bypassrls_role_is_refused_and_the_application_roles_pass(
+        pool: sqlx::PgPool,
+    ) {
+        let mut conn = pool.acquire().await.unwrap();
+        let (superuser,): (bool,) =
+            sqlx::query_as("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        if superuser {
+            let error = ensure_unprivileged(&mut conn).await.unwrap_err();
+            assert!(error.to_string().contains("superuser"), "{error}");
+        }
+        for role in ["desk_api", "desk_worker"] {
+            sqlx::query(&format!("SET ROLE {role}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            ensure_unprivileged(&mut conn).await.expect(role);
+            sqlx::query("RESET ROLE").execute(&mut *conn).await.unwrap();
+        }
+        sqlx::query("CREATE ROLE bypasser NOLOGIN BYPASSRLS")
+            .execute(&mut *conn)
+            .await
+            .ok();
+        if sqlx::query("SET ROLE bypasser")
+            .execute(&mut *conn)
+            .await
+            .is_ok()
+        {
+            let error = ensure_unprivileged(&mut conn).await.unwrap_err();
+            assert!(error.to_string().contains("BYPASSRLS"), "{error}");
+        }
     }
 
     #[test]

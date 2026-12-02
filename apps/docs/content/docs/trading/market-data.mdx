@@ -29,11 +29,11 @@ Migration `0013_market_data.sql` adds five tenant-scoped tables, all with RLS:
 | `desk.market_feed_status` | Per feed (`quotes`, `trades`, `bars`, `calendar`, `news`): last attempt, last success, last error (500 chars), consecutive failures |
 | `desk.news_item` | Vendor news, `verification` constrained to `vendor_reported` |
 
-Migration `0019` adds `executable` to observations: a one-sided, zero or crossed quote is **stored** as not executable, so it supersedes the last good quote. A halt or broken book blocks entry at once instead of leaving the last good quote looking fresh. Prices and sizes are never read through a binary double; Alpaca's JSON numbers are quoted before parsing and read as `Decimal` from text.
+Migration `0019` adds `executable` to observations: a one-sided, zero or crossed quote is **stored** as not executable, so it supersedes the last good quote. A halt or broken book blocks entry at once instead of leaving the last good quote looking fresh. A two-sided quote whose condition codes include a halt or trading-pause code (`HALT_QUOTE_CONDITIONS` in `crates/storage/src/market_data.rs`) is stored as not executable too; the exact codes Alpaca sends during a halt are not verified against the real API. Prices and sizes are never read through a binary double; Alpaca's JSON numbers are quoted before parsing and read as `Decimal` from text.
 
 ## Universe
 
-`market::universe::Universe` is a sorted set of venue symbols: 1 to 5 capital letters, optionally a dot and a 1 or 2 letter class (`AAPL`, `BRK.B`). At most 200 symbols (`MAX_UNIVERSE`). A fixture instrument id such as `SYN:KITE` is not a symbol and can never be listed. Anything the venue returns for a symbol that was not requested is dropped.
+`market::universe::Universe` is a sorted set of venue symbols: 1 to 5 capital letters, optionally a dot and a 1 or 2 letter class (`AAPL`, `BRK.B`). At most 100 symbols (`MAX_UNIVERSE`). A fixture instrument id such as `SYN:KITE` is not a symbol and can never be listed. Anything the venue returns for a symbol that was not requested is dropped.
 
 ```bash
 deskctl market universe set AAPL MSFT --max-quote-age-ms 15000
@@ -104,6 +104,10 @@ Exits, protective orders, cancels and flattens are never held back by stale data
 `market::session` resolves regular trading hours from the venue calendar into absolute instants. No timezone table is built in: the UTC offset comes from the venue clock (`timestamp` for today, `next_open` for the next session), so only those two days resolve. A calendar that contradicts the clock is refused. `session_state(sessions, now)` gives `Open`, `AfterClose` (up to 12 h after close), `PreOpen` (up to 24 h before open) or `NoSession`. `HoursPolicy::RegularOnly` (default) admits entries only when `Open`.
 
 `session_bars` turns closed one-minute bars into session bars: bar index is whole minutes since the open, bars outside the session, off the grid, of another symbol or not yet closed are dropped, and fractional volume is a schema error.
+
+### Volume on the IEX feed
+
+On the `iex` feed (the default) a bar's volume is only what traded on the IEX exchange, a small fraction of the consolidated volume the `sip` feed reports. `dollar_volume` and every size capped by liquidity are computed from that volume, so on IEX liquidity-capped sizes come out small, often far below what the mandate's limits would allow. That is the conservative direction and no code corrects for it; choose `sip` on the connection's universe (it needs a data subscription that includes it) when sizes should reflect the whole market.
 
 ## Eligibility
 

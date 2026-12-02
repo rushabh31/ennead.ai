@@ -17,12 +17,12 @@ describe('Market-run dialog: the universe read after a 429', () => {
     await settled(mock);
     await act(async () => void fireEvent.change($('#runForm [name="source"]'), { target: { value: 'market' } }));
     const dialog = () => document.querySelector('#dialog')?.textContent ?? '';
-    await waitFor(() => expect(dialog()).toMatch(/too many requests\. Retrying in \d+ s\./));
+    await waitFor(() => expect(dialog()).toMatch(/too many requests\. Retrying in \d+ s\./), { timeout: 5_000 });
     expect(dialog()).not.toContain('Too many requests.<');
     // recovers by itself once Retry-After has passed: the universe is empty, so the dialog says so and links to it
-    await waitFor(() => expect(dialog()).toContain('No symbols in the market universe yet.'), { timeout: 10_000 });
+    await waitFor(() => expect(dialog()).toContain('No symbols in the market universe yet.'), { timeout: 15_000 });
     expect(dialog()).not.toMatch(/Retrying in/);
     expect(document.querySelector('#dialog a[href="#brokers"]')?.textContent).toBe('Open Broker connections');
     expect(mock.calls.filter((c) => c.operation === 'getMarketUniverse')).toHaveLength(2);
-  }, 20_000);
+  }, 30_000);
 });

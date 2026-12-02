@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { act } from '@testing-library/react';
 import { describe, expect, test } from 'vitest';
+import { setEnvQuiet } from '../../theme/book';
 import { $, driveWorld, renderDesk } from './helpers';
 
 const stats = () => [...document.querySelectorAll('.strip > .stat')].map((s) => [s.querySelector('.eyebrow')!.textContent, s.querySelector('b')!.textContent]);
@@ -63,6 +65,29 @@ describe('the strip', () => {
   test('the live book names its equity', async () => {
     await renderDesk('desk', undefined, 'live');
     expect(stats()[0]![0]).toBe('Live equity');
+  });
+
+  // R-H 9: the label and the figures come from one source (the store's book). The switch can be a frame ahead of the
+  // store (BookBridge copies it in an effect); in that frame the strip must not put "Live" over paper figures.
+  test('the switch running ahead of the store never labels paper figures "Live equity"', async () => {
+    await renderDesk('desk', driveWorld.pending);
+    const paper = stats()[0]!;
+    expect(paper[0]).toBe('Paper equity');
+    // the switch says live, the store (and so the summary on screen) is still the paper book
+    act(() => setEnvQuiet('live'));
+    expect(stats()[0]).toEqual(paper);
+    act(() => setEnvQuiet('paper'));
+  });
+
+  test('the strip does not read the switch at all: its book is the store mode', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/screens/desk/Strip.tsx'), 'utf8');
+    expect(src).not.toMatch(/useBook\(/);
+  });
+
+  test('the Desk panel names its book from the store too (the live authority control is never a paper button)', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/screens/desk/AutoPanel.tsx'), 'utf8');
+    expect(src).not.toMatch(/useBook\(/);
+    expect(src).toMatch(/const env = store\.mode;/);
   });
 
   test('no arithmetic on money in the strip', () => {

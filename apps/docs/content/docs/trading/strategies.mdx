@@ -1,6 +1,6 @@
 ---
 title: "Strategies"
-description: "The strategy manifest format, every shipped version, the Target 2 versions, run sources and how a version is approved for live entries."
+description: "The strategy manifest format, every shipped version, the technical-analysis library, the Target 2 versions, run sources and how a version is approved for live entries."
 ---
 
 A strategy version is a digest-checked JSON manifest loaded as reference data. Code lives in `crates/strategy/src/manifest.rs`; the schema is `contracts/schemas/strategy-manifest.v1.json`.
@@ -18,6 +18,13 @@ strategies/
     event-continuation-6/manifest.json event-continuation@6   (Market, draft, Target 2)
     range-breakout/manifest.json       range-breakout@3       (Market, draft)
     trend-following/manifest.json      trend-following@5      (Market, draft)
+    ema-crossover/manifest.json        ema-crossover@1        (Market, draft, library)
+    opening-range-breakout/            opening-range-breakout@1
+    macd-adx-trend/                    macd-adx-trend@1
+    rsi-bollinger-reversion/           rsi-bollinger-reversion@1
+    vwap-reversion/                    vwap-reversion@1
+    zscore-reversion/                  zscore-reversion@1
+    squeeze-breakout/                  squeeze-breakout@1
 ```
 
 Each fixture directory also holds a `model.json` calibration artifact (per-pair `ev_net`, `lower_bound`, `es95`, capacity and stress flags). Market versions have none: `calibration_artifact` is `"none"`.
@@ -28,7 +35,7 @@ Each fixture directory also holds a `model.json` calibration artifact (per-pair 
 
 <TypeTable type={{
   strategy_version_id: { type: 'string', description: 'For example event-continuation@6. Unique across files.', required: true },
-  implementation: { type: 'string', description: 'event_continuation, range_breakout or trend_following.', required: true },
+  implementation: { type: 'string', description: 'event_continuation, range_breakout or trend_following, or one of the library implementations (ema_crossover, opening_range_breakout, macd_adx_trend, rsi_bollinger_reversion, vwap_reversion, zscore_reversion, squeeze_breakout).', required: true },
   parameters: { type: 'map', description: 'Name to value, min, max, unit. All Decimal.', required: true },
   feature_dependencies: { type: 'string[]', description: 'Features the version needs, such as spread_bp, dollar_volume, atr, trend_slope, volatility, event_surprise.', required: true },
   warmup_bars: { type: 'integer', description: 'Closed bars needed before a signal counts (5 in every shipped version).', required: true },
@@ -39,7 +46,7 @@ Each fixture directory also holds a `model.json` calibration artifact (per-pair 
   status: { type: 'enum', description: 'draft, backtest, holdout, shadow, forward_paper, canary, approved, quarantined.', required: true },
   reviewer: { type: 'string', description: 'unreviewed when nobody reviewed it.', required: true },
   run_sources: { type: 'string[]', description: 'Optional. Absent means fixture only. market requires relative_exit.' },
-  relative_exit: { type: 'object', description: 'Exits in basis points from the average entry price, resolved from the real fills.' },
+  relative_exit: { type: 'object', description: 'Exits in basis points from the average entry price, resolved from the real fills. Optional chandelier { atr_period, atr_mult } adds an ATR trailing exit (see supervisor).' },
   evidence_policy: { type: 'object', description: 'news_verification: issuer_confirmed (default) or vendor_reported.' },
   content_digest: { type: 'string', description: 'sha256 of the canonical manifest without digest and signature.', required: true },
 }} />
@@ -58,6 +65,8 @@ Each fixture directory also holds a `model.json` calibration artifact (per-pair 
 | `event-continuation@6` | Market | `draft` / `unreviewed` | relative, with Target 2 | `@5`'s Market sibling. Same abstention as @4 until an `event_surprise` source exists. |
 | `range-breakout@3` | Market | `draft` / `unreviewed` | relative, no Target 2 | Donchian breakout rule. |
 | `trend-following@5` | Market | `draft` / `unreviewed` | relative, no Target 2 | Time-series momentum rule. |
+
+The seven library versions below are also Market-only, `draft` / `unreviewed`; see [Technical-analysis library](#technical-analysis-library).
 
 All versions have `instrument_class` `us_equity_long_only_cash`, horizon `Intraday`, `regular_session_only`, a fee of 0.10 per execution, an adverse execution of 0.07 per share, a sizing ceiling of 500 shares and capacity of 5 percent participation with a 500 share cap.
 
@@ -93,11 +102,48 @@ The offsets come from the fixture geometry (average entry 50.03; stop 49.50, T1 
 |---|---|
 | `range_breakout` | Donchian breakout over `range_lookback_bars`: close above the previous bars' high |
 | `trend_following` | Time-series momentum over `slope_lookback_bars`, z at least 1 |
+| library implementations | The rules in [Technical-analysis library](#technical-analysis-library) |
 | `event_continuation` | Stops at its feature dependency: `feature_unavailable:event_surprise` |
 
 Abstain codes: `warmup`, `feature_unavailable:<name>`, `no_signal`, `unsupported_implementation:<name>`, `not_a_market_version`. No proxy replaces a missing feature.
 
-The files under `crates/strategy/src/signals/` (MA crossover, opening range, MACD/ADX, RSI/Bollinger, VWAP and z-score reversion, regime classification, ensembles) are a signal library. The scorer and baseline proposal do not call them yet.
+`market_signal` maps the seven library implementations to rules in `crates/strategy/src/signals/` (`trend.rs`, `reversion.rs`, `regime.rs`). A missing or malformed parameter returns `unsupported_implementation`; no default is substituted. The scorer and baseline proposal do not call the rest of that directory (ensembles, regime classification).
+
+## Technical-analysis library
+
+Seven Market-only versions, added 2026-12-01 after the user asked for well-known strategies and exits that stop trades giving back gains. Files are `strategies/market/<slug>/manifest.json`, uuids `00000000-0000-4000-8000-0000000000e4` to `...0000ea`, status `draft`, reviewer `unreviewed`, `run_sources: ["market"]`, `calibration_artifact` `"none"`. Each manifest's `notes` cites its source literature. Parameters are in the manifest `parameters` and are untuned.
+
+| Version | Entry rule (long) | Warmup bars |
+|---|---|---|
+| `ema-crossover@1` | EMA 9 crosses above EMA 21 on the bar just closed | 22 |
+| `opening-range-breakout@1` | Close above the first 15 bars' high on at least 1.5x the prior 20 bars' average volume | 16 |
+| `macd-adx-trend@1` | MACD(12,26,9) histogram above 0 and ADX(14) at least 25 | 35 |
+| `rsi-bollinger-reversion@1` | RSI(14) below 30 and close at or below the lower Bollinger(20,2) band | 21 |
+| `vwap-reversion@1` | Close at least 30 bp below session VWAP after 15 bars | 15 |
+| `zscore-reversion@1` | Close z-score at or below -2 over 20 bars | 20 |
+| `squeeze-breakout@1` | Bollinger(20,2) leaves Keltner(20,10,1.5) within the last 3 bars and the close is above the upper band | 21 |
+
+Exit geometry, all `relative_exit` basis points from the average entry:
+
+| Family | Stop (native) | Trail start | Scale out 0.5 at | Target 2 | Time stop | Chandelier |
+|---|---|---|---|---|---|---|
+| Trend and breakout (`ema-crossover`, `opening-range-breakout`, `macd-adx-trend`, `squeeze-breakout`) | -100 | -60 | +100 | +250 | 120 min | 3 x ATR(14) |
+| Reversion (`rsi-bollinger-reversion`, `vwap-reversion`, `zscore-reversion`) | -80 | -50 | +50 | +100 | 45 min | 2 x ATR(14) |
+
+The trail starts at its offset and protects from the entry (`after_scale_out` is false). The chandelier then raises it each bar close ([supervisor](/docs/trading/supervisor#chandelier-trail)). Positions are flat before the session close, as for every Market version.
+
+<Callout type="warn" title="Unvalidated, and not tradable today">
+
+None of these versions is backtested or paper tested. Market runs cannot trade any strategy yet: production scoring is `NoCalibration` (`services/desk-api/src/lib.rs`), so every pair abstains with `NO_MODEL_SUPPORT` until a calibrated model built from backtested statistics exists. That is deliberate; no score is invented. Parameters are untuned, and on 1-minute bars a 3 x ATR trail sits close to the entry (in one test about 20 bp below after the first bar), so most trades would exit on the trail and rarely at the targets.
+
+</Callout>
+
+How a library version gets used:
+
+- **Selection.** A version runs only when a mandate pins its id. No mandate label selects it.
+- **Approval.** Like any Market version it is live-eligible only after a person approves it at its current digest ([approval](#approval-for-live-entries)).
+- **Real service.** None has run against real Alpaca.
+- **Older strategies.** `range-breakout`, `trend-following` and `event-continuation` keep fixed exit levels; they have no chandelier.
 
 ## Final target validation
 

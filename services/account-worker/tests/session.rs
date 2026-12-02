@@ -35,6 +35,7 @@ fn config(state: &Path, faults: SimFaults) -> WorkerConfig {
         reconcile_interval: Duration::from_secs(30),
         sim_faults: faults,
         decision_deadline: Duration::from_secs(345),
+        live_trading: false,
     }
 }
 
@@ -381,12 +382,34 @@ mod driver {
             w.count("SELECT count(*) FROM desk.dispatch_attempt a JOIN desk.order_intent i USING (tenant_id, intent_id) WHERE i.kind = 'protective'")
                 .await,
             2,
-            "the stop is tried and retried once"
+            "M2 (round-4 invariants review): on the simulator the stop's refusal budget is a \
+             plain count of 2, as before round 3. The fresh budget per buy fill (R-C 2) compares \
+             the database's wall-clock stamps of the attempt and the fill, so it is a real-venue \
+             rule only (storage `fix_pos::wash`)"
         );
+        // One uncovered event per refused stop command.
         assert_eq!(w.events(&run, "protection.uncovered").await, 2);
+        // R-C 2: the page is over once the position is flat (the session ends flat): the critical
+        // break was opened by the refusals and is resolved, not left open for shares long gone.
+        assert!(
+            w.open_breaks().await.is_empty(),
+            "{:?}",
+            w.open_breaks().await
+        );
+        let resolved: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT kind, severity, disposition FROM desk.reconciliation_break
+              WHERE kind = 'uncovered_quantity' AND status = 'resolved'",
+        )
+        .fetch_all(&w.owner)
+        .await
+        .unwrap();
         assert_eq!(
-            w.open_breaks().await,
-            vec![("uncovered_quantity".into(), "critical".into())]
+            resolved,
+            vec![(
+                "uncovered_quantity".to_string(),
+                "critical".to_string(),
+                Some("the position is flat".to_string())
+            )]
         );
         assert_flat_and_balanced(&w, "25912.00").await;
     }
@@ -578,5 +601,156 @@ mod driver {
             "{:?}",
             w.open_breaks().await
         );
+    }
+}
+
+/// M2 (round-4 invariants review): a fault session is a function of the fixture, the seed and
+/// the faults alone. The supervisor changes of round 3 that reach the simulator read stored rows
+/// and simulated time only; the rules that compare wall-clock stamps are real-venue rules.
+mod determinism {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A new, empty, migrated database beside the test's own, for the second replay.
+    async fn second_database(owner: &PgPool) -> (PgPool, String) {
+        let name = format!("desk_it_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(owner)
+            .await
+            .expect("create database");
+        let options = (*owner.connect_options()).clone().database(&name);
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .expect("connect");
+        storage::MIGRATOR.run(&pool).await.expect("migrate");
+        (pool, name)
+    }
+
+    /// What T1 does for the money, for `quantity` shares (`World::entry` reserves 40).
+    async fn approved_for(w: &World, quantity: i64) -> Run {
+        let run = w.run(2001, 11, "approved").await;
+        // Room for more than the seeded mandate's 40 shares.
+        sqlx::query("UPDATE desk.mandate_allocation SET available_usd = 5000")
+            .execute(&w.owner)
+            .await
+            .expect("allocation");
+        let id = uuid::Uuid::new_v4();
+        let epoch = w.epoch().await;
+        let mut tx = storage::tx::scoped(&w.pool, w.tenant()).await.expect("tx");
+        sqlx::query(
+            "SELECT desk.reserve_entry($1,$2,'paper',$3,$4,$5,'sha256:d','sha256:s','SYN:KITE',$9,
+                50.05, 1.00, clock_timestamp() + interval '24 hours', $6,$7,$8,'simulator')",
+        )
+        .bind(w.tenant().as_uuid())
+        .bind(w.account().as_uuid())
+        .bind(epoch)
+        .bind(id)
+        .bind(format!("desk-{}", id.simple()))
+        .bind(w.seed.ids.mandate.as_uuid())
+        .bind(run.id.as_uuid())
+        .bind(run.decision)
+        .bind(quantity)
+        .execute(&mut *tx)
+        .await
+        .expect("reserve_entry");
+        tx.commit().await.expect("commit");
+        sqlx::query("UPDATE desk.workflow_run SET status = 'Accepted'")
+            .execute(&w.owner)
+            .await
+            .expect("accepted");
+        run
+    }
+
+    /// One seed-42 session of `earnings-session` with `reject_stop_after_partial`, for an entry
+    /// of `quantity` shares: its economic events (trace events with their tape rows, quantities
+    /// and prices, executions, journals and orders), sorted.
+    async fn fault_session(owner: PgPool, quantity: i64) -> Vec<String> {
+        let w = world(owner).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let faults = SimFaults {
+            reject_stop_after_partial: true,
+            ..SimFaults::default()
+        };
+        let ctx = context(&w, config(dir.path(), faults));
+        let run = approved_for(&w, quantity).await;
+        drive(&w, &ctx, &run).await;
+        let mut facts: Vec<String> = Vec::new();
+        for sql in [
+            "SELECT concat_ws(' | ', 'event', occurred_at, producer, event_type, display_bar,
+                    display_role, display_title, display_detail, display_qty, display_price,
+                    payload->>'rule', payload->>'quantity', payload->>'side', payload->>'price',
+                    payload->>'held_qty', payload->>'leaves_qty', payload->>'confirmed_qty',
+                    payload->>'reason')
+               FROM desk.trace_event",
+            "SELECT concat_ws(' | ', 'execution', broker_execution_id, side, quantity, price_usd,
+                    fee_usd, venue_time)
+               FROM desk.execution",
+            "SELECT concat_ws(' | ', 'journal', j.kind,
+                    CASE WHEN j.kind = 'opening' THEN NULL ELSE j.occurred_at END,
+                    string_agg(p.ledger_account || ' ' || p.amount::text || ' ' ||
+                               COALESCE(p.instrument_id, ''), '; ' ORDER BY p.line))
+               FROM desk.journal_transaction j JOIN desk.posting p USING (tenant_id, journal_id)
+              GROUP BY j.journal_id, j.kind, j.occurred_at",
+            "SELECT concat_ws(' | ', 'order', kind, side, order_type, quantity, filled_qty, state)
+               FROM desk.order_intent",
+            "SELECT concat_ws(' | ', 'break', kind, severity, status, disposition)
+               FROM desk.reconciliation_break",
+            "SELECT concat_ws(' | ', 'cash', available_usd, reserved_usd) FROM desk.account
+              WHERE environment = 'paper'",
+        ] {
+            let rows: Vec<String> = sqlx::query_scalar(sql)
+                .fetch_all(&w.owner)
+                .await
+                .expect("facts");
+            facts.extend(rows);
+        }
+        facts.sort();
+        w.pool.close().await;
+        facts
+    }
+
+    async fn replayed_twice(owner: PgPool, quantity: i64) -> Vec<String> {
+        let (second, name) = second_database(&owner).await;
+        let first = fault_session(owner.clone(), quantity).await;
+        let again = fault_session(second.clone(), quantity).await;
+        second.close().await;
+        sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .execute(&owner)
+            .await
+            .expect("drop database");
+        let only = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter().filter(|x| !b.contains(x)).cloned().collect()
+        };
+        assert_eq!(
+            first,
+            again,
+            "replays differ\nonly first: {:#?}\nonly second: {:#?}",
+            only(&first, &again),
+            only(&again, &first)
+        );
+        first
+    }
+
+    /// The fixture's own entry: 40 shares, bought as 16 (partial) and 24.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn two_replays_of_a_rejected_stop_session_are_identical(owner: PgPool) {
+        let facts = replayed_twice(owner, 40).await;
+        assert!(facts.len() > 20, "{facts:#?}");
+        let executions = facts.iter().filter(|f| f.starts_with("execution")).count();
+        assert_eq!(executions, 4, "{facts:#?}");
+    }
+
+    /// An entry for 50: both scheduled fills (16 and 24) are partial fills and 10 shares keep
+    /// working while every stop is refused.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn two_replays_with_more_than_one_partial_fill_are_identical(owner: PgPool) {
+        let facts = replayed_twice(owner, 50).await;
+        let partial = facts
+            .iter()
+            .filter(|f| f.starts_with("event") && f.contains("Entry partially filled"))
+            .count();
+        assert_eq!(partial, 2, "{facts:#?}");
     }
 }

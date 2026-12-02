@@ -10,6 +10,7 @@ pub mod tx;
 
 // Area modules. Note: inside this crate the `ledger` crate is `::ledger`.
 pub mod admission; // B2
+pub mod agent_exit; // team in the trade
 pub mod attention; // Ennead_8 A3
 pub mod booking; // B1
 pub mod clock; // B1

@@ -25,6 +25,47 @@ use tokio_util::sync::CancellationToken;
 /// blocks entries by itself).
 pub const MAX_THROTTLE_MS: u64 = 300_000;
 
+/// Where the condition codes of the quotes a source just returned are read (R-E 9): the Alpaca
+/// data client keeps them beside the quotes, because `market::MarketQuote` has no field for
+/// them. Without one (a fixture source), quotes carry no conditions.
+#[derive(Clone, Default)]
+pub struct QuoteConditionSource(Option<Arc<dyn Fn() -> Vec<md::QuoteConditions> + Send + Sync>>);
+
+impl QuoteConditionSource {
+    pub fn new(read: impl Fn() -> Vec<md::QuoteConditions> + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(read)))
+    }
+
+    /// The conditions held for `client`'s newest quotes.
+    pub fn alpaca(client: Arc<brokers::alpaca_data::AlpacaDataClient>) -> Self {
+        Self::new(move || {
+            client
+                .quote_conditions()
+                .into_iter()
+                .map(|c| md::QuoteConditions {
+                    symbol: c.symbol,
+                    venue_ts: c.venue_ts,
+                    codes: c.codes,
+                })
+                .collect()
+        })
+    }
+
+    fn read(&self) -> Vec<md::QuoteConditions> {
+        self.0.as_ref().map(|read| read()).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for QuoteConditionSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "QuoteConditionSource(set)"
+        } else {
+            "QuoteConditionSource(none)"
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
     pub tenant: TenantId,
@@ -45,6 +86,8 @@ pub struct IngestConfig {
     /// How far back the first news poll reaches.
     pub news_lookback: Duration,
     pub calendar_every: Duration,
+    /// The condition codes of the quotes `data` returns (R-E 9); none by default.
+    pub quote_conditions: QuoteConditionSource,
 }
 
 impl IngestConfig {
@@ -59,6 +102,7 @@ impl IngestConfig {
             news_overlap: Duration::minutes(15),
             news_lookback: Duration::hours(4),
             calendar_every: Duration::hours(1),
+            quote_conditions: QuoteConditionSource::default(),
         }
     }
 }
@@ -144,7 +188,9 @@ pub async fn poll_once(
     match data.latest_quotes(&symbols).await {
         Ok(q) => {
             let mut t = tx::scoped(pool, cfg.tenant).await?;
-            report.quotes = md::record_quotes(&mut t, c, &q).await?;
+            // R-E 9: a quote the venue marked halted or paused is stored as not executable.
+            let conditions = cfg.quote_conditions.read();
+            report.quotes = md::record_quotes_with_conditions(&mut t, c, &q, &conditions).await?;
             md::record_feed_attempt(&mut t, c, FeedKind::Quotes, now, None).await?;
             t.commit().await?;
         }
@@ -167,16 +213,17 @@ pub async fn poll_once(
         }
     }
 
-    match data
-        .bars(&symbols, bars_start(cfg, bars_from, now), now)
-        .await
-    {
+    match fetch_bars(cfg, data, &symbols, bars_from, now).await {
         Ok(bars) => {
             let mut t = tx::scoped(pool, cfg.tenant).await?;
             // Closed bars only, and only once the grace has passed (venue time).
             report.bars = md::record_bars(&mut t, c, &bars, now - cfg.bar_grace).await?;
             md::record_feed_attempt(&mut t, c, FeedKind::Bars, now, None).await?;
             t.commit().await?;
+            // Only now, with the bars stored, do the symbols count as read.
+            if bars_from.is_none() {
+                mark_bars_read(cfg, &symbols, now);
+            }
         }
         Err(e) => {
             report.failed(FeedKind::Bars, &e);
@@ -228,6 +275,61 @@ pub async fn poll_once(
         }
     }
     Ok(report)
+}
+
+/// When each symbol's bars were last read successfully in this process, per connection (R-E 6).
+/// A listed symbol with no stored bar at all (a quiet IEX symbol) keeps the whole connection in
+/// "backfill" mode, and reaching back eight hours for every symbol at every poll would spend the
+/// data rate limit; a symbol read successfully before is read again only from that read.
+type BarsRead =
+    std::collections::HashMap<ConnectionId, std::collections::HashMap<String, DateTime<Utc>>>;
+static BARS_READ: std::sync::LazyLock<std::sync::Mutex<BarsRead>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The bars of one poll. While every listed symbol has a stored bar (`resume_from` is `Some`) the
+/// poll starts at [`bars_start`]. Otherwise a symbol never read in this process reaches back
+/// `bar_backfill`, and one already read (even if the venue had no bars for it) only to its last
+/// successful read, so the backfill is not repeated on every poll.
+async fn fetch_bars(
+    cfg: &IngestConfig,
+    data: &dyn MarketDataSource,
+    symbols: &[String],
+    resume_from: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<market::source::MarketBar>, SourceError> {
+    if resume_from.is_some() {
+        return data
+            .bars(symbols, bars_start(cfg, resume_from, now), now)
+            .await;
+    }
+    let read = BARS_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&cfg.connection)
+        .cloned()
+        .unwrap_or_default();
+    let mut groups: std::collections::BTreeMap<DateTime<Utc>, Vec<String>> = Default::default();
+    for symbol in symbols {
+        let start = bars_start(cfg, read.get(symbol).copied(), now);
+        groups.entry(start).or_default().push(symbol.clone());
+    }
+    let mut bars = Vec::new();
+    for (start, group) in &groups {
+        bars.extend(data.bars(group, *start, now).await?);
+    }
+    Ok(bars)
+}
+
+/// Marks `symbols` as read at `now`, once the bars of the poll that read them are stored: a poll
+/// whose reads succeeded but whose bars were not stored must read the same span again.
+fn mark_bars_read(cfg: &IngestConfig, symbols: &[String], now: DateTime<Utc>) {
+    let mut all = BARS_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = all.entry(cfg.connection).or_default();
+    for symbol in symbols {
+        seen.insert(symbol.clone(), now);
+    }
 }
 
 /// Where a bar poll starts: at least `bar_lookback` back; after a gap, from the newest stored bar

@@ -1,7 +1,5 @@
 //! Owner: task B2. Order journal and the account commands: pause, resume, cancel, flatten.
-use crate::decisions::{
-    self, api, api_retry, invalid, live_disabled, replay, to_json, PrincipalCtx,
-};
+use crate::decisions::{self, api, api_retry, invalid, replay, to_json, PrincipalCtx};
 use crate::research::timestamp;
 use crate::trace::{self, NewEvent};
 use crate::tx::{self, Tx};
@@ -709,13 +707,26 @@ async fn flatten_inputs(
             cancel_disposition: o.cancel_disposition,
         });
     }
-    // A simulated session is closed once every run holding a position has ended its clock.
+    // A simulated session is closed once every run holding a simulator position has ended its
+    // clock. A position at a real venue is never gated by its run's clock (R-D 6): a flatten only
+    // reduces risk, the venue keeps its own hours and a sell sent while it is shut is queued
+    // there. The venue is the one the position's entry went to, as `execute_flatten` reads it; an
+    // unknown venue is not a simulator either.
     let (holding, trading): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT c.terminal AND c.bar < c.last_bar)
-           FROM desk.position_episode e
+           FROM (SELECT e.tenant_id, e.run_id,
+                        (SELECT i.gateway FROM desk.order_intent i
+                          WHERE i.tenant_id = e.tenant_id AND i.run_id = e.run_id
+                            AND i.instrument_id = e.instrument_id
+                          ORDER BY (i.kind = 'entry' AND i.filled_qty > 0) DESC,
+                                   (i.kind = 'entry') DESC, i.created_at
+                          LIMIT 1) AS gateway
+                   FROM desk.position_episode e
+                  WHERE e.tenant_id = desk.current_tenant() AND e.account_id = $1
+                    AND e.state <> 'closed' AND e.held_qty > 0
+                    AND ($2::uuid IS NULL OR e.mandate_id = $2)) h
            JOIN desk.run_clock c USING (tenant_id, run_id)
-          WHERE e.tenant_id = desk.current_tenant() AND e.account_id = $1 AND e.state <> 'closed'
-            AND e.held_qty > 0 AND ($2::uuid IS NULL OR e.mandate_id = $2)",
+          WHERE h.gateway = 'simulator'",
     )
     .bind(account.as_uuid())
     .bind(mandate)
@@ -839,8 +850,9 @@ async fn apply_plan(
 }
 
 /// [`apply_plan`] with `(operator_enabled, wall-clock now)`. A live account's flatten is an exit:
-/// it goes out while the operator flag is on and the account routes to Alpaca live, even after
-/// the live authority expired or was revoked (`live_access::check_exit`).
+/// it goes out while the operator flag is on, even after the live authority expired or was
+/// revoked, and (user decision D3, exits-only) with the flag off while the account has live
+/// exposure (`live_access::check_exit`). With the flag off and nothing exposed it is refused.
 async fn apply_plan_gated(
     tx: &mut Tx<'_>,
     tenant: TenantId,
@@ -851,9 +863,6 @@ async fn apply_plan_gated(
 ) -> Result<FlattenPlanDto, StorageError> {
     let (env, state) = account_row(tx, account, true).await?;
     if env == Environment::Live {
-        if !operator_enabled {
-            return Err(live_disabled());
-        }
         crate::live_access::check_exit(tx, account, operator_enabled, now).await?;
     }
     if !state.egress_enabled {

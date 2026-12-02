@@ -114,3 +114,24 @@ test('R5-12: a stream the server refuses with 401 stops for good instead of retr
   expect(seen.connected.at(-1)).toBe(false);
   vi.useRealTimers();
 });
+
+test('an `end` event closes the stream cleanly: no error, no reconnect storm, one listen after the 300 s hint', async () => {
+  vi.useFakeTimers();
+  const { source, seen, stream } = open(7);
+  source.emit('trace', tape[7]);
+  source.emit('end', {});
+  expect(source.closed).toBe(true);
+  // the server closing the connection after `end` raises an error event on some browsers: it is not a failure
+  source.onerror?.(new Event('error'));
+  await vi.advanceTimersByTimeAsync(299_000);
+  expect(FakeEventSource.all).toHaveLength(1);
+  expect(seen.connected).not.toContain(false);
+  expect(fake.of('streamRunEvents')).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(FakeEventSource.all).toHaveLength(2);
+  expect(FakeEventSource.last.url).toContain('after=8');
+  stream.close();
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(FakeEventSource.all).toHaveLength(2);
+  vi.useRealTimers();
+});

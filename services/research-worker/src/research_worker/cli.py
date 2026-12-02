@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import os
 import signal
 import threading
 from dataclasses import replace
@@ -25,7 +26,22 @@ from research_worker.reconcile import reconcile_tenant
 log = logging.getLogger(__name__)
 
 HEARTBEAT_S = 10.0
-RECONCILE_S = 600.0
+
+
+# How often pending usage is settled. A receipt stays provisional while one of its run's attempts is
+# pending, so this bounds how long a refused or timed-out call delays a final receipt. One cheap
+# internal read per tenant when nothing is pending. `DESK_USAGE_RECONCILE_SECS` (10-3600) overrides.
+def _reconcile_secs() -> float:
+    raw = os.environ.get("DESK_USAGE_RECONCILE_SECS", "").strip()
+    if not raw:
+        return 60.0
+    secs = float(raw)
+    if not 10.0 <= secs <= 3600.0:
+        raise ValueError("DESK_USAGE_RECONCILE_SECS must be 10-3600 seconds")
+    return secs
+
+
+RECONCILE_S = _reconcile_secs()
 # the order in which a thread reaches its interrupts
 STAGE = {"run.resume": 1, "run.watch": 2, "run.review": 3}
 Outcome = Literal["done", "noop", "defer"]
@@ -98,7 +114,7 @@ class Worker:
         self._reconciled_at: float | None = None
 
     def reconcile_if_due(self) -> None:
-        """Settle pending usage on startup and every ten minutes. Failures wait for the next."""
+        """Settle pending usage on startup and every `RECONCILE_S` seconds. Failures wait for the next."""
         now = self.gateway.clock()
         if self._reconciled_at is not None and now - self._reconciled_at < RECONCILE_S:
             return
@@ -127,7 +143,7 @@ class Worker:
     def team_started(self, job: Job) -> bool:
         """Opt-in (DESK_AUTONOMOUS_TEAM=enabled): a paper full-team fixture run is researched by
         the autonomous team. False leaves the job to the fixed graph, as before."""
-        if job.kind not in ("run.start", "run.review", "run.answer"):
+        if job.kind not in ("run.start", "run.review", "run.answer", "run.watch"):
             return False
         saver = getattr(self.graph, "checkpointer", None)
         if job.kind == "run.answer" and (saver is None or isinstance(saver, bool)):
@@ -147,9 +163,28 @@ class Worker:
                 job.payload,
             )
             return True
+        if job.kind == "run.watch":
+            # a run the team researched has a team thread, whatever the flag says now
+            return team.watch_run(
+                self.api,
+                self.gateway,
+                self.settings,
+                saver,
+                job.tenant_id,
+                job.run_id,
+                job.lease_epoch,
+            )
         if job.kind == "run.review":
             # a run the team researched has a team thread, whatever the flag says now
-            return team.review_run(self.api, saver, job.tenant_id, job.run_id)
+            return team.review_run(
+                self.api,
+                self.gateway,
+                self.settings,
+                saver,
+                job.tenant_id,
+                job.run_id,
+                job.lease_epoch,
+            )
         if not team.enabled():
             return False
         config: RunnableConfig = {"configurable": {"thread_id": str(job.run_id)}}

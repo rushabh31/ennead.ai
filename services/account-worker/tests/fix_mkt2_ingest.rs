@@ -146,3 +146,76 @@ async fn ingest_backfills_holds_back_unsettled_bars_and_records_one_sided_quotes
         None
     );
 }
+
+/// R-E 6: a listed symbol with no stored bar at all (quiet on IEX) must not make every poll
+/// re-fetch the full eight-hour backfill for the whole universe.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_symbol_without_bars_does_not_repeat_the_full_backfill_every_poll(owner: PgPool) {
+    let seed = seeded(&owner).await;
+    let connection = seed.ids.connections[1];
+    let api = role_pool(&owner, "desk_api").await;
+    let worker = role_pool(&owner, "desk_worker").await;
+    let mut t = tx::scoped(&api, seed.ids.tenant).await.unwrap();
+    md::set_universe(
+        &mut t,
+        connection,
+        &Universe::new(["AAPL", "QUIET"]).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let data = MockServer::start().await;
+    for (route, body) in [
+        ("/v2/stocks/quotes/latest", r#"{"quotes":{}}"#),
+        ("/v2/stocks/trades/latest", r#"{"trades":{}}"#),
+        ("/v2/stocks/bars", r#"{"bars":{},"next_page_token":null}"#),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&data)
+            .await;
+    }
+    let client = AlpacaDataClient::new(
+        AlpacaDataConfig {
+            data_url: data.uri(),
+            trading_url: data.uri(),
+            allow_loopback_for_tests: true,
+            ..AlpacaDataConfig::new(AlpacaDataVenue::Paper, "k".into(), "s".into())
+        },
+        Arc::new(FixedClock(now())),
+    )
+    .unwrap();
+    let cfg = IngestConfig::new(seed.ids.tenant, connection);
+    let first = now();
+    let second = now() + Duration::minutes(1);
+    for at in [first, second] {
+        let report = poll_once(&worker, &cfg, &client, None, false, at)
+            .await
+            .unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+    }
+    let starts: Vec<DateTime<Utc>> = data
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v2/stocks/bars")
+        .map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "start")
+                .expect("start")
+                .1
+                .parse()
+                .expect("time")
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        [first - cfg.bar_backfill, second - cfg.bar_lookback,],
+        "the second poll reaches back only the usual lookback"
+    );
+}

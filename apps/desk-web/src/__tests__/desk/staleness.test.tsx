@@ -22,7 +22,7 @@ describe('what needs you is re-read, not served from a cached read', () => {
     view.rerender(<Harness route="desk" />);
     await settled(mock);
     expect(main()).not.toContain('Model changes are staged');
-    expect(main()).toContain('Nothing needs you right now.');
+    expect(main()).toContain('No trade was placed on KITE.');
   });
 
   test('the window coming back into focus re-reads the queue', async () => {

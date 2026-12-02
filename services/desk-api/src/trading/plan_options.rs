@@ -422,7 +422,7 @@ async fn live_pending(app: &TestApp) -> String {
          SELECT tenant_id, '{mandate}', 1, 'active', 'Live market', capital_usd,
            planned_loss_usd, stress_limit_usd, daily_loss_usd, daily_model_budget_usd,
            'review', ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
-           policy, policy_digest
+           jsonb_set(policy, '{{allowed_symbols}}', '[\"AAPL\"]'), policy_digest
            FROM desk.mandate_version WHERE mandate_id = '{paper_mandate}' AND revision = 1;
          INSERT INTO desk.mandate_allocation (tenant_id, mandate_id, available_usd)
          VALUES ('{tenant}', '{mandate}', 2050);

@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import { consumeSetupToken } from './shell/setup';
 import { getTheme, initTheme } from './theme/theme';
-import './styles/ennead8.css';
+import './styles/ennead10.css';
 
 async function start() {
   initTheme();

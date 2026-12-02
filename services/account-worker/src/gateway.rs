@@ -199,6 +199,7 @@ mod tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter: Arc::new(Unavailable(GatewayKind::Simulator)),

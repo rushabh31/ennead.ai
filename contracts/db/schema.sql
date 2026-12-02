@@ -2268,3 +2268,69 @@ GRANT SELECT, INSERT, UPDATE ON desk.team_question TO desk_api;
 ALTER TABLE desk.research_job DROP CONSTRAINT IF EXISTS research_job_kind_check;
 ALTER TABLE desk.research_job ADD CONSTRAINT research_job_kind_check
     CHECK (kind IN ('run.start','run.resume','run.watch','run.review','model.check','run.answer'));
+-- @migration 0026_agent_exit.sql
+-- The team in the trade (docs/superpowers/specs/2026-12-01-team-in-trade.md): `requestRunExit`
+-- runs in desk-api and queues the supervisor's own exit order. The protection sizing it shares
+-- with the supervisor reads the account worker's venue comparison, so desk_api may read it.
+-- Read only; the table stays RLS-scoped and written by desk_worker alone.
+GRANT SELECT ON desk.venue_comparison TO desk_api;
+-- @migration 0028_append_only_books.sql
+-- Round 3, R-C 6: the books that must be append-only are, in the database and not only in the code.
+-- 0006 granted INSERT, UPDATE on every table to desk_api and desk_worker and revoked UPDATE only on
+-- some. No code path updates a receipt revision, an execution, an approval or an inbox row (checked
+-- over every UPDATE statement of crates/, services/ and db/; the only UPDATEs of these tables are in
+-- tests, which run as the table owner). A correction is a new row.
+--
+-- desk.dispatch_attempt is written in two steps by the worker (`dispatch::finish_attempt` and the
+-- in-flight recovery): it is inserted `in_flight`, then its outcome is recorded. That is all that
+-- may change, so UPDATE stays only on those columns; its identity (account, intent, command,
+-- attempt, writer epoch, client order id, start time) is immutable.
+REVOKE UPDATE ON desk.receipt_revision, desk.execution, desk.approval, desk.inbox
+    FROM desk_api, desk_worker;
+
+REVOKE UPDATE ON desk.dispatch_attempt FROM desk_api, desk_worker;
+GRANT UPDATE (outcome, native_order_id, native_status, response_digest, completed_at)
+    ON desk.dispatch_attempt TO desk_worker;
+-- @migration 0029_market_quote_confirmation.sql
+-- 0029: per-symbol quote confirmation (R-E 4, round 3).
+--
+-- An unchanged quote inserts nothing (market_observation is append-only, ON CONFLICT DO NOTHING on
+-- the venue timestamp), so a quiet IEX symbol aged into `stale_data` while the poller was healthy.
+-- Each successful poll that returns the newest quote now records when it did so here. Freshness is
+-- still computed when read: the base is max(venue_ts, confirmed_at) of the newest quote only,
+-- never later than the reader's now, so a dead poller still lets the data age into stale.
+CREATE TABLE IF NOT EXISTS desk.market_quote_confirmation (
+    tenant_id uuid NOT NULL,
+    connection_id uuid NOT NULL,
+    symbol text NOT NULL CHECK (symbol ~ '^[A-Z]{1,5}([.][A-Z]{1,2})?$'),
+    venue_ts timestamptz NOT NULL,
+    confirmed_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, connection_id, symbol),
+    FOREIGN KEY (tenant_id, connection_id) REFERENCES desk.broker_connection
+);
+
+ALTER TABLE desk.market_quote_confirmation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.market_quote_confirmation FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.market_quote_confirmation;
+CREATE POLICY tenant_scope ON desk.market_quote_confirmation
+    USING (tenant_id = desk.current_tenant()) WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.market_quote_confirmation FROM PUBLIC;
+REVOKE ALL ON desk.market_quote_confirmation FROM desk_api, desk_worker, desk_research;
+GRANT SELECT ON desk.market_quote_confirmation TO desk_api, desk_worker;
+GRANT INSERT, UPDATE ON desk.market_quote_confirmation TO desk_worker;
+-- @migration 0030_usage_attempt_basis_latency.sql
+-- 0030: bounded life of a pending usage attempt, and the observed latency (R-F F10, F13; round 3).
+--
+-- cost_basis: NULL for an attempt priced from the provider's report or the price table.
+--   'upper_bound'            the billing stayed unknown (a timeout, or a route with no price, on a
+--                            provider with no cost lookup), so the reconciler settled the attempt
+--                            as final at its reserved max_cost. Unknown billing is never zero.
+--   'upper_bound_corrected'  a later real figure replaced that upper bound (once).
+-- observed_latency_ms: the wall time of the provider call as the worker measured it. It was
+--   accepted by settleUsageAttempt and dropped.
+ALTER TABLE desk.usage_attempt
+    ADD COLUMN IF NOT EXISTS cost_basis text
+        CHECK (cost_basis IS NULL OR cost_basis IN ('upper_bound','upper_bound_corrected')),
+    ADD COLUMN IF NOT EXISTS observed_latency_ms bigint
+        CHECK (observed_latency_ms IS NULL OR observed_latency_ms >= 0);

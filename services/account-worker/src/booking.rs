@@ -413,6 +413,7 @@ mod fee_tests {
                 reconcile_interval: Duration::from_secs(30),
                 sim_faults: sim::SimFaults::default(),
                 decision_deadline: Duration::from_secs(345),
+                live_trading: false,
             }),
             clock: Arc::new(domain::time::SystemClock),
             adapter: Arc::new(adapter),
@@ -443,6 +444,7 @@ mod fee_tests {
             correction_id: Some(id.into()),
             symbol: symbol.map(str::to_owned),
             canceled,
+            transaction_time: None,
         }
     }
 

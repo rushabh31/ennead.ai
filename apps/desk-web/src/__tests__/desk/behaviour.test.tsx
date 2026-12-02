@@ -83,18 +83,17 @@ describe('the queue', () => {
     expect(location.hash).toBe('#room');
   });
 
-  test('all clear, in play: "Watch the trade" goes to the Room', async () => {
+  test('nothing needs you, in play: "Watch it live" goes to the Room', async () => {
     const { mock } = await renderDesk('desk', driveWorld.active);
-    expect(text('.clear h2')).toBe('Nothing needs you right now.');
-    expect(text('.clear p')).toMatch(/^KITE is in play with \d+ shares held\. /);
+    expect(text('.clear h2')).toMatch(/^The crew holds \d+ KITE and is managing it\. /);
     location.hash = '';
     await press(mock, $('.clear [data-do=openRun]'));
     expect(location.hash).toBe('#room');
   });
 
-  test('all clear, closed: the net after every cost; "Start a research run" opens the new-run dialog', async () => {
+  test('nothing needs you, closed: the net after every cost; "Start a new run" opens the new-run dialog', async () => {
     const { mock } = await renderDesk('desk', driveWorld.closed);
-    expect(text('.clear p')).toMatch(/^The last trade is closed and reconciled at [+−]\$\d+\.\d\d after every cost\./);
+    await waitFor(() => expect(text('.clear h2')).toMatch(/^The crew closed KITE at [+−]\$\d+\.\d\d after every cost\.$/));
     await press(mock, $('.clear [data-do=newRun]'));
     expect(text('#dialogTitle')).toBe('Start a research run');
   });
@@ -107,7 +106,7 @@ describe('the queue', () => {
     expect(text('.qhead .eyebrow')).toBe('Needs you · 1 of 1');
     $<HTMLButtonElement>('[data-do=pause]').focus();
     await press(mock, $('[data-do=pause]'));
-    await waitFor(() => expect(text('.clear h2')).toBe('Nothing needs you right now.'));
+    await waitFor(() => expect(text('.clear h2')).toBe('No trade was placed on KITE.'));
     expect(await announced()).toBe('All clear. Nothing needs you right now.');
     expect(document.activeElement).toBe($('.clear [data-do=newRun]'));
   });
@@ -125,7 +124,7 @@ describe('more items', () => {
     $<HTMLButtonElement>('[data-do=pause]').focus();
     await press(mock, $('[data-do=pause]'));
     expect(mock.calls.some((c) => c.operation === 'resumeAccount')).toBe(true);
-    await waitFor(() => expect(text('.clear h2')).toBe('Nothing needs you right now.'));
+    await waitFor(() => expect(text('.clear h2')).toBe('No trade was placed on KITE.'));
     expect(text('#toast')).toBe('Entries resumed');
   });
 

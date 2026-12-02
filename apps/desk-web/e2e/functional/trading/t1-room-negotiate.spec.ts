@@ -220,7 +220,8 @@ test.describe('[T1][room-negotiate]', () => {
     expect(posts).toHaveLength(1);
     expect(posts[0]!.body.plan_override).toEqual({ stop_trigger: '49.60', target2: '51.15', terms_digest: p.terms_digest });
     expect.soft(posts[0]!.headers['idempotency-key'], 'Idempotency-Key header').toMatch(new RegExp('approve:' + p.terms_digest + '$'));
-    expect(await said(page)).toContain('Paper order approved. Entry submitted.');
+    // announce() writes the live region 30 ms after the approval's response (src/shell/announce.ts): wait for it
+    await expect.poll(() => said(page)).toContain('Paper order approved. Entry submitted.');
     await expect(page.locator('#tv .tag', { hasText: 'STOP 49.60' })).toBeVisible();
     await expect(page.locator('#tv .tag', { hasText: 'T2 51.15' })).toBeVisible();
     await expect(page.locator('.ladder')).toHaveAttribute('aria-label', /stop at 49\.60/);
@@ -334,7 +335,12 @@ test.describe('[T1][room-negotiate]', () => {
 
   test('[T1][N-19] the Live book, locked: handles and a draft work, the gate Notice shows, Approve is disabled', async ({ page }) => {
     await open(page, 'room');
+    const paperReads = await reads(page);
     await switchBook(page, 'Live');
+    // the paper run's two handles are still on screen while the live room loads: wait for the LIVE run's card and its
+    // own plan options, or the key lands on a handle that is about to be replaced
+    await expect(page.getByRole('button', { name: /^Review live order/ })).toBeVisible();
+    await expect.poll(() => reads(page)).toBeGreaterThan(paperReads);
     await expect(page.locator('#tv .drag')).toHaveCount(2);
     await press(page, '#drag-stop', 'ArrowUp');
     await expect(stop(page)).toHaveAttribute('aria-label', /^Stop at 49\.55\. /);
