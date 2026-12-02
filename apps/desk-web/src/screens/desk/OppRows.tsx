@@ -12,7 +12,8 @@ export const openCandidate = (c: CandidateX): void => openDialog(c.sym + ' · ' 
 /** Score bar geometry: the only place a score is a number (pixels). */
 function bar(score: string | null) {
   const s = score == null ? null : Number(score);
-  const w = s == null ? 0 : (Math.abs(s) / 25) * 100;
+  // Zero sits at 20%: a positive bar may use the 80% to its right, a negative one only the 20% to its left.
+  const w = s == null ? 0 : Math.min((Math.abs(s) / 25) * 100, s >= 0 ? 80 : 20);
   const left = s == null ? 20 : s >= 0 ? 20 : 20 - w;
   return { s, w, left };
 }
@@ -39,7 +40,7 @@ export function OppRows({ list, compact = false, liveSymbols }: { list: readonly
             </div>
             <div className="o-strat">
               <span className="lab">Best strategy</span>
-              {c.strategy + ' v' + c.v}
+              {c.strategy ? c.strategy + ' v' + c.v : '—'}
             </div>
             <div className="o-score">
               <span className="lab">

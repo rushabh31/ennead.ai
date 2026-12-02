@@ -64,8 +64,9 @@ export function detail(s: DeskStatus, time: (iso: string | null) => string | nul
 }
 
 export function StatusCard({ status: s }: { status: DeskStatus }) {
-  const { prefs, mode } = useStore();
-  const tz = prefs?.timezone ?? 'America/New_York';
+  const { mode } = useStore();
+  // Market open/close and the pre-open scan run on the exchange clock, so always show New York time.
+  const tz = 'America/New_York';
   const time = (iso: string | null) => {
     if (!iso) return null;
     const z = zoned(iso, tz);
