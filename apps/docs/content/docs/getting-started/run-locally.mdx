@@ -8,12 +8,14 @@ Pick the level you need. Each level builds on the one before it. Everything runs
 | Level | What you get | Needs |
 |---|---|---|
 | 1. Mock UI | The whole Ennead UI with made-up data, no backend | Node + pnpm |
-| 2. Simulator (Compose) | The real desk: API, worker, research crew, Postgres; trades a built-in simulator | Docker, Rust |
+| 2. Simulator (Compose) | The desk's services (API, worker, research crew, Postgres) on a **demo** workspace: recorded sessions and a built-in simulator | Docker, Rust |
 | 3. Real models | The research crew calls a real model (for example Groq) | Level 2 + a model API key |
-| 4. Alpaca paper | Orders go to your Alpaca **paper** account (fake money): [its own page](/docs/getting-started/paper-trading) | Docker, Rust, Alpaca paper key |
+| 4. Alpaca paper | A **real** workspace: the crew scans the market daily and orders go to your Alpaca **paper** account (fake money): [its own page](/docs/getting-started/paper-trading) | Docker, Rust, Alpaca paper key |
 | 5. Alpaca live | **Real money.** Off by default and gated: [its own page](/docs/getting-started/live-trading) | Level 4 + Alpaca live key |
 
-Alpaca live has never been exercised against the real service. Treat level 5 as an experiment with the smallest limits.
+Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service. Treat level 5 as an experiment with the smallest limits. Nothing here promises a trade or a profit.
+
+**Demo or real.** A database is created as one workspace kind and keeps it. Level 2 makes a **demo** workspace (`DESK_WORKSPACE=demo`): recorded sessions with synthetic symbols, because the simulator has no real data source. Levels 4 and 5 make a **real** workspace on a fresh database: only Alpaca's data and the desk's own records, and the crew finds the symbols. A database made at level 2 stays demo, with a banner, when you add the Alpaca overlays; [move it](/docs/getting-started/paper-trading#moving-an-existing-install-to-a-real-workspace) to a fresh database to get a real desk.
 
 ## Before you start
 
@@ -76,7 +78,7 @@ docker compose -f deploy/compose.yaml ps                         # container sta
 docker compose -f deploy/compose.yaml logs -f api account-worker # follow logs (Ctrl-C to stop)
 ```
 
-The research crew uses an offline fixture model at this level, so runs work without any API key.
+The research crew uses an offline fixture model at this level, so runs work without any API key. Runs replay recorded sessions; nothing here is live market data.
 
 **Stop and start again**
 

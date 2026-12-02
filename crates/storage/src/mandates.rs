@@ -10,7 +10,7 @@ use domain::error::{ApiError, DomainError, ErrorCode};
 use domain::ids::{AccountId, MandateId, TenantId, UserId};
 use domain::money::{fmt2, parse_decimal, Currency};
 use domain::policy::{
-    current_strategies, is_legacy_digest_id, strategy_id_for_label_in, strategy_label_for_id,
+    current_strategies, display_label_for_id, is_legacy_digest_id, strategy_id_for_label_in,
     MandatePolicy,
 };
 use rust_decimal::Decimal;
@@ -104,6 +104,9 @@ pub struct MandateDto {
     pub allocation: Option<AllocationDto>,
     #[serde(default)]
     pub preview: PreviewDto,
+    /// Real desk 5.6: `desk.mandate_discovery.follow_discovery` (false when no row).
+    #[serde(default)]
+    pub follow_discovery: bool,
 }
 
 fn api(code: ErrorCode, message: &str) -> StorageError {
@@ -120,6 +123,9 @@ struct Terms {
     daily_model_budget: Decimal,
     strategy_label: String,
     strategy_id: String,
+    /// Every pinned version, `strategy_id` first: a Save that keeps the pin keeps the whole list
+    /// (the real bootstrap mandate pins every Market version), a label change pins one.
+    strategy_ids: Vec<String>,
     authority: Authority,
 }
 
@@ -146,21 +152,23 @@ impl Terms {
                 .ok_or_else(bad)
         };
         let name = i.name.trim().to_string();
+        let strategy_ids: Vec<String> = match pinned.filter(|p| {
+            p.first()
+                .is_some_and(|id| display_label_for_id(id) == Some(i.strategy.as_str()))
+        }) {
+            Some(p) => p.to_vec(),
+            None => vec![strategy_id_for_label_in(current, &i.strategy)
+                .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?
+                .to_string()],
+        };
         let t = Terms {
             capital: money(&i.capital)?,
             planned_loss: money(&i.planned_loss)?,
             stress_limit: money(&i.stress_limit)?,
             daily_loss: money(&i.daily_loss)?,
             daily_model_budget: money(&i.daily_model_budget)?,
-            strategy_id: match pinned
-                .and_then(|p| p.first())
-                .filter(|id| strategy_label_for_id(id) == Some(i.strategy.as_str()))
-            {
-                Some(id) => id.clone(),
-                None => strategy_id_for_label_in(current, &i.strategy)
-                    .ok_or_else(|| api(ErrorCode::Validation, "Choose a listed strategy."))?
-                    .to_string(),
-            },
+            strategy_ids: strategy_ids.clone(),
+            strategy_id: strategy_ids[0].clone(),
             strategy_label: i.strategy.clone(),
             authority: i
                 .authority
@@ -227,7 +235,10 @@ fn check_policy(p: &MandatePolicy) -> Result<(), StorageError> {
 const SELECT: &str = "SELECT m.mandate_id, m.account_id, m.environment::text AS env, m.active_revision,
         m.paused, v.revision, v.status, v.name, v.capital_usd, v.planned_loss_usd, v.stress_limit_usd,
         v.daily_loss_usd, v.daily_model_budget_usd, v.authority, v.strategy_version_ids, v.policy,
-        v.policy_digest, al.available_usd, al.reserved_usd
+        v.policy_digest, al.available_usd, al.reserved_usd,
+        COALESCE((SELECT d.follow_discovery FROM desk.mandate_discovery d
+                   WHERE d.tenant_id = m.tenant_id AND d.mandate_id = m.mandate_id), false)
+          AS follow_discovery
    FROM desk.mandate m
    JOIN desk.account a USING (tenant_id, account_id, environment)
    JOIN desk.mandate_version v
@@ -280,7 +291,7 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<MandateDto, StorageError> {
         daily_model_budget: money("daily_model_budget_usd")?,
         strategy: ids
             .first()
-            .and_then(|id| strategy_label_for_id(id))
+            .and_then(|id| display_label_for_id(id))
             .unwrap_or_default()
             .to_string(),
         authority: r.try_get::<String, _>("authority")?.parse()?,
@@ -299,6 +310,7 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<MandateDto, StorageError> {
             .map_err(|e| DomainError::Invalid(format!("stored mandate policy: {e}")))?,
         allocation,
         preview: PreviewDto::default(),
+        follow_discovery: r.try_get("follow_discovery")?,
     })
 }
 
@@ -373,7 +385,7 @@ async fn insert_version(
     .bind(terms.daily_loss)
     .bind(terms.daily_model_budget)
     .bind(terms.authority.as_str())
-    .bind(vec![terms.strategy_id.clone()])
+    .bind(&terms.strategy_ids)
     .bind(serde_json::to_value(policy).map_err(|e| DomainError::Invalid(e.to_string()))?)
     .bind(terms.digest(policy))
     .bind(reason)
@@ -945,6 +957,17 @@ mod platform_pin_tests {
         let legacy =
             Terms::parse_in(&i, Some(&["event-continuation@3".to_string()][..]), &AT7).unwrap();
         assert_eq!(legacy.strategy_id, "event-continuation@3");
+        // C3: a Market pin is kept too, with every other pinned version (the real bootstrap
+        // mandate pins all Market versions); a label change pins one.
+        let market = [
+            "event-continuation@6".to_string(),
+            "range-breakout@3".to_string(),
+        ];
+        let kept = Terms::parse_in(&i, Some(&market[..]), &AT7).unwrap();
+        assert_eq!(kept.strategy_id, "event-continuation@6");
+        assert_eq!(kept.strategy_ids, market);
+        let moved = Terms::parse_in(&input("Range breakout"), Some(&market[..]), &AT7).unwrap();
+        assert_eq!(moved.strategy_ids, ["range-breakout@2"]);
     }
 
     #[test]

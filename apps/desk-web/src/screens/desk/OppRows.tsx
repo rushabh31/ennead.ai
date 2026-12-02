@@ -1,5 +1,6 @@
 /** Mock `oppRows(list, compact)`: ranked candidate rows with the score bar. */
 import type { CandidateX } from '../../api/types';
+import { copy } from '../../copy';
 import { openDialog } from '../../shell/dialog';
 import { moneyStr } from '../../ui/format';
 import { Badge, Btn, Pair, Pill } from '../../ui/primitives';
@@ -16,7 +17,13 @@ function bar(score: string | null) {
   return { s, w, left };
 }
 
-export function OppRows({ list, compact = false }: { list: readonly CandidateX[]; compact?: boolean }) {
+const skipText = (code: string): string => copy.deskStatus.skip[code] ?? copy.deskStatus.skipOther(code);
+
+/**
+ * `liveSymbols` (the live book of a real workspace, Opportunities only): the live connection's universe, so each row says
+ * whether it is in it. The app never adds a symbol itself.
+ */
+export function OppRows({ list, compact = false, liveSymbols }: { list: readonly CandidateX[]; compact?: boolean; liveSymbols?: readonly string[] }) {
   return (
     <div className="opps">
       {list.map((c, i) => {
@@ -58,7 +65,9 @@ export function OppRows({ list, compact = false }: { list: readonly CandidateX[]
               <span className="numv">{c.tail == null ? '—' : moneyStr(c.tail)}</span>
             </div>
             <div className="o-valid dim" style={{ fontSize: 12.5 }}>
-              {c.valid_until ?? ''}
+              {/* real desk row 9: a discovery item carries `reason_code`; a run's skipped row does not and stays as it is */}
+              {c.state === 'Skipped' && c.reason_code ? skipText(c.reason_code) : (c.valid_until ?? '')}
+              {liveSymbols ? ' · ' + (liveSymbols.includes(c.sym) ? copy.deskStatus.inLiveSymbols : copy.deskStatus.notInLiveSymbols) : null}
             </div>
             <Pill cl={c.state === 'Eligible' ? 'mint' : ''}>{c.state}</Pill>
             <div className="o-act">

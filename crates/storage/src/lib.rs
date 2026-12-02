@@ -19,6 +19,8 @@ pub mod calibration_monitor; // market calibration G (stub by P0)
 pub mod clock; // B1
 pub mod connections; // D
 pub mod decisions; // B2
+pub mod desk_status; // real desk P0 (C2)
+pub mod discovery; // real desk P0 (C1)
 pub mod dispatch; // B1
 pub mod guards; // BE-GUARDS
 pub mod identity; // D

@@ -193,7 +193,8 @@ export function agents(w: World): Record<string, Handler> {
       return found;
     },
     // market data of a connection: the symbol universe the desk watches, and the feeds' health (simple fixtures)
-    getMarketUniverse: (p) => ({ connection_id: connection(p.connectionId!).connection_id, symbols: [...w.universeOf(p.connectionId!)], feed: w.feedOf(p.connectionId!) }),
+    // every mock symbol is the owner's own, so `pinned` equals `symbols` (the crew's rows exist only on a real desk)
+    getMarketUniverse: (p) => ({ connection_id: connection(p.connectionId!).connection_id, symbols: [...w.universeOf(p.connectionId!)], pinned: [...w.universeOf(p.connectionId!)], feed: w.feedOf(p.connectionId!) }),
     putMarketUniverse: (p, body) => {
       const c = connection(p.connectionId!);
       if (!Array.isArray(body?.symbols)) throw new Failure(422, 'VALIDATION', 'symbols must be a list.', { violations: [{ field: 'symbols', message: 'required' }] });
@@ -210,7 +211,7 @@ export function agents(w: World): Record<string, Handler> {
       if (body.feed) w.feeds[c.connection_id] = body.feed;
       // desk-api (crates/storage market_data.rs): a Broker row, only when the universe changed
       if (before !== JSON.stringify([w.universeOf(c.connection_id), w.feedOf(c.connection_id)])) w.log('Broker', `${c.name} · Market universe saved: ${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, feed ${w.feedOf(c.connection_id)}`);
-      return { connection_id: c.connection_id, symbols, feed: w.feedOf(c.connection_id) };
+      return { connection_id: c.connection_id, symbols, pinned: symbols, feed: w.feedOf(c.connection_id) };
     },
     getMarketFeed: (p) => {
       connection(p.connectionId!);

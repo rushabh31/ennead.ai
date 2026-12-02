@@ -2,6 +2,9 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { copy } from '../../copy';
 import { toast } from '../../shell/toast';
+import { marketConnection, useUniverse } from '../../state/connections';
+import { useLoad } from '../../state/hooks';
+import { useDiscovery } from '../../state/reads';
 import { useStore } from '../../state/store';
 import { moneyStr, smoney } from '../../ui/format';
 import { Btn, Field, Icon, Input, Notice, Pill, Select } from '../../ui/primitives';
@@ -156,6 +159,24 @@ function UnlockForm({ close, reload, locked }: { close: () => void; reload: () =
   );
 }
 
+/**
+ * Real desk: the crew's shortlist rules of the live connection, read-only, next to the live limits (they are live
+ * terms too: changing them re-locks live access). "Pinned" counts the owner's "Always include" symbols.
+ */
+function LiveShortlist() {
+  const store = useStore();
+  useLoad(['liveConnections']);
+  const id = marketConnection(store.liveConnections, 'live')?.connection_id;
+  const policy = useDiscovery(id).data?.policy;
+  const pinned = useUniverse(id).data?.pinned;
+  if (!policy || !pinned) return null;
+  return (
+    <p className="muted" style={{ fontSize: 13 }}>
+      {copy.deskStatus.liveShortlist(policy.enabled, pinned.length, policy.excludes.length)}
+    </p>
+  );
+}
+
 export function Stepper({ access, reload, locked = false }: { access: LiveAccess; reload: () => void; locked?: boolean }) {
   const [editing, setEditing] = useState<number | null>(null);
   const s = stepsOf(access);
@@ -164,13 +185,16 @@ export function Stepper({ access, reload, locked = false }: { access: LiveAccess
   const cur = editing != null ? editing : first;
   const close = () => setEditing(null);
   const key = access.revision;
+  const real = useStore().summary?.workspace_kind === 'real';
 
   const body: (() => ReactNode)[] = [
     () => <BrokerForm key={key} access={access} close={close} reload={reload} />,
     () =>
       st[1] ? null : (
         <p className="muted" style={{ fontSize: 13 }}>
-          Switch to Paper, approve the KITE proposal in the Agent Room and let it close.
+          {real
+            ? 'Switch to Paper, approve a proposal in the Agent Room and let it close.'
+            : 'Switch to Paper, approve the KITE proposal in the Agent Room and let it close.'}
         </p>
       ),
     () => <LimitsForm key={key} access={access} close={close} reload={reload} />,
@@ -236,6 +260,7 @@ export function Stepper({ access, reload, locked = false }: { access: LiveAccess
                 ) : null}
               </div>
               <p>{m[1]}</p>
+              {i === 2 && real ? <LiveShortlist /> : null}
               {isCur ? <div style={{ marginTop: 14 }}>{body[i]!()}</div> : null}
             </div>
           </section>

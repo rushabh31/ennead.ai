@@ -182,6 +182,28 @@ pub async fn journal_at(
     })
 }
 
+/// One run's [`journal_at`] item, or None when the run never reached an order.
+pub(crate) async fn journal_run_at(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    run: RunId,
+    now: DateTime<Utc>,
+) -> Result<Option<JournalRunReadDto>, StorageError> {
+    let Some(run) = orders::journal_runs(tx, account, Some(run)).await?.pop() else {
+        return Ok(None);
+    };
+    let (avg_entry_price, mark_price, market_pnl) = match marked(tx, run.run_id, now).await? {
+        Some(m) => marks(&m),
+        None => (None, None, None),
+    };
+    Ok(Some(JournalRunReadDto {
+        run,
+        avg_entry_price,
+        mark_price,
+        market_pnl,
+    }))
+}
+
 /// [`orders::preview_flatten`] with the estimated price of its sells.
 pub async fn preview_flatten(
     pool: &PgPool,

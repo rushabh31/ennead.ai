@@ -392,6 +392,35 @@ paths:
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MarketNews' } } } }
 
+  /internal/v1/discovery/proposals:
+    post:
+      operationId: postDiscoveryProposals
+      x-owner: platform
+      summary: The scout's optional symbol proposals for the connection's next discovery scan (real desk 5.2, 7.2).
+      description: |
+        Stores one row per symbol for the current session date; duplicates are ignored. At most 10 symbols per
+        call and per session date (more is a 422 that stores nothing). 422 on a symbol that is not an upper-case
+        venue symbol, and 422 for a live connection: proposals feed paper discovery only. A proposal only adds
+        input to the deterministic filter; it cannot skip the filter, the calibration, the ranking or any gate.
+        The 204 returns nothing about the list or its effect on a trade.
+      parameters:
+        - { $ref: '#/components/parameters/Tenant' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [connection_id, symbols, reason_code]
+              properties:
+                connection_id: { type: string, format: uuid }
+                symbols: { type: array, minItems: 1, maxItems: 10, items: { type: string, pattern: '^[A-Z]{1,5}([.][A-Z]{1,2})?$' } }
+                reason_code: { type: string, enum: [news, sector, earnings, other] }
+      responses:
+        '204': { description: Stored (or already present). }
+        '422': { description: 'A symbol that is not a venue symbol, or more than 10 for the session date.', content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
   /internal/v1/heartbeat:
     post:
       operationId: researchHeartbeat

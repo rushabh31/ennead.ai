@@ -123,4 +123,181 @@ export const copy = {
     newRun: 'New research run',
     newRunTitle: 'Start research run',
   },
+  /**
+   * Real desk (docs/superpowers/specs/2026-12-02-real-desk-design.md 6.1, 6.2): every sentence the Desk status card,
+   * banners, candidate list, forms and empty states show for `GET /v1/accounts/{id}/desk-status` and the discovery
+   * scan. Functions of server codes and counts only: the browser computes nothing. Times arrive formatted by the caller
+   * from server timestamps. Never "profit", "winning" or a guarantee.
+   */
+  deskStatus: {
+    // row 1: market pill
+    marketOpen: 'Market open',
+    marketClosed: (opens: string | null) => (opens ? `Market closed · opens ${opens}` : 'Market closed'),
+    // row 3: the stage sentence (h2) and its detail (p.muted)
+    stage: {
+      SETUP_NEEDED: 'Finish setup so the crew can read market data',
+      FEED_DOWN: 'Market data is not arriving',
+      MARKET_CLOSED: 'The market is closed',
+      SCAN_PENDING: 'The crew has not scanned today yet',
+      /** `total` of the scan in progress; before the filter (gathering sources) there is no count yet */
+      SCANNING: (total: number | null) => (total ? `Scanning ${total} stocks` : 'Gathering stocks to scan'),
+      CALIBRATING: (done: number, total: number) => `Calibrating ${done} of ${total}`,
+      NO_EDGE: (calibrated: number) => `No trade today: none of ${calibrated} showed an edge`,
+      /** NO_EDGE with NO_FOLLOWING_MANDATE: pairs showed an edge, but nothing trades the shortlist */
+      NO_EDGE_UNFOLLOWED: (withEdge: number) => `${withEdge} showed an edge but no mandate follows the shortlist`,
+      WATCHING: (symbols: string[]) => `Watching ${joinSymbols(symbols)} for an entry`,
+      RESEARCHING: (symbol: string) => `The crew is researching ${symbol}`,
+      PROPOSAL_READY: (symbol: string) => `A proposal for ${symbol} is waiting for you`,
+      ORDER_SENT: (symbol: string) => `The entry order for ${symbol} is sent`,
+      IN_POSITION: (symbol: string) => `In position in ${symbol}, the stop is resting`,
+      CLOSED: (symbol: string) => `The ${symbol} trade is closed; the receipt is ready`,
+      PAUSED: 'New entries are paused',
+      LIMIT_REACHED: 'A loss limit is reached; new entries wait for the reset',
+    },
+    /** WATCHING with nothing to watch (discovery off, no symbols of its own) */
+    nothingWatched: "Nothing to watch yet: turn on the crew's shortlist or add a stock under Always include",
+    /** the scan summary sentence once a scan finished */
+    scanned: (considered: number, calibrated: number, withEdge: number) =>
+      `Scanned ${considered}, calibrated ${calibrated}, ${withEdge} showed an edge`,
+    detail: {
+      SETUP_NEEDED: 'Connect Alpaca with a data key in Broker connections. Nothing trades until market data arrives.',
+      FEED_DOWN: 'New entries wait until fresh quotes arrive. Open positions keep their stops.',
+      MARKET_CLOSED: (opens: string | null) =>
+        opens ? `The crew scans before the next open at ${opens}.` : 'The crew scans before the next open.',
+      SCAN_PENDING: (at: string | null) =>
+        at ? `The next scan runs at ${at}.` : 'The first scan runs before the next open.',
+      SCANNING: 'The crew is gathering prices, volume and spreads, then filters by your rules.',
+      CALIBRATING: 'Each candidate is tested on its own history, after costs. This can take a while.',
+      NO_EDGE: 'That is the calibration bar doing its job. The crew scans again before the next open.',
+      WATCHING: 'The crew waits for a signal on the next bars. Figures are expected, after costs, from history.',
+      MANUAL_START: 'The crew found candidates; start a run from the list.',
+      RESEARCHING: 'The crew is reading the market and the news before it proposes anything.',
+      PROPOSAL_READY: 'Nothing is sent until you approve it.',
+      ORDER_SENT: 'The stop is placed as soon as the entry fills.',
+      IN_POSITION: 'The crew manages the stop, the trail, the targets and the time stop.',
+      CLOSED: 'Figures on the receipt are realized.',
+      PAUSED: 'Open positions keep their stops and exits.',
+      LIMIT_REACHED: 'Open positions keep their stops and exits.',
+    },
+    /** `stage_reason` codes */
+    reason: {
+      NO_DATA_CONNECTION: 'No Alpaca connection with a data key is set up.',
+      INGEST_OFF: 'Market data ingest is off on this install.',
+      NO_FOLLOWING_MANDATE: "No mandate trades the crew's shortlist. Turn it on in Mandates.",
+      DAILY_LOSS_LATCHED: 'The daily loss limit is reached.',
+      DRAWDOWN_LATCHED: 'Paused: the drawdown limit was reached.',
+      COOLDOWN_ACTIVE: 'Cooling down after a loss before the next entry.',
+      ACCOUNT_PAUSED: 'The account is paused.',
+      LIVE_DISABLED: 'Live trading is off at the operator.',
+      EXITS_ONLY: 'Live trading is off at the operator; only stops and exits route.',
+      NO_MODEL_SUPPORT: 'No candidate has calibrated support today.',
+      MANUAL_START: 'The crew found candidates; start a run from the list.',
+      DEMO_WORKSPACE: 'This desk holds the demo workspace.',
+      NO_SYMBOLS_YET: 'No stocks are listed yet; the crew adds them with its first scan.',
+      LIVE_LOCKED: 'Live access is locked. Nothing new trades live until you type GO LIVE again.',
+      LIVE_REVIEW: 'Live access is set to review every proposal: you approve each live entry.',
+      NEEDS_APPROVAL: 'No watched stock has a calibration a person approved for live yet.',
+      STILL_WATCHING: 'The crew is still watching the shortlist for another entry today.',
+    } as Record<string, string>,
+    // row 4: pipeline steps (.asteps)
+    steps: ['Scan', 'Calibrate', 'Watch', 'Enter', 'Manage', 'Exit', 'Receipt'],
+    /** `lifecycle.step` -> index in `steps` */
+    stepIndex: { research: 3, decide: 3, enter: 3, manage: 4, exit: 5, receipt: 6 } as Record<string, number>,
+    /** `stage` -> index in `steps` when no run is in flight */
+    stageStep: {
+      SETUP_NEEDED: 0,
+      FEED_DOWN: 0,
+      MARKET_CLOSED: 0,
+      SCAN_PENDING: 0,
+      SCANNING: 0,
+      CALIBRATING: 1,
+      NO_EDGE: 1,
+      WATCHING: 2,
+      RESEARCHING: 3,
+      PROPOSAL_READY: 3,
+      ORDER_SENT: 3,
+      IN_POSITION: 4,
+      CLOSED: 6,
+      PAUSED: 0,
+      LIMIT_REACHED: 0,
+    } as Record<string, number>,
+    // row 5: today's scan in four numbers
+    scanEyebrow: "Today's scan · the crew chose these, you set the rules",
+    quad: { considered: 'Scanned', passedFilter: 'Passed filters', calibrated: 'Calibrated', withEdge: 'Showed an edge' },
+    // row 6: what to do next
+    seeCandidates: 'See the candidates',
+    editLimits: 'Edit limits',
+    openBrokers: 'Open Broker connections',
+    // row 7: banners (abnormal states only)
+    feedDown: 'Market data is not arriving. New entries wait; open positions keep their stops.',
+    feedStale: (age: number) => `Market data is ${age} s old. New entries wait for fresh quotes.`,
+    screenerUnavailable: "Alpaca's most-active list is unavailable. The crew scanned the base list and your pins.",
+    scanFailed: (error: string | null) =>
+      error ? `Today's scan failed: ${error} It is tried again in five minutes.` : "Today's scan failed. It is tried again in five minutes.",
+    // row 9: candidate states, skip reasons and filter tabs
+    tabs: { all: 'All', eligible: 'Eligible', skipped: 'Skipped' },
+    state: { eligible: 'Eligible', skipped: 'Skipped' },
+    skip: {
+      EXCLUDED_BY_OWNER: 'You excluded it',
+      NOT_TRADABLE: 'Not tradable at the broker',
+      NO_DATA: 'No price or volume data',
+      PRICE_BELOW_MIN: 'Price below your minimum',
+      ILLIQUID: 'Too little volume',
+      SPREAD_WIDE: 'Spread too wide',
+      OVER_CAP: 'Over the watchlist cap',
+      NEW_SYMBOL_CAP: 'History is loaded on a later day',
+      NOT_CALIBRATED: 'Not calibrated yet',
+      selection_failed: 'Did not pass selection on its history',
+      LOWER_BOUND_NOT_POSITIVE: 'Expected edge after costs not above zero',
+      NO_POSITIVE_SCORE: 'Supported, but its score after costs and risk is not above zero',
+      NO_MODEL_SUPPORT: 'Its history does not support the model',
+      too_few_trades: 'Too few trades on its history',
+      too_few_sessions: 'Trades on too few sessions of its history',
+      thin_data: 'Too many missing bars in its history',
+      short_span: 'Its trades are bunched in a short span',
+      stale: 'No recent trades on its history',
+      price_out_of_range: 'Price outside the range one position can hold',
+      no_exit_policy: 'No exit resolved on its history',
+      LIVE_LOCKED: 'Live access is locked',
+      NEEDS_APPROVAL: 'Needs a person to approve its calibration for live',
+      suspended: 'Suspended: results diverged from the calibration',
+    } as Record<string, string>,
+    skipOther: (code: string) => `Skipped (${code})`,
+    expectedLabel: 'expected, after costs, from history',
+    realizedLabel: 'realized',
+    inLiveSymbols: 'in your live symbols',
+    notInLiveSymbols: 'not in your live symbols',
+    // row 11, 13: empty states
+    oppsEmpty: 'The crew has not scanned yet. The first scan runs before the next open.',
+    roomEmpty: 'No run yet. The crew starts one when a watched stock gives a signal.',
+    // row 14: new run on a real workspace
+    recordedUnavailable: 'This workspace trades real market data only. Recorded sessions are not available.',
+    /** New run dialog on a real workspace whose market universe is still empty */
+    newRunNoSymbols: 'No stocks to trade yet: the crew scans before the open, or add one under Always include.',
+    // row 15: Broker connections, Alpaca form
+    pinsLabel: 'Always include (optional)',
+    excludesLabel: 'Never trade',
+    discoverySwitch: 'Let the crew find candidates',
+    /** Live access, the live limits step: the live connection's shortlist rules, read-only */
+    liveShortlist: (on: boolean, pinned: number, excluded: number) =>
+      `Crew shortlist: ${on ? 'on' : 'off'}, ${pinned} pinned, ${excluded} excluded`,
+    /** Alpaca form on a live connection, and the follow switch of a live mandate: saving re-locks live access */
+    relockWarning: 'Saving this changes your live terms and locks live access until you type GO LIVE again.',
+    // row 16: Mandates form
+    followSwitch: "Trade the crew's shortlist",
+    // row 17: live first-use path (advice, never enforced)
+    liveFirstUse: (traded: number, recommended: number) =>
+      `Recommended: supervise the first ${recommended} live sessions in review mode. ${traded} of ${recommended} so far. This is advice, not a lock.`,
+    // row 18: Performance header on a real book
+    performanceSub: 'Closed trades · attributed economics in USD',
+    // row 19: demo workspace on a paper-broker or live install
+    demoOnRealInstall:
+      'This desk still shows the demo workspace (recorded session, synthetic prices). See the guide to move to real data.',
+  },
 };
+
+/** "AAPL", "AAPL and MSFT", "AAPL, MSFT and NVDA" */
+function joinSymbols(symbols: string[]): string {
+  if (symbols.length <= 1) return symbols[0] ?? '';
+  return `${symbols.slice(0, -1).join(', ')} and ${symbols[symbols.length - 1]}`;
+}

@@ -1,11 +1,11 @@
 ---
 title: Run with Alpaca live trading (real money)
-description: Copy each block in order. Live trading sends real-money orders to your Alpaca live account, behind every safety gate, with you approving each trade.
+description: Copy each block in order. Live trading sends real-money orders to your Alpaca live account, behind every safety gate. Start with you approving each trade.
 ---
 
 <Callout type="error" title="Real money, never exercised against the real service">
 
-Alpaca live has never been exercised against the real service by this project. Treat your first sessions as tests: the smallest limits you can set, one position at a time, and you watching the whole time. Only a person can unlock live; the research crew and agents never can.
+Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service by this project. Treat your first sessions as tests: the smallest limits you can set, one position at a time, and you watching the whole time. Only a person can unlock live; the research crew and agents never can. Nothing here promises a profit.
 
 </Callout>
 
@@ -78,9 +78,11 @@ Open `http://127.0.0.1:8080`, sign in, and go to **Administration → Live acces
 3. **Limits**: start tiny. For example Live allocation `500.00`, Planned loss per trade `5.00`, Gap stress limit `15.00`, Daily loss ceiling `20.00`. Save.
 4. **What the crew may do**: **Review every proposal** (you approve every trade). Authority expires: **At the end of this session**. Save.
 
-## 7. Choose the stocks for live Market runs
+## 7. The stocks for live Market runs
 
-The broker step created the live connection. Set its stocks now, before GO LIVE: changing them later locks live access again. Use stocks your calibrations cover.
+The live worker runs the same daily scan as paper and shows its ranked list on the live book, each candidate marked "in your live symbols" or not. The crew adds a symbol to the live list by itself, without locking live access again, only when a person approved a calibration for that symbol (and an approved strategy version) and the live limits are unchanged. Any other change to the live list, and any change to the live connection's scan rules (pins, excludes, filters), locks live access again until you type GO LIVE once more.
+
+So you need not type symbols. If you want specific stocks in the live list from the start, set them now, before GO LIVE (a later change re-locks):
 
 ```bash
 TOKEN=$(docker compose -f deploy/compose.yaml exec -T api deskctl session-token)
@@ -101,7 +103,7 @@ Back in **Live access**, step 5: type **GO LIVE** and confirm. The desk reads yo
 
 ## 10. Trade, and watch
 
-Start a Market run on the live mandate from the **Desk** and approve its proposal in the **Agent Room** when it is ready. Keep a terminal open:
+With **Review every proposal**, the crew's scan proposes live trades on watched pairs (at most one per mandate, symbol and day) and you approve each one in the **Agent Room**; you can also start a Market run yourself from the **Desk**. Keep a terminal open:
 
 ```bash
 cargo run -q -p deskctl --locked -- worker-health
@@ -123,6 +125,21 @@ docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live
 
 To turn live off for good, delete the `DESK_LIVE_TRADING=enabled` line from `deploy/.env` and run block 4 again. A worker that still holds a live position keeps routing its stops and exits (exits-only mode).
 
-## Not available yet
+## Autonomous live
 
-The crew starting live runs on its own (autonomous live) is switched off and not signed off. It needs supervised live sessions first, then the owner's decision. See [docs/runbooks/live.md](https://github.com/rushabh31/ennead.ai/blob/main/docs/runbooks/live.md) for the full checklist and failure handling.
+The owner decided on 2026-12-02 that the crew's scan may start live runs by itself. `compose.live.yaml` sets `DESK_MARKET_SCAN_LIVE=paper+live` by default. The scan only starts a run; a live entry is still sent only when every gate holds, each checked again before the order goes out, and anything missing or unreadable refuses:
+
+- `DESK_LIVE_TRADING=enabled` on the API and the live worker;
+- the five live-access steps done and unlocked with GO LIVE;
+- live authority unexpired, unrevoked and set to **Automatic execution** (with **Review every proposal** the crew only proposes);
+- the account's active connection is Alpaca live;
+- a strategy version a person approved, and a calibration a person approved for that symbol and strategy;
+- the mandate and account limits, the daily loss ceiling and the quote checks.
+
+**Recommended first:** three supervised live sessions with **Review every proposal**, you watching each one, before you set **Automatic execution**. The app counts them; it is advice, not a lock.
+
+**When it trades:** a live calibration approval lasts 7 days, so unattended live trading pauses until a person approves the next calibration. Most days the scan finds no pair with an edge and the Desk says no trade; that is the bar working.
+
+**Turn the live scan off** (a person then starts each live run): add `DESK_MARKET_SCAN_LIVE=paper` to `deploy/.env` and run block 4 again. Revoking live access (above) stops entries at once. The **hard stop** is stopping the live worker; open positions then rely on their stops resting at Alpaca.
+
+See [docs/runbooks/live.md](https://github.com/rushabh31/ennead.ai/blob/main/docs/runbooks/live.md) for the full checklist and failure handling.

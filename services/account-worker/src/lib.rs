@@ -3,6 +3,7 @@
 mod booking;
 pub mod calibrate; // market calibration D (stub by P0)
 pub mod calibration_monitor; // market calibration G (stub by P0)
+pub mod discovery; // real desk P0 (D)
 mod dispatch;
 pub mod driver;
 mod feed;
@@ -1177,7 +1178,10 @@ async fn reconcile_if_due(
 ) -> anyhow::Result<()> {
     // LS2-3: the first sweep on a fresh lease runs at once (an account never swept is due now),
     // not one interval after it.
-    let due = schedule.reconciled.entry(account).or_insert_with(Instant::now);
+    let due = schedule
+        .reconciled
+        .entry(account)
+        .or_insert_with(Instant::now);
     if Instant::now() >= *due {
         *due = Instant::now() + ctx.cfg.reconcile_interval;
         abandon_stale_attempts(ctx, tenant, account).await;
@@ -1591,6 +1595,8 @@ struct IngestSetup {
     data: BTreeMap<&'static str, Arc<dyn market::MarketDataSource>>,
     /// The quote condition codes of each feed's data client (R-E 9).
     conditions: BTreeMap<&'static str, ingest::QuoteConditionSource>,
+    /// The discovery sources of each feed's data client (real desk 5.1).
+    discovery: BTreeMap<&'static str, discovery::DiscoverySources>,
     news: Arc<dyn market::NewsSource>,
     clock: Arc<dyn domain::time::Clock>,
     tenant: TenantId,
@@ -1617,20 +1623,44 @@ impl IngestSetup {
         self.conditions.get(feed).cloned().unwrap_or_default()
     }
 
+    /// The discovery sources of the client [`Self::source`] returns for `feed` (real desk 5.1).
+    fn discovery(&self, feed: &str) -> discovery::DiscoverySources {
+        let feed = if self.data.contains_key(feed) {
+            feed
+        } else {
+            "iex"
+        };
+        self.discovery.get(feed).cloned().unwrap_or_default()
+    }
+
     /// The account's market connections now, each with its feed.
     async fn connections(
         &self,
         pool: &sqlx::PgPool,
     ) -> anyhow::Result<Vec<(domain::ids::ConnectionId, String)>> {
-        let mut tx = storage::tx::scoped_read(pool, self.tenant).await?;
-        let mut out = Vec::new();
-        for c in storage::market_data::ingest_connections(&mut tx, self.account, self.env).await? {
-            let feed = storage::market_data::universe_feed(&mut tx, c).await?;
-            out.push((c, feed));
-        }
-        tx.commit().await?;
-        Ok(out)
+        market_connections(pool, self.tenant, self.account, self.env).await
     }
+}
+
+/// The connections the worker ingests for, each with its feed: those with a universe and, while
+/// `DESK_DISCOVERY` is on, those whose discovery policy is on even with an empty universe (a fresh
+/// real install: the loop's calendar poll makes the first scan due).
+pub async fn market_connections(
+    pool: &sqlx::PgPool,
+    tenant: domain::ids::TenantId,
+    account: domain::ids::AccountId,
+    env: Environment,
+) -> anyhow::Result<Vec<(domain::ids::ConnectionId, String)>> {
+    let with_discovery = discovery::DiscoveryMode::from_env() == discovery::DiscoveryMode::On;
+    let mut tx = storage::tx::scoped_read(pool, tenant).await?;
+    let mut out = Vec::new();
+    for c in storage::market_data::market_connections(&mut tx, account, env, with_discovery).await?
+    {
+        let feed = storage::market_data::universe_feed(&mut tx, c).await?;
+        out.push((c, feed));
+    }
+    tx.commit().await?;
+    Ok(out)
 }
 
 /// `live_data`: live market data may be read: the operator flag, or (user decision D3) an
@@ -1653,6 +1683,7 @@ async fn market_ingest_setup(
     let clock: Arc<dyn domain::time::Clock> = Arc::new(SystemClock);
     let mut data: BTreeMap<&'static str, Arc<dyn market::MarketDataSource>> = BTreeMap::new();
     let mut conditions = BTreeMap::new();
+    let mut discovery = BTreeMap::new();
     for feed in [DataFeed::Iex, DataFeed::Sip] {
         let mut c = cfg.clone();
         c.feed = feed;
@@ -1660,6 +1691,10 @@ async fn market_ingest_setup(
         conditions.insert(
             feed.as_str(),
             ingest::QuoteConditionSource::alpaca(client.clone()),
+        );
+        discovery.insert(
+            feed.as_str(),
+            discovery::DiscoverySources::alpaca(client.clone()),
         );
         data.insert(feed.as_str(), client);
     }
@@ -1676,6 +1711,7 @@ async fn market_ingest_setup(
         plan,
         data,
         conditions,
+        discovery,
         news,
         clock,
         tenant,
@@ -1739,6 +1775,7 @@ fn refresh_ingest(
         let mut icfg = ingest::IngestConfig::new(setup.tenant, connection);
         icfg.poll_every = setup.plan.poll_every;
         icfg.quote_conditions = setup.quote_conditions(&feed);
+        icfg.discovery = setup.discovery(&feed);
         let (pool, data, news, clock) = (
             pool.clone(),
             setup.source(&feed),
@@ -4124,7 +4161,8 @@ mod tests {
         .execute(&owner)
         .await
         .unwrap();
-        let fenced = guards::ensure_runway(&ctx, tenant, account, Environment::Live, epoch, true).await;
+        let fenced =
+            guards::ensure_runway(&ctx, tenant, account, Environment::Live, epoch, true).await;
         assert!(fenced.as_ref().err().is_some_and(is_fenced), "{fenced:?}");
     }
 

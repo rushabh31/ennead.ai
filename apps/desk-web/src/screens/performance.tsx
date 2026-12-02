@@ -1,17 +1,20 @@
 /** Reference `performance()` (mock line 750): four KPI tiles, the equity chart and the contribution table. */
+import { copy } from '../copy';
 import { moneyStr, smoney } from '../ui/format';
 import { Card, Empty, Head, Kpi, Notice, Table } from '../ui/primitives';
 import { m, sign, useBookData } from './book/data';
 import { EquityChart } from './desk/EquityChart';
 
 export default function PerformanceScreen() {
-  const { performance: p, errors, env } = useBookData(['performance', 'summary']);
+  const { performance: p, errors, env, summary } = useBookData(['performance', 'summary']);
+  // real desk row 18: a real paper book trades real quotes, neither fixture sessions nor simulated
+  const real = summary?.workspace_kind === 'real';
   return (
     <>
       <Head
         title={<em>Performance</em>}
         // R-H 13: live trades are real broker trades, neither fixture sessions nor simulated
-        sub={(env === 'paper' ? 'Closed fixture trades' : 'Closed trades') + ' · attributed economics in USD' + (env === 'paper' ? ' · simulated results' : '')}
+        sub={real ? copy.deskStatus.performanceSub : (env === 'paper' ? 'Closed fixture trades' : 'Closed trades') + ' · attributed economics in USD' + (env === 'paper' ? ' · simulated results' : '')}
       />
       {!p ? (
         errors.performance ? <Notice>{errors.performance}</Notice> : <Empty>Loading…</Empty>

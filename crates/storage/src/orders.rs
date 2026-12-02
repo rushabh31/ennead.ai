@@ -309,8 +309,13 @@ async fn account_row(
 }
 
 /// Runs with an active or closed order lifecycle, newest first.
-pub async fn journal(tx: &mut Tx<'_>, account: AccountId) -> Result<OrderJournalDto, StorageError> {
-    let (_, state) = account_row(tx, account, false).await?;
+/// The journal items of the account's runs that reached an order (`only`: that one run), newest
+/// first.
+pub(crate) async fn journal_runs(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    only: Option<RunId>,
+) -> Result<Vec<JournalRunDto>, StorageError> {
     let runs: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT r.run_id, r.display_id, r.status,
                 (SELECT d.proposal->>'symbol' FROM desk.decision d
@@ -319,9 +324,11 @@ pub async fn journal(tx: &mut Tx<'_>, account: AccountId) -> Result<OrderJournal
            FROM desk.workflow_run r
           WHERE r.tenant_id = desk.current_tenant() AND r.account_id = $1
             AND r.status IN ('Accepted','Partial fill','Open','Exiting','Closed')
+            AND ($2::uuid IS NULL OR r.run_id = $2)
           ORDER BY r.created_at DESC, length(r.display_id) DESC, r.display_id DESC",
     )
     .bind(account.as_uuid())
+    .bind(only.map(|r| r.as_uuid()))
     .fetch_all(&mut **tx)
     .await?;
     let mut items = Vec::with_capacity(runs.len());
@@ -336,6 +343,12 @@ pub async fn journal(tx: &mut Tx<'_>, account: AccountId) -> Result<OrderJournal
         .await?;
         items.push(item);
     }
+    Ok(items)
+}
+
+pub async fn journal(tx: &mut Tx<'_>, account: AccountId) -> Result<OrderJournalDto, StorageError> {
+    let (_, state) = account_row(tx, account, false).await?;
+    let items = journal_runs(tx, account, None).await?;
     let broker_read_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT MAX(c.updated_at) FROM desk.broker_cursor c
            JOIN desk.broker_connection b USING (tenant_id, connection_id)

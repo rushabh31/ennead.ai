@@ -1,5 +1,6 @@
 //! Owner: task G; BE-ROOM (clock_now, equity dates/changes/anchor, per-strategy costs). Read projections over the ledger: account KPIs, equity series, performance and
 //! the receipt archive.
+use crate::discovery::WorkspaceKind;
 use crate::ledger::ledger_cash;
 use crate::settlement::session;
 use crate::tx::Tx;
@@ -9,9 +10,10 @@ use chrono::{DateTime, Days, NaiveDate, Utc};
 use domain::enums::{Environment, RunStatus};
 use domain::error::{ApiError, ErrorCode};
 use domain::fixture::SessionFixture;
-use domain::ids::{AccountId, RunId, TradeId};
+use domain::ids::{AccountId, ConnectionId, RunId, TradeId};
 use domain::money::{fmt2, serde_money2, Currency};
 use domain::time::bar_time;
+use market::session::SessionState;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +79,9 @@ pub struct AccountSummaryDto {
     /// none, so fixture books are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_valuation: Option<MarketValuationDto>,
+    /// Real desk 3.2. Always present in responses; optional for older documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_kind: Option<WorkspaceKind>,
 }
 
 /// Open lots of Market runs and how `equity` values them: at the newest fresh market mark
@@ -427,10 +432,12 @@ type NewestRunRow = (Option<String>, Option<String>, Option<DateTime<Utc>>);
 
 /// `(label, date)` of the session of the account's newest run; the default fixture session before
 /// any run. A Market run (no fixture) names its real regular session, dated by its clock's
-/// session start (the venue open).
+/// session start (the venue open). A real workspace (real desk 3.2) without a Market run names the
+/// venue calendar's session at `now`, or "Market closed" without one: never a fixture session.
 async fn current_session(
     tx: &mut Tx<'_>,
     account: AccountId,
+    now: DateTime<Utc>,
 ) -> Result<(String, NaiveDate), StorageError> {
     let newest: Option<NewestRunRow> = sqlx::query_as(
         "SELECT r.fixture, CASE WHEN r.run_source = 'market' THEN r.market_symbol END,
@@ -445,6 +452,20 @@ async fn current_session(
     .await?;
     if let Some((None, Some(symbol), Some(open))) = &newest {
         return Ok((market_session_label(symbol, *open), open.date_naive()));
+    }
+    if crate::discovery::workspace_kind(tx).await? == WorkspaceKind::Real {
+        return Ok(match calendar_state(tx, account, now).await? {
+            SessionState::Open { session }
+            | SessionState::PreOpen { session }
+            | SessionState::AfterClose { session } => (
+                format!(
+                    "{} · Market session",
+                    session.open_at.format("%A, %B %-d, %Y")
+                ),
+                session.date,
+            ),
+            SessionState::NoSession => ("Market closed".into(), now.date_naive()),
+        });
     }
     let fixture = newest.and_then(|(f, ..)| f);
     let fx: &SessionFixture = session(fixture.as_deref().unwrap_or(DEFAULT_FIXTURE))?;
@@ -473,9 +494,44 @@ pub(crate) async fn market_session_of(
             market::session::SessionState::Open { .. } => MarketSession::Regular,
             _ => MarketSession::Closed,
         },
+        None if crate::discovery::workspace_kind(tx).await? == WorkspaceKind::Real => {
+            match calendar_state(tx, account, now).await? {
+                SessionState::Open { .. } => MarketSession::Regular,
+                _ => MarketSession::Closed,
+            }
+        }
         None if paper => MarketSession::Synthetic,
         None => MarketSession::Closed,
     })
+}
+
+/// The account's venue calendar at `now`, from the connection that ingested it most recently;
+/// `NoSession` when none has.
+async fn calendar_state(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    now: DateTime<Utc>,
+) -> Result<SessionState, StorageError> {
+    let connection: Option<Uuid> = sqlx::query_scalar(
+        "SELECT s.connection_id FROM desk.market_session s
+           JOIN desk.broker_connection c USING (tenant_id, connection_id)
+          WHERE s.tenant_id = desk.current_tenant() AND c.account_id = $1
+          ORDER BY s.fetched_at DESC LIMIT 1",
+    )
+    .bind(account.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(connection) = connection else {
+        return Ok(SessionState::NoSession);
+    };
+    let sessions = crate::market_data::sessions_between(
+        tx,
+        ConnectionId::from_uuid(connection),
+        (now - chrono::Duration::days(2)).date_naive(),
+        (now + chrono::Duration::days(2)).date_naive(),
+    )
+    .await?;
+    Ok(market::session::session_state(&sessions, now))
 }
 
 /// "Tuesday, December 1, 2026 · Market session · AAPL": a real regular session (the fixture
@@ -567,7 +623,7 @@ pub async fn account_summary_at(
         open_shares,
         active_mandates: active,
         configured_mandates: configured,
-        session_label: current_session(tx, account).await?.0,
+        session_label: current_session(tx, account, now).await?.0,
         market_session: market_session_of(tx, account, synthetic, now).await?,
         data_age_ms: data_age_ms(tx, account, now).await?,
         pending_approvals: pending,
@@ -583,6 +639,7 @@ pub async fn account_summary_at(
         daily_loss: Some(daily_loss),
         clock_now: Some(clock_now(tx, account).await?),
         market_valuation: market_valuation(tx, account, market_lots).await?,
+        workspace_kind: Some(crate::discovery::workspace_kind(tx).await?),
     })
 }
 
@@ -834,7 +891,7 @@ async fn equity_history_inner(
     .bind(account.as_uuid())
     .fetch_one(&mut **tx)
     .await?;
-    let session_date = current_session(tx, account).await?.1;
+    let session_date = current_session(tx, account, Utc::now()).await?.1;
     let last = newest.map_or(session_date, |at| at.date_naive().max(session_date));
     let days = (0..n)
         .rev()

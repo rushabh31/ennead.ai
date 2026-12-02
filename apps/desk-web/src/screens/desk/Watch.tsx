@@ -1,5 +1,6 @@
 /** Mock `desk()` watch card: "What the crew is watching", the nine roles and the next triggers. */
 import type { CrewState } from '../../api/types';
+import { copy } from '../../copy';
 import { selectRunId, useUi } from '../../room/uiState';
 import { useRun } from '../../room/useRun';
 import { useStore } from '../../state/store';
@@ -44,7 +45,9 @@ export function Watch() {
         <div className="eyebrow" style={{ margin: '16px 0 4px' }}>
           Next triggers
         </div>
-        {candidates ? (
+        {candidates && !candidates.items.length ? (
+          <Empty>{copy.deskStatus.oppsEmpty}</Empty>
+        ) : candidates ? (
           candidates.items.map((c) => (
             <Row
               key={c.sym}

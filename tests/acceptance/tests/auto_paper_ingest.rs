@@ -31,6 +31,7 @@ use rust_decimal_macros::dec;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::calibration as cal;
@@ -192,12 +193,13 @@ fn live_bar(open: DateTime<Utc>, minute: i64, close: Decimal) -> MarketBar {
     }
 }
 
-/// A `RunSource::Market` source held in memory: a fresh quote at every poll and the bars the test
-/// has pushed so far. Calendar and clock refuse (recorded as a feed failure, harmless: the
+/// A `RunSource::Market` source held in memory: a fresh quote at every poll once `quotes` is on
+/// (before that the quote feed refuses) and the bars the test has pushed so far. Calendar and clock refuse (recorded as a feed failure, harmless: the
 /// session is already stored), and so does the trade tape.
 #[derive(Clone)]
 struct StubData {
     bars: Arc<Mutex<Vec<MarketBar>>>,
+    quotes: Arc<AtomicBool>,
 }
 
 impl StubData {
@@ -216,6 +218,9 @@ impl MarketDataSource for StubData {
     }
 
     fn latest_quotes<'a>(&'a self, _: &'a [String]) -> SourceFuture<'a, Vec<MarketQuote>> {
+        if !self.quotes.load(Ordering::SeqCst) {
+            return ready(Err(SourceError::Unsupported("no quote yet".into())));
+        }
         // Stamped just before the poll's own `now`, as a venue's timestamp always is: a quote
         // from the future of the scan's clock would not count as a fresh quote.
         let now = Utc::now() - Span::seconds(1);
@@ -553,16 +558,18 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
         shutdown.clone(),
     ));
 
-    // Ingest polls a source holding 25 closed bars (minutes 0 to 24). The first poll stores them
-    // and its quote, but the scan reads at the poll's start, before that quote exists; the next
-    // closed bar (minute 25), delivered by a later poll, is what starts the run through
-    // `after_poll`. The test never calls the scan.
+    // Ingest polls a source holding 25 closed bars (minutes 0 to 24) and no quote yet, so the
+    // scan those bars fire cannot start a run (no quote is ingested), whichever poll stores them.
+    // Then the quote feed comes on, and the next closed bar (minute 25), delivered by a later
+    // poll with its quote, is what starts the run through `after_poll`. The test never calls
+    // the scan.
     let data = StubData {
         bars: Arc::new(Mutex::new(
             (0..=24)
                 .map(|i| live_bar(open, i, dec!(189.00) + Decimal::from(i) * dec!(0.01)))
                 .collect(),
         )),
+        quotes: Arc::new(AtomicBool::new(false)),
     };
     let (ingest_stop, ingest_task) = spawn_ingest(&w, c, data.clone());
     eventually(
@@ -572,6 +579,8 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
         25,
     )
     .await;
+    // Quotes first: a poll that stored bar 25 without a quote would spend its scan.
+    data.quotes.store(true, Ordering::SeqCst);
     data.push(live_bar(open, 25, dec!(189.25)));
     eventually(
         &w,
@@ -652,7 +661,7 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
     .await;
 
     // Exit bars arrive through ingest too. Scale-out above the +143.91 bp level.
-    let scale_minute = close_bar(&data, open, dec!(192.10));
+    close_bar(&data, open, dec!(192.10));
     let scale_qty: i64 = (Decimal::from(qty) * dec!(0.625))
         .floor()
         .try_into()
@@ -667,6 +676,9 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
         1,
     )
     .await;
+    // A Market run sends at most one exit per wall-clock minute (`exit.triggered` at the minute):
+    // the trailing bar is pushed only once the minute the scale-out was sent in has passed.
+    let sent_minute = (Utc::now() - open).num_minutes();
     let scale = client_of(&w, "exit", &run).await;
     fill(&venue, &scale, scale_qty, "192.10");
     eventually(
@@ -677,7 +689,7 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
     )
     .await;
 
-    while (Utc::now() - open).num_minutes() - 1 <= scale_minute {
+    while (Utc::now() - open).num_minutes() <= sent_minute {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     close_bar(&data, open, dec!(191.40));
@@ -744,6 +756,8 @@ async fn ingest_driven_scan_starts_trades_and_books_a_paper_run(owner: PgPool) {
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn without_the_scan_setting_ingest_starts_nothing(owner: PgPool) {
+    // The whole test under the lock: `paper_desk` routes to Alpaca and needs DESK_ALPACA_CHECK.
+    let _env = Env::new(None).await;
     let w = paper_desk(owner).await;
     let c = w.seed.ids.connections[1];
     let open = universe_and_session(&w, c).await;
@@ -751,7 +765,10 @@ async fn without_the_scan_setting_ingest_starts_nothing(owner: PgPool) {
 
     // Unset, then an unreadable value: both mean off.
     for (k, setting) in [None, Some("banana")].into_iter().enumerate() {
-        let _env = Env::new(setting).await;
+        match setting {
+            Some(v) => std::env::set_var("DESK_MARKET_SCAN", v),
+            None => std::env::remove_var("DESK_MARKET_SCAN"),
+        }
         let before = w
             .count("SELECT count(*) FROM desk.market_observation WHERE kind = 'bar_1m'")
             .await;
@@ -762,6 +779,7 @@ async fn without_the_scan_setting_ingest_starts_nothing(owner: PgPool) {
                     .map(|i| live_bar(open, i, dec!(189.00) + Decimal::from(i) * dec!(0.01)))
                     .collect(),
             )),
+            quotes: Arc::new(AtomicBool::new(true)),
         };
         let (stop, task) = spawn_ingest(&w, c, data);
         // New closed bars are stored (the condition that fires after_poll when the scan is on)

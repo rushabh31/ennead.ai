@@ -118,6 +118,13 @@ fn eastern_dst(d: NaiveDate) -> bool {
     d >= nth_sunday(3, 2) && d < nth_sunday(11, 1)
 }
 
+/// US Eastern's UTC offset on local date `d` (the [`eastern_dst`] rule). The shared helper: the
+/// worker's calibration and the API's proposal dating both use it.
+pub fn us_eastern_offset(d: NaiveDate) -> chrono::FixedOffset {
+    chrono::FixedOffset::west_opt(if eastern_dst(d) { 4 } else { 5 } * 3600)
+        .expect("a valid offset")
+}
+
 /// 16:00 America/New_York on local date `d`, in UTC.
 fn eastern_close(d: NaiveDate) -> DateTime<Utc> {
     let offset = if eastern_dst(d) { 4 } else { 5 };

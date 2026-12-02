@@ -44,7 +44,9 @@ type Source = (typeof SOURCES)[number][0];
 export { marketConnection };
 
 export function NewRunDialog() {
-  const { mandates, refetch, errors, mode } = useStore();
+  const { mandates, refetch, errors, mode, summary, candidates } = useStore();
+  // real desk row 14: a real workspace has no recorded sessions; every run is a Market run
+  const real = summary?.workspace_kind === 'real';
   // the cached mandates serve the form at once; a failed read says so and offers a retry (it is also retried by itself)
   useLoad(['mandates']);
   const [pending, setPending] = useState(false);
@@ -52,7 +54,7 @@ export function NewRunDialog() {
   const attempt = useRef({ signature: '', key: '' });
   // the book's own Alpaca connection: the live book reads GET /v1/connections?environment=live
   const { connection } = useMarketConnection();
-  const universe = useUniverse(connection?.connection_id, source === 'market');
+  const universe = useUniverse(connection?.connection_id, real || source === 'market');
   if (!mandates)
     return errors?.mandates ? (
       <>
@@ -64,11 +66,14 @@ export function NewRunDialog() {
     ) : (
       <Empty>Loading…</Empty>
     );
-  const market = source === 'market';
+  const market = real || source === 'market';
   const live = mode === 'live';
   // the shared read (state/connections.ts): a 429 or a server error is retried by itself and says when; only a refusal
   // that will not pass (a 404, a 403) stops the form
-  const symbols = universe.data?.symbols;
+  const universeSymbols = universe.data?.symbols;
+  // real: the symbols the crew watches (eligible in the newest scan) first, then the rest of the universe
+  const watched = real ? (candidates?.items ?? []).filter((c) => c.state === 'Eligible').map((c) => c.sym) : [];
+  const symbols = universeSymbols && real ? [...watched.filter((x) => universeSymbols.includes(x)), ...universeSymbols.filter((x) => !watched.includes(x))] : universeSymbols;
   const retrying = market && symbols === undefined && !!universe.error && !!universe.transient;
   const refused = market && symbols === undefined && !!universe.error && !universe.transient ? universe.error : undefined;
   const noSymbols = market && (!connection || (symbols !== undefined && symbols.length === 0));
@@ -82,7 +87,7 @@ export function NewRunDialog() {
     const fixture = market ? undefined : fixtureFor(String(data.get('fixture')), mandates.find((m) => m.mandate_id === mandateId));
     if (market && !symbol) return;
     // a retry of the same request reuses its key
-    const signature = [mandateId, source, fixture ?? symbol].join('|');
+    const signature = [mandateId, market ? 'market' : 'fixture', fixture ?? symbol].join('|');
     if (attempt.current.signature !== signature) attempt.current = { signature, key: nonce() };
     setPending(true);
     try {
@@ -113,9 +118,11 @@ export function NewRunDialog() {
           value={mandates[0]?.mandate_id}
         />
       </Field>
-      <Field label="Price source">
-        <Select name="source" options={SOURCES} value={source} onChange={(e) => setSource(e.target.value as Source)} />
-      </Field>
+      {real ? null : (
+        <Field label="Price source">
+          <Select name="source" options={SOURCES} value={source} onChange={(e) => setSource(e.target.value as Source)} />
+        </Field>
+      )}
       {market ? (
         symbols && symbols.length ? (
           <Field label="Symbol" help={connection ? `From the ${connection.name} ${connection.environment} market universe.` : undefined}>
@@ -142,6 +149,14 @@ export function NewRunDialog() {
           </Notice>
           <div className="formactions">
             <LinkTo label={live ? 'Open Live access' : 'Open Broker connections'} route={live ? 'golive' : 'brokers'} />
+          </div>
+        </>
+      ) : noSymbols && real ? (
+        <>
+          {/* real desk: the crew fills the universe from its scan; the Desk status card says when */}
+          <Notice>{copy.deskStatus.newRunNoSymbols}</Notice>
+          <div className="formactions">
+            <LinkTo label="Open the Desk" route="desk" />
           </div>
         </>
       ) : noSymbols ? (

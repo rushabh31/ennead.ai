@@ -47,6 +47,21 @@ export function banners(store: Store): string[] {
     out.push(copy.status.stale(dt((summaryAt || Date.now()) - summary.data_age_ms, prefs?.timezone)));
   if (summary.connection_health !== 'ok')
     out.push(copy.status.degraded(copy.status.connection[summary.connection_health]));
+  return [...out, ...deskBanners(store)];
+}
+
+/** Real desk 6.2 rows 7 and 19, from the desk status the Desk or Agent Room last read (abnormal states only). */
+export function deskBanners({ deskStatus: s }: Store): string[] {
+  if (!s) return [];
+  const ds = copy.deskStatus;
+  const out: string[] = [];
+  if (s.feed.state === 'down') out.push(ds.feedDown);
+  if (s.feed.state === 'stale') out.push(ds.feedStale(Math.round((s.feed.age_ms ?? 0) / 1000)));
+  if (s.discovery.source_status.screener === 'unavailable') out.push(ds.screenerUnavailable);
+  if (s.discovery.phase === 'failed') out.push(ds.scanFailed(s.discovery.last_error ?? null));
+  // shortcut: a feed that is not `off` stands for "a non-simulator market connection is active" (a simulator install
+  // runs no ingest); upgrade if desk-status ever carries the active connection's broker
+  if (s.workspace_kind === 'demo' && s.feed.state !== 'off') out.push(ds.demoOnRealInstall);
   return out;
 }
 

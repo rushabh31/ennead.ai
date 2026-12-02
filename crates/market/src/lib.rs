@@ -1,5 +1,6 @@
 //! Owner: task A. Point-in-time market data from fixture sessions.
 pub mod bars;
+pub mod discovery; // real desk P0
 pub mod error;
 pub mod evidence;
 pub mod fixture;

@@ -10,6 +10,7 @@ import { toast } from '../../shell/toast';
 import { SAVED } from '../common';
 import { useStore } from '../../state/store';
 import { useBookData } from '../../state/book';
+import { copy } from '../../copy';
 import { Field, Input, Select } from '../../ui/primitives';
 import { api, attempt, dec2 } from './data';
 
@@ -34,6 +35,10 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
   // starts on its own there; widening authority is a Live access step, not a form default).
   const m = mandate ?? { ...DEFAULTS, strategy: STRATEGIES[0]!, authority: (env === 'live' ? 'review' : 'auto_paper') as Authority };
   const reset = summary?.daily_loss?.reset_label;
+  // real desk row 16: whether the mandate trades the crew's shortlist (saved on its own call, only when changed)
+  const real = summary?.workspace_kind === 'real';
+  const followed = mandate?.follow_discovery ?? false;
+  const [follow, setFollow] = useState(followed);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -67,6 +72,9 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
     if (ok && saved) {
       const done = saved;
       activated = await attempt(() => api.activateMandate({ mandateId: done.mandate_id }, { policy_digest: done.policy_digest }, { ifMatch: done.revision }));
+      // a refused follow change (for example on a locked live book) keeps its error toast instead of "Saved"
+      if (real && follow !== followed && !(await attempt(() => api.putMandateDiscovery({ mandateId: done.mandate_id }, { follow_discovery: follow }))))
+        activated = false;
     }
     setBusy(false);
     if (ok) {
@@ -115,6 +123,12 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
         <Field label="Execution authority" help="Automatic execution lets the crew trade on its own inside these limits. Review every proposal asks you before any order is sent.">
           <Select name="authority" options={Object.values(AUTHORITY)} value={AUTHORITY[m.authority]} />
         </Field>
+        {real ? (
+          // a live mandate's follow switch is a live term: saving it re-locks live access
+          <Field label={copy.deskStatus.followSwitch} help={(mandate?.environment ?? env) === 'live' ? copy.deskStatus.relockWarning : undefined}>
+            <button type="button" className="switch" role="switch" aria-checked={follow} onClick={() => setFollow(!follow)} />
+          </Field>
+        ) : null}
       </fieldset>
       <button type="submit" className="btn primary">
         Save mandate

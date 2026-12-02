@@ -5,7 +5,7 @@ import { Btn, Card, Empty, Head, Notice, Pill, Table } from '../ui/primitives';
 import { exportActivity } from './admin/export';
 
 export default function Audit() {
-  const { activity, prefs, errors, mode: env } = useStore();
+  const { activity, prefs, errors, mode: env, summary } = useStore();
   const tz = prefs?.timezone ?? 'UTC';
   return (
     <>
@@ -18,7 +18,9 @@ export default function Audit() {
         sub={
           env === 'live'
             ? 'Workspace configuration changes and paper and live trading events.'
-            : 'Workspace configuration changes and simulated trading events.'
+            : summary?.workspace_kind === 'real'
+              ? 'Workspace configuration changes and trading events.'
+              : 'Workspace configuration changes and simulated trading events.'
         }
         actions={<Btn label="Export JSON" action="exportAudit" onClick={() => void exportActivity()} />}
       />

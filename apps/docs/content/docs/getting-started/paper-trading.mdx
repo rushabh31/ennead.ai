@@ -1,9 +1,11 @@
 ---
 title: Run with Alpaca paper trading
-description: Copy each block in order, from top to bottom. At the end the desk trades your Alpaca paper account (fake money) with real market data.
+description: Copy each block in order, from top to bottom. At the end the crew scans the market and trades your Alpaca paper account (fake money) with real market data.
 ---
 
 Paper trading uses Alpaca's paper account: real market prices, fake money. Nothing here can send a real-money order.
+
+This setup creates a **real workspace**: no recorded demo sessions, no synthetic symbols, only what Alpaca and the desk itself record. Nothing here promises a trade or a profit. The Alpaca screener, snapshot and asset endpoints the crew uses to find candidates have never been exercised against the real service; if one fails, the scan says so and carries on with its base list.
 
 Run every block from the root of the repository, in one terminal, in order. Blocks 5 and 6 share shell variables, so keep the same terminal open from block 5 onwards.
 
@@ -51,10 +53,10 @@ cat >> deploy/.env <<'EOF'
 DESK_MARKET_DATA=paper
 ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
 ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_secret
-# The demo session's symbol SYN:KITE trades as this real ticker
-DESK_ALPACA_SYMBOL_MAP='{"SYN:KITE":"TBIL"}'
 EOF
 ```
+
+The paper overlay also turns on, by default, a real workspace (`DESK_WORKSPACE=real`), the crew's daily scan (`DESK_DISCOVERY=on`) and the per-bar scan of paper mandates (`DESK_MARKET_SCAN=paper`). `deploy/env.example` lists each with its "off" value.
 
 ## 5. Build and start the desk
 
@@ -90,13 +92,26 @@ for i in 1 2 3 4 5 6; do
 done
 ```
 
-## 8. Choose the stocks the desk may trade with real prices
+## 8. Let the crew find the stocks
+
+You do not type a symbol list. Once per trading day, before the open, the crew:
+
+1. **Scans**: a fixed list of large, liquid US stocks and ETFs, Alpaca's most-active stocks, and your pins.
+2. **Filters**: price, previous-day dollar volume, spread and tradability (deterministic Rust, no model).
+3. **Calibrates**: replays each Market strategy on each survivor's past sessions. At most five symbols needing a first download are added per day, so a full list takes a few days.
+4. **Ranks** the pairs that showed an edge after costs, and **watches** them bar by bar.
+
+The seeded mandate "Crew shortlist" follows that list in **review** authority: when a watched pair qualifies, the crew proposes (at most one proposal per mandate, symbol and day) and you approve or skip it on the Desk. Nothing is sent without your approval. Switch the mandate to "Automatic execution" yourself if you want paper orders without approval.
+
+**Pins and excludes.** In the app, **Broker connections** holds the scan's rules: pins (always considered, still filtered and calibrated) and excludes (never watched, never traded, even if a mandate names them).
+
+To see a scan without waiting (`--dry-run` writes nothing; the command never starts a run or sends an order):
 
 ```bash
-cargo run -q -p deskctl --locked -- market universe set --connection "$ALPACA_ID" AAPL MSFT SPY
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl market discover --dry-run
 ```
 
-Use any US stock tickers you like (up to 100).
+**"No trade today"** is the normal answer. The Desk then reads something like "Scanned 60, calibrated 12, none showed an edge". The desk never lowers its bar to find a trade. Days or weeks without one are possible.
 
 ## 9. Check that everything is healthy
 
@@ -125,18 +140,27 @@ echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
 
 The desk now routes every order to your Alpaca paper account. You can follow orders and fills in Alpaca's paper dashboard too.
 
-## 11. Calibrate the strategies on real history (for Market runs)
+## 11. Calibrations
 
-The crew only trades a Market strategy that has a calibration: a replay of the strategy over past sessions that shows a positive edge after costs. This downloads about five months of minute bars for your stocks (read-only) and takes a few minutes:
+The daily scan runs the calibrations itself: a replay of each Market strategy over past sessions, kept only when it shows an edge after costs. A calibration with support is a **draft**: paper runs may use it. Pairs without support are listed on the Desk with the reason; that is the desk declining to trade them. To list them from the host:
 
 ```bash
-docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl calibrate
 docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl calibrate list
 ```
 
-A calibration with support is a **draft**: paper runs may use it. Pairs without support are listed with the reason. Many strategies will show no support; that is the point: the desk declines to trade them.
+In the app, **Strategy library** shows each strategy's calibrations. Each closed paper trade counts toward the 10 that a person's live approval needs.
 
-In the app, **Strategy library** shows each strategy's calibrations. Start Market runs from the **Desk**; each closed paper trade counts toward the 10 that live approval needs.
+## Moving an existing install to a real workspace
+
+An install made before the real workspace holds the **demo** workspace (recorded session R-1042, synthetic `SYN:KITE`, and any paper fills it made). It stays demo, with a banner on the Desk saying so, until you move it: `migrate` never converts it. Move it to a fresh database:
+
+```bash
+cargo run -q -p deskctl --locked -- backup backups/before-real
+docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -v
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
+```
+
+`down -v` deletes the database volume (every run and trade record; the backup keeps them). Alpaca keeps its own paper history, and the new desk starts from the broker's current cash. Then repeat blocks 6, 7 and 10: the old sign-in link does not work on the new database.
 
 ## Everyday commands
 
@@ -153,7 +177,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down
 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
 ```
 
-**Start over from an empty desk** (deletes every run and trade record, then repeat from block 5):
+**Start over from an empty desk** (deletes every run and trade record, then repeat from block 5; the new database is a real workspace):
 
 ```bash
 docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -v
@@ -168,5 +192,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -
 | Block 7 keeps waiting | `docker compose -f deploy/compose.yaml logs account-worker`: a key error means block 3 has a typo. Fix it, then repeat block 5. |
 | `doctor` shows `market feed` not ok | Block 4's data key lines are missing, or the market is closed. |
 | Orders never fill | The US market is closed, or the ticker's price is far from the order's limit. |
+| `migrate` log: `This database holds the demo workspace. It stays demo.` | The database predates the real workspace. See "Moving an existing install to a real workspace". |
+| The Desk says no trade, day after day | The scan found no pair with an edge. That is the calibration bar working, not a fault. |
 
 Next: [Run with Alpaca live trading](/docs/getting-started/live-trading) (real money).

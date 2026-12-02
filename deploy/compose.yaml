@@ -39,13 +39,10 @@ services:
       retries: 20
   migrate:
     <<: *desk
-    command:
-      - migrate
-      - --bootstrap-roles
-      - --load-reference
-      - --seed
-      - --setup-token-file
-      - /run/secrets/setup_token
+    # Simulator only: a demo workspace by default (fixtures, no real data source). The broker
+    # overlays default to a real workspace. A kind mismatch with an existing database changes no
+    # data, warns and exits 0 (the database keeps its kind).
+    command: [migrate, --bootstrap-roles, --workspace, "${DESK_WORKSPACE:-demo}", --setup-token-file, /run/secrets/setup_token]
     restart: "no"
     environment: *db
     secrets: [db_admin, db_api, db_worker, db_research, setup_token]

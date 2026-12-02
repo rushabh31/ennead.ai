@@ -1,5 +1,6 @@
 /** Prototype `brokers`: three tiles and the broker form (agents/BrokerForm). */
 import { useLoad } from '../state/hooks';
+import { useStore } from '../state/store';
 import { Badge, Btn, Head, Pill, Row } from '../ui/primitives';
 import { useAgentsStore } from './agents/data';
 import { openBroker } from './agents/BrokerForm';
@@ -10,6 +11,7 @@ const INITIALS = { simulator: 'LS', alpaca: 'AL', robinhood_mcp: 'RH' } as const
 export default function Brokers() {
   const { connections, errors } = useAgentsStore();
   useLoad(['connections']);
+  const real = useStore().summary?.workspace_kind === 'real';
   return (
     <>
       <Head
@@ -34,7 +36,7 @@ export default function Brokers() {
                 <Row l="Status" r={<Pill cl={simulator ? 'mint' : ''}>{c.status_label}</Pill>} />
                 <Row l="Execution" r={c.execution_label} />
                 <div className="formactions">
-                  <Btn label={simulator ? 'Inspect simulator' : 'Configure integration'} action="broker" arg={c.name} onClick={() => openBroker(c)} />
+                  <Btn label={simulator ? 'Inspect simulator' : 'Configure integration'} action="broker" arg={c.name} onClick={() => openBroker(c, real)} />
                 </div>
               </section>
             );

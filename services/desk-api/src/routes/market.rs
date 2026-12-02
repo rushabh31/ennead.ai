@@ -84,6 +84,9 @@ async fn requote_run(
 pub struct UniverseDto {
     pub connection_id: ConnectionId,
     pub symbols: Vec<String>,
+    /// The owner's own symbols (`origin = 'owner'`), a subset of `symbols`: what "Always include"
+    /// edits, so the crew's rows are never saved back as owner pins.
+    pub pinned: Vec<String>,
     /// The data feed the connection is ingested from: `iex` (default; indicative, one exchange)
     /// or `sip` (the national best bid and offer, needs a subscription). FIX-MKT2.
     pub feed: String,
@@ -110,10 +113,12 @@ async fn get_universe(
     let mut t = tx::scoped_read(&state.pool, principal.tenant).await?;
     storage::connections::get(&mut t, connection).await?;
     let symbols = md::universe(&mut t, connection).await?.symbols();
+    let pinned = md::pinned(&mut t, connection).await?;
     let feed = md::universe_feed(&mut t, connection).await?;
     Ok(Json(UniverseDto {
         connection_id: connection,
         symbols,
+        pinned,
         feed,
     }))
 }
@@ -133,7 +138,7 @@ async fn put_universe(
     let feed = input.feed;
     let (tenant, user) = (principal.tenant, principal.user);
     let may_change_live = principal.require(LIVE_SCOPE).is_ok();
-    let (symbols, feed) = tx::with_retry(&state.pool, tenant, move |t| {
+    let (symbols, pinned, feed) = tx::with_retry(&state.pool, tenant, move |t| {
         let (universe, feed) = (universe.clone(), feed.clone());
         async move {
             // R-G 3: the live connection's universe is a live term. It needs `live:unlock`, the
@@ -169,6 +174,7 @@ async fn put_universe(
             .await?;
             Ok((
                 md::universe(t, connection).await?.symbols(),
+                md::pinned(t, connection).await?,
                 md::universe_feed(t, connection).await?,
             ))
         }
@@ -178,6 +184,7 @@ async fn put_universe(
     Ok(Json(UniverseDto {
         connection_id: connection,
         symbols,
+        pinned,
         feed,
     }))
 }

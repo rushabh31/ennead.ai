@@ -189,13 +189,33 @@ async fn get_latest_opportunities(
     let account = AccountId::from_uuid(account);
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
     research::require_account(&mut t, account).await?;
-    match research::latest_opportunities(&mut t, account).await? {
-        Some(run) => opportunities(&mut t, run, "all").await,
-        None => Ok(Json(json!({
-            "run_id": null, "display_id": null, "as_of": null, "items": [],
-            "last_evaluation_at": null, "next_trigger": null,
-        }))),
+    // Real desk 6.1: a real workspace answers from the newest discovery scan; a demo workspace
+    // from its newest scored run, else from a scan.
+    let real = storage::discovery::workspace_kind(&mut t).await?
+        == storage::discovery::WorkspaceKind::Real;
+    let run = if real {
+        None
+    } else {
+        research::latest_opportunities(&mut t, account).await?
+    };
+    if let Some(run) = run {
+        let Json(mut body) = opportunities(&mut t, run, "all").await?;
+        body["source"] = json!("run");
+        return Ok(Json(body));
     }
+    if let Some(body) =
+        crate::routes::discovery::latest_opportunities(&mut t, account, state.clock.now()).await?
+    {
+        return Ok(Json(body));
+    }
+    let mut empty = json!({
+        "run_id": null, "display_id": null, "as_of": null, "items": [],
+        "last_evaluation_at": null, "next_trigger": null,
+    });
+    if real {
+        empty["source"] = json!("discovery");
+    }
+    Ok(Json(empty))
 }
 
 #[derive(Debug, Deserialize)]

@@ -60,6 +60,7 @@ tags:
   - { name: guards, description: "x-owner guards (Ennead wave B3)" }
   - { name: routing, description: "x-owner routing (Ennead wave B4)" }
   - { name: calibrations, description: "x-owner CALIB (market calibration). User session only; never on /internal/v1." }
+  - { name: platform, description: "x-owner platform (real desk: desk status, discovery)." }
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -285,6 +286,8 @@ paths:
         Writes activity '<display_id> · <status>' (kind Research). Same Idempotency-Key + payload returns the original run.
         409 PROFILE_REVOKED, with no run created, when a role the variant needs has only a revoked profile revision
         or its published profile routes to a disabled provider.
+        409 CONFLICT, with no run created, for a fixture run (no run_source, or a fixture source) when the workspace
+        is real (desk.tenant.workspace_kind = 'real'): "This workspace trades real market data only. Recorded sessions are not available."
       parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/StartRunRequest' } } } }
       responses:
@@ -1224,13 +1227,64 @@ paths:
       tags: [market]
       operationId: putMarketUniverse
       x-owner: market
-      description: Replaces the allowlist (scope connection:write). 422 for a fixture id (SYN:*), anything that is not an upper-case venue symbol, or a max_quote_age_ms outside 1000-60000. Symbols come back sorted.
+      description: Replaces the allowlist (scope connection:write). 422 for a fixture id (SYN:*), anything that is not an upper-case venue symbol, or a max_quote_age_ms outside 1000-60000, and 422 when the list plus the crew's discovery rows still held by an open position or order would exceed the universe cap of 100. Symbols come back sorted.
       parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MarketUniverseInput' } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MarketUniverse' } } } }
         '404': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+
+  /v1/connections/{connectionId}/discovery:
+    get:
+      tags: [market]
+      operationId: getDiscovery
+      x-owner: platform
+      description: The connection's discovery policy, its revision and the newest scan summary (scope connection:read). Before any save the policy is DiscoveryPolicy defaults with revision 0. Real desk design 5, 7.1. The Alpaca screener, snapshot and asset endpoints have never been exercised against the real service.
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Discovery' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [market]
+      operationId: putDiscovery
+      x-owner: platform
+      description: Replaces the discovery policy (scope connection:write; a live connection also needs live:unlock, as putMarketUniverse). 422 outside the bounds (max_watch 1-50, a pin or exclude that is not a venue symbol). Writes an activity row. Saving the policy of a live connection re-locks an unlocked live account (live_access::relock_for_connection, reason "discovery"). Agents and the research worker cannot call it.
+      parameters: [ { $ref: '#/components/parameters/ConnectionId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DiscoveryPolicy' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Discovery' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/mandates/{mandateId}/discovery:
+    put:
+      tags: [mandates]
+      operationId: putMandateDiscovery
+      x-owner: platform
+      description: Sets whether the mandate trades the crew's shortlist (scope mandate:write). Writes an activity row. On a live mandate the change re-locks an unlocked live account through the mandate's connection.
+      parameters: [ { $ref: '#/components/parameters/MandateId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [follow_discovery], properties: { follow_discovery: { type: boolean } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/desk-status:
+    get:
+      tags: [platform]
+      operationId: getDeskStatus
+      x-owner: platform
+      description: Codes and counts for the Desk status card (real desk design 6.1). Computed on read; nothing stored. The browser maps codes to sentences (copy.ts) and computes nothing.
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/DeskStatus' } } } }
+        '404': { $ref: '#/components/responses/Error' }
 
   /v1/connections/{connectionId}/market-feed:
     get:
@@ -1537,6 +1591,7 @@ components:
         pending_approvals: { type: integer }
         connection_health: { type: string, enum: [ok, degraded, disconnected] }
         partial_fill_unprotected: { type: boolean, description: 'True when any run is in Partial fill (prototype desk notice).' }
+        workspace_kind: { type: string, enum: [demo, real], description: 'Real desk 3.2. Optional (absent on older servers): a demo workspace holds the fixture seed; a real one trades venue data only.' }
         watermark: { type: integer, description: 'Projection watermark (max trace seq folded into this view).' }
         daily_loss:
           type: [object, 'null']
@@ -1649,6 +1704,7 @@ components:
             paused: { type: boolean }
             policy_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
             strategy_version_ids: { type: array, items: { type: string } }
+            follow_discovery: { type: boolean, description: "Real desk 5.6. Whether the mandate trades the symbols eligible in its connection's newest discovery scan (desk.mandate_discovery). Optional (absent on older servers); absent means false." }
             runnable_fixtures: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/FixtureId' }, description: "Ennead_8. Fixtures whose primary pair this mandate's pinned strategies may run (domain::policy::fixture_strategies_for: a pinned version may run an older version of the same strategy, never a newer one). A @3 mandate lists earnings-session and wide-spread-session; a @5 mandate lists all three. Optional (absent on older servers)." }
             allocation: { type: object, properties: { available: { $ref: '#/components/schemas/Decimal' }, reserved: { $ref: '#/components/schemas/Decimal' } } }
             preview:
@@ -2053,11 +2109,148 @@ components:
         state: { type: string, enum: [Eligible, Skipped] }
         why: { type: string }
         rejection_code: { type: [string, 'null'] }
+        reason_code: { type: [string, 'null'], description: 'Real desk 5.3. For a discovery item, the skip reason code (EXCLUDED_BY_OWNER, NOT_TRADABLE, NO_DATA, PRICE_BELOW_MIN, ILLIQUID, SPREAD_WIDE, OVER_CAP, NEW_SYMBOL_CAP, NOT_CALIBRATED, NO_POSITIVE_SCORE (a supported pair without a positive score), or the first support reason of the best pair); null when eligible. Optional.' }
         candidate_rank: { type: integer }
         valid_until: { type: [string, 'null'], examples: ['Until 10:15 ET'], description: 'Validity label computed on the server from the decision expiry (sim time for fixture runs) in the workspace timezone; null when the candidate has no decision.' }
         horizon: { type: string, examples: ['Intraday fixture'] }
         inputs: { type: object, description: 'Score inputs: lambda, reserved_capital, spread_bp, quote_age_ms, sample_size, effective_sample, as_of, units.' }
         pairs: { type: array, description: 'All strategies evaluated for this instrument, pair_rank order.', items: { type: object, required: [strategy_version, strategy, score, state, rejection_code], properties: { strategy_version: { type: string }, strategy: { type: string }, score: { type: [string, 'null'] }, state: { type: string }, rejection_code: { type: [string, 'null'] }, edge: { type: [string, 'null'] }, tail: { type: [string, 'null'] }, note: { type: [string, 'null'], description: "Per-pair reason line ('Other strategies' rows); the gate message for a rejected pair, else null when there is no copy." } } } }
+    DiscoveryPolicy:
+      type: object
+      additionalProperties: false
+      description: Real desk 5.3. The owner's rules for the daily scan of one connection. Money and ratios are Decimal strings.
+      required: [enabled, min_price, min_dollar_volume, max_spread_bp, max_watch, max_new_per_day, use_screener, pins, excludes]
+      properties:
+        enabled: { type: boolean }
+        min_price: { $ref: '#/components/schemas/Decimal', description: 'USD; default 5.00.' }
+        min_dollar_volume: { $ref: '#/components/schemas/Decimal', description: "Previous session dollar volume on the connection's feed; default 2000000.00 (IEX scale)." }
+        max_spread_bp: { $ref: '#/components/schemas/Decimal', description: 'Default 10.' }
+        max_watch: { type: integer, minimum: 1, maximum: 50, description: 'Default 20.' }
+        max_new_per_day: { type: integer, minimum: 0, maximum: 50, description: 'Symbols needing a first backfill per day; default 5.' }
+        use_screener: { type: boolean, description: 'Alpaca most-actives as a source; default true.' }
+        pins: { type: array, maxItems: 100, items: { type: string, pattern: '^[A-Z]{1,5}([.][A-Z]{1,2})?$' } }
+        excludes: { type: array, maxItems: 100, items: { type: string, pattern: '^[A-Z]{1,5}([.][A-Z]{1,2})?$' } }
+    DiscoveryScanSummary:
+      type: object
+      additionalProperties: false
+      required: [scan_id, session_date, policy_revision, source_status, considered, passed_filter, calibrated, with_edge, digest, finished_at]
+      properties:
+        scan_id: { type: string, format: uuid }
+        session_date: { type: string, format: date }
+        policy_revision: { type: integer }
+        source_status: { type: object, additionalProperties: { type: string }, examples: [ { base: ok, screener: unavailable, agent: none } ] }
+        considered: { type: integer, minimum: 0 }
+        passed_filter: { type: integer, minimum: 0 }
+        calibrated: { type: integer, minimum: 0 }
+        with_edge: { type: integer, minimum: 0 }
+        digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        finished_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    Discovery:
+      type: object
+      additionalProperties: false
+      required: [connection_id, policy, revision, scan]
+      properties:
+        connection_id: { type: string, format: uuid }
+        policy: { $ref: '#/components/schemas/DiscoveryPolicy' }
+        revision: { type: integer, minimum: 0, description: '0 until the policy is first saved (defaults shown).' }
+        scan: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/DiscoveryScanSummary' } ] }
+    DeskStatus:
+      type: object
+      additionalProperties: false
+      description: "Real desk 6.1. Codes and counts only; sentences live in apps/desk-web/src/copy.ts. stage priority PAUSED, LIMIT_REACHED, a non-terminal run's stage, SETUP_NEEDED, SCANNING, CALIBRATING, SCAN_PENDING with NO_SYMBOLS_YET (a real desk whose connection lists no symbol and has no feed row yet, discovery on: waiting for the crew's first scan), FEED_DOWN (session open only), CLOSED (the account's newest run closed this session date with no newer run since, so it stays CLOSED for the rest of that session date, ahead of MARKET_CLOSED, SCAN_PENDING, WATCHING and NO_EDGE; stage_reason STILL_WATCHING while candidates are still watched), MARKET_CLOSED, SCAN_PENDING, WATCHING, NO_EDGE. `watching` lists only followed eligible candidates of the newest scan that the connection's enabled universe lists; on the live book also only under an unlocked, unexpired live access on that connection and with a person-approved usable calibration (else NO_EDGE with LIVE_LOCKED or NEEDS_APPROVAL). `autonomy.authority` is the most permissive authority among the book's active mandates that follow discovery (null when none follows)."
+      required: [workspace_kind, stage, stage_reason, market, feed, discovery, watching, lifecycle, autonomy, as_of]
+      properties:
+        workspace_kind: { type: string, enum: [demo, real] }
+        stage: { type: string, enum: [SETUP_NEEDED, FEED_DOWN, MARKET_CLOSED, SCAN_PENDING, SCANNING, CALIBRATING, NO_EDGE, WATCHING, RESEARCHING, PROPOSAL_READY, ORDER_SENT, IN_POSITION, CLOSED, PAUSED, LIMIT_REACHED] }
+        stage_reason: { type: [string, 'null'], description: 'Reason code: NO_DATA_CONNECTION, INGEST_OFF, NO_SYMBOLS_YET, NO_FOLLOWING_MANDATE, DAILY_LOSS_LATCHED, DRAWDOWN_LATCHED, COOLDOWN_ACTIVE, ACCOUNT_PAUSED, LIVE_DISABLED, EXITS_ONLY, LIVE_LOCKED (live access locked, revoked or expired), LIVE_REVIEW (live access is review-only: no autonomous live entry), NEEDS_APPROVAL (no watched live symbol has a person-approved calibration), STILL_WATCHING (CLOSED while candidates are still watched), NO_MODEL_SUPPORT, MANUAL_START, DEMO_WORKSPACE, ... Open vocabulary: an unknown code reads as no detail.' }
+        market:
+          type: object
+          additionalProperties: false
+          required: [session, opens_at, closes_at, session_date]
+          properties:
+            session: { type: string, enum: [open, closed] }
+            opens_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+            closes_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+            session_date: { type: [string, 'null'], format: date }
+        feed:
+          type: object
+          additionalProperties: false
+          required: [state, age_ms, kinds]
+          properties:
+            state: { type: string, enum: [ok, stale, down, 'off'] }
+            age_ms: { type: [integer, 'null'] }
+            kinds:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [kind, last_success_at, consecutive_failures]
+                properties:
+                  kind: { type: string }
+                  last_success_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+                  consecutive_failures: { type: integer, minimum: 0 }
+        discovery:
+          type: object
+          additionalProperties: false
+          required: [enabled, phase, total, done, session_date, last_scan_at, considered, passed_filter, calibrated, with_edge, source_status, next_scan_at]
+          properties:
+            enabled: { type: boolean }
+            phase: { type: string, enum: [idle, sources, filter, backfill, calibrate, rank, done, failed] }
+            total: { type: integer, minimum: 0 }
+            done: { type: integer, minimum: 0 }
+            session_date: { type: [string, 'null'], format: date }
+            last_scan_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+            considered: { type: integer, minimum: 0 }
+            passed_filter: { type: integer, minimum: 0 }
+            calibrated: { type: integer, minimum: 0 }
+            with_edge: { type: integer, minimum: 0 }
+            source_status: { type: object, additionalProperties: { type: string } }
+            next_scan_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+            last_error: { type: [string, 'null'], description: "While phase is failed, the worker's one-sentence reason in plain English (the asset list or prices did not load from Alpaca, or calibration did not finish); null otherwise. The scan is retried at next_scan_at. Optional (absent on older servers)." }
+        watching:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [symbol, strategy_version_id, strategy_name, score_bp, valid_until]
+            properties:
+              symbol: { type: string }
+              strategy_version_id: { type: string }
+              strategy_name: { type: string }
+              score_bp: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+              valid_until: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        lifecycle:
+          oneOf:
+            - { type: 'null' }
+            - type: object
+              additionalProperties: false
+              required: [run_id, display_id, symbol, status, step, quantity, entry_price, stop_price, stop_state, target_prices, realized_net, reason_code, reason]
+              properties:
+                run_id: { type: string, format: uuid }
+                display_id: { type: string }
+                symbol: { type: [string, 'null'] }
+                status: { type: string }
+                step: { type: string, enum: [research, decide, enter, manage, exit, receipt] }
+                quantity: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+                entry_price: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+                stop_price: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+                stop_state: { type: string, enum: [none, working, moved, lost] }
+                target_prices: { type: array, items: { $ref: '#/components/schemas/Decimal' } }
+                realized_net: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ], description: 'From the receipt, 2 dp half-even.' }
+                reason_code: { type: [string, 'null'] }
+                reason: { type: [string, 'null'] }
+        autonomy:
+          type: object
+          additionalProperties: false
+          required: [authority, scan_mode, live_mode, live_sessions_traded, live_sessions_recommended]
+          properties:
+            authority: { type: [string, 'null'], description: "The most permissive authority among the account's active mandates that follow discovery (auto_paper before review before research_only); null when none follows. On the live book auto_paper is reported as review unless the live access is unlocked, unexpired and automatic (LiveAuthority auto): the desk never claims autonomy it does not have." }
+            scan_mode: { type: string, enum: ['off', paper, paper+live], description: "The worker's own setting, from discovery_state." }
+            live_mode: { type: string, enum: ['off', exits_only, enabled], description: "The worker's own setting, from discovery_state." }
+            live_sessions_traded: { type: integer, minimum: 0 }
+            live_sessions_recommended: { const: 3 }
+        as_of: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
     TeamQuestion:
       type: object
       additionalProperties: false
@@ -2083,6 +2276,7 @@ components:
         items: { type: array, items: { $ref: '#/components/schemas/Candidate' } }
         last_evaluation_at: { type: [string, 'null'] }
         next_trigger: { type: [string, 'null'], examples: ['Next scheduled bar close or a new issuer release'] }
+        source: { type: string, enum: [run, discovery], description: 'Real desk 6.1. run: candidates of the newest scored run; discovery: the newest discovery scan (run_id and display_id null). Optional (absent means run).' }
     Decision:
       type: object
       required: [decision_id, run_id, status, authority, proposal, proposal_digest, expires_at, gate_message, review]
@@ -2936,11 +3130,12 @@ components:
         unlocked_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ], description: unlock }
     MarketUniverse:
       type: object
-      required: [connection_id, symbols]
+      required: [connection_id, symbols, pinned]
       additionalProperties: false
       properties:
         connection_id: { type: string, format: uuid }
         symbols: { type: array, items: { type: string }, description: 'Sorted venue symbols.' }
+        pinned: { type: array, items: { type: string }, description: "Real desk: the sorted owner symbols only (enabled rows the owner saved, origin owner), a subset of symbols; the rest are the crew's discovery rows. A form that edits the owner's list prefills from this, never from symbols." }
         feed: { type: string, enum: [iex, sip], description: 'FIX-MKT2: the data feed the connection is ingested from (default iex, indicative).' }
     MarketUniverseInput:
       type: object

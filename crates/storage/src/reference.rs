@@ -47,59 +47,7 @@ pub async fn load(
 ) -> Result<ReferenceReport, StorageError> {
     let mut report = ReferenceReport::default();
     let mut tx = pool.begin().await?;
-    // Fixture versions (`strategies/*/`) and, when present, the market-only versions
-    // (`strategies/market/*/`, BE-STRAT). Fixture runs never see market versions: every query
-    // that selects or pins versions for a fixture run filters on `research::FIXTURE_VERSIONS`.
-    let mut manifests = children(strategies_dir, "manifest.json")?;
-    let market_dir = strategies_dir.join(strategy::MARKET_SUBDIR);
-    if market_dir.is_dir() {
-        manifests.extend(children(&market_dir, "manifest.json")?);
-    }
-    for path in manifests {
-        let manifest: Value = serde_json::from_str(&read(&path)?)
-            .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-        let field = |k: &str| {
-            manifest[k]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| invalid(format!("{}: missing {k}", path.display())))
-        };
-        let mut unsigned = manifest.clone();
-        if let Some(o) = unsigned.as_object_mut() {
-            o.remove("content_digest");
-            o.remove("signature");
-        }
-        let digest = field("content_digest")?;
-        if domain::digest::canonical_digest(&unsigned) != digest {
-            return Err(invalid(format!(
-                "{}: content_digest mismatch",
-                path.display()
-            )));
-        }
-        let version = manifest["version"]
-            .as_i64()
-            .ok_or_else(|| invalid("manifest version".into()))?;
-        let uuid: uuid::Uuid = field("strategy_uuid")?
-            .parse()
-            .map_err(|e| invalid(format!("strategy_uuid: {e}")))?;
-        report.strategies += sqlx::query(
-            "INSERT INTO desk.strategy_version (strategy_version_id, strategy_uuid, name, version, semver,
-               content_digest, manifest, status, horizon)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",
-        )
-        .bind(field("strategy_version_id")?)
-        .bind(uuid)
-        .bind(field("name")?)
-        .bind(version as i32)
-        .bind(field("semver")?)
-        .bind(&digest)
-        .bind(&manifest)
-        .bind(field("status")?)
-        .bind(field("horizon")?)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    }
+    report.strategies = insert_strategies(&mut tx, strategies_dir).await?;
     for path in children(fixtures_dir, "session.json")? {
         let fx = SessionFixture::from_json_str(&read(&path)?)?;
         for e in &fx.evidence {
@@ -142,4 +90,74 @@ pub async fn load(
     }
     tx.commit().await?;
     Ok(report)
+}
+
+/// Real desk 3.2: the strategy part of [`load`] only (no fixture evidence or marks). Returns the
+/// number of versions newly inserted.
+pub async fn load_strategies(pool: &PgPool, strategies_dir: &Path) -> Result<u64, StorageError> {
+    let mut tx = pool.begin().await?;
+    let inserted = insert_strategies(&mut tx, strategies_dir).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+async fn insert_strategies(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    strategies_dir: &Path,
+) -> Result<u64, StorageError> {
+    let mut inserted = 0;
+    // Fixture versions (`strategies/*/`) and, when present, the market-only versions
+    // (`strategies/market/*/`, BE-STRAT). Fixture runs never see market versions: every query
+    // that selects or pins versions for a fixture run filters on `research::FIXTURE_VERSIONS`.
+    let mut manifests = children(strategies_dir, "manifest.json")?;
+    let market_dir = strategies_dir.join(strategy::MARKET_SUBDIR);
+    if market_dir.is_dir() {
+        manifests.extend(children(&market_dir, "manifest.json")?);
+    }
+    for path in manifests {
+        let manifest: Value = serde_json::from_str(&read(&path)?)
+            .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+        let field = |k: &str| {
+            manifest[k]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(format!("{}: missing {k}", path.display())))
+        };
+        let mut unsigned = manifest.clone();
+        if let Some(o) = unsigned.as_object_mut() {
+            o.remove("content_digest");
+            o.remove("signature");
+        }
+        let digest = field("content_digest")?;
+        if domain::digest::canonical_digest(&unsigned) != digest {
+            return Err(invalid(format!(
+                "{}: content_digest mismatch",
+                path.display()
+            )));
+        }
+        let version = manifest["version"]
+            .as_i64()
+            .ok_or_else(|| invalid("manifest version".into()))?;
+        let uuid: uuid::Uuid = field("strategy_uuid")?
+            .parse()
+            .map_err(|e| invalid(format!("strategy_uuid: {e}")))?;
+        inserted += sqlx::query(
+            "INSERT INTO desk.strategy_version (strategy_version_id, strategy_uuid, name, version, semver,
+               content_digest, manifest, status, horizon)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",
+        )
+        .bind(field("strategy_version_id")?)
+        .bind(uuid)
+        .bind(field("name")?)
+        .bind(version as i32)
+        .bind(field("semver")?)
+        .bind(&digest)
+        .bind(&manifest)
+        .bind(field("status")?)
+        .bind(field("horizon")?)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    Ok(inserted)
 }

@@ -15,7 +15,7 @@ use market::news::{NewsItem, Verification};
 use market::session::{session_state as pure_session_state, SessionState, TradingSession};
 pub use market::source::{MarketBar, MarketQuote, MarketTrade};
 use market::staleness::{assess, Freshness, StalenessLimits, MAX_FUTURE_SKEW_MS};
-use market::universe::{is_venue_symbol, Universe};
+use market::universe::{is_venue_symbol, Universe, MAX_UNIVERSE};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -31,7 +31,9 @@ fn invalid(message: &str) -> StorageError {
 // ---------- universe ----------
 
 /// Replaces the connection's allowlist: listed symbols are enabled (with `max_quote_age_ms` when
-/// given), every other symbol of the connection is disabled. API role.
+/// given), every other owner symbol of the connection is disabled. API role. Real desk 5.6: only
+/// `origin = 'owner'` rows are disabled; a listed symbol that is a discovery row becomes the
+/// owner's, so the worker can no longer delete it.
 pub async fn set_universe(
     tx: &mut Tx<'_>,
     connection: ConnectionId,
@@ -45,10 +47,42 @@ pub async fn set_universe(
         }
     }
     let symbols = universe.symbols();
+    // Real desk C1: the owner's list plus the crew's held rows must fit the cap (a held discovery
+    // row is never deleted), so the universe read never has to cut a symbol the owner listed.
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM desk.broker_connection
+          WHERE tenant_id = desk.current_tenant() AND connection_id = $1",
+    )
+    .bind(connection.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(account) = account {
+        let held = crate::discovery::held_symbols(tx, account).await?;
+        let crew: Vec<String> = sqlx::query_scalar(
+            "SELECT symbol FROM desk.market_universe
+              WHERE tenant_id = desk.current_tenant() AND connection_id = $1 AND enabled
+                AND origin = 'discovery' AND NOT (symbol = ANY($2))",
+        )
+        .bind(connection.as_uuid())
+        .bind(&symbols)
+        .fetch_all(&mut **tx)
+        .await?;
+        let held_crew = crew.iter().filter(|s| held.contains(*s)).count();
+        if symbols.len() + held_crew > MAX_UNIVERSE {
+            return Err(StorageError::Api(ApiError::new(
+                ErrorCode::Validation,
+                format!(
+                    "{} symbols plus {held_crew} the crew holds in a position or order come to {}; a universe holds at most {MAX_UNIVERSE}.",
+                    symbols.len(),
+                    symbols.len() + held_crew
+                ),
+            )));
+        }
+    }
     sqlx::query(
         "UPDATE desk.market_universe SET enabled = false
           WHERE tenant_id = desk.current_tenant() AND connection_id = $1
-            AND NOT (symbol = ANY($2))",
+            AND origin = 'owner' AND NOT (symbol = ANY($2))",
     )
     .bind(connection.as_uuid())
     .bind(&symbols)
@@ -71,6 +105,7 @@ pub async fn set_universe(
              VALUES (desk.current_tenant(), $1, $2, COALESCE($3, 60000), $4)
              ON CONFLICT (tenant_id, connection_id, symbol) DO UPDATE
                SET enabled = true,
+                   origin = 'owner',
                    feed = $4,
                    max_quote_age_ms = COALESCE($3, desk.market_universe.max_quote_age_ms)",
         )
@@ -100,6 +135,7 @@ pub async fn save_universe(
     let current = crate::connections::get(tx, connection).await?;
     let read = "SELECT symbol, max_quote_age_ms, feed FROM desk.market_universe
                  WHERE tenant_id = desk.current_tenant() AND connection_id = $1 AND enabled
+                   AND origin = 'owner'
                  ORDER BY symbol";
     let before: Vec<(String, i32, String)> = sqlx::query_as(read)
         .bind(connection.as_uuid())
@@ -135,17 +171,48 @@ pub async fn save_universe(
     Ok(())
 }
 
-/// The connection's enabled symbols.
+/// The connection's enabled symbols. Never errors on an over-cap table (owner rows plus held
+/// discovery rows past `MAX_UNIVERSE`): owner rows first, then held discovery rows, then the rest
+/// by symbol, cut at the cap, so ingest and Market runs keep going.
 pub async fn universe(tx: &mut Tx<'_>, connection: ConnectionId) -> Result<Universe, StorageError> {
-    let symbols: Vec<String> = sqlx::query_scalar(
+    // rd_fix M1: owner rows, then held crew rows (open lot, live episode or working order), then
+    // the rest by symbol, so a cut never drops a position's quotes.
+    let sql = format!(
+        "SELECT u.symbol FROM desk.market_universe u
+          WHERE u.tenant_id = desk.current_tenant() AND u.connection_id = $1 AND u.enabled
+          ORDER BY (u.origin = 'owner') DESC, {} DESC, u.symbol
+          LIMIT $2",
+        crate::discovery::held_sql(crate::discovery::CONNECTION_ACCOUNT, "u.symbol")
+    );
+    let mut symbols: Vec<String> = sqlx::query_scalar(&sql)
+        .bind(connection.as_uuid())
+        .bind(MAX_UNIVERSE as i64 + 1)
+        .fetch_all(&mut **tx)
+        .await?;
+    if symbols.len() > MAX_UNIVERSE {
+        symbols.truncate(MAX_UNIVERSE);
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(%connection, "market universe over the cap of {MAX_UNIVERSE}; unheld discovery rows past it are left out");
+        }
+    }
+    Universe::new(symbols).map_err(|e| invalid(&e.to_string()))
+}
+
+/// The owner's own enabled symbols (`origin = 'owner'`), sorted: what "Always include" edits.
+pub async fn pinned(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+) -> Result<Vec<String>, StorageError> {
+    Ok(sqlx::query_scalar(
         "SELECT symbol FROM desk.market_universe
           WHERE tenant_id = desk.current_tenant() AND connection_id = $1 AND enabled
+            AND origin = 'owner'
           ORDER BY symbol",
     )
     .bind(connection.as_uuid())
     .fetch_all(&mut **tx)
-    .await?;
-    Universe::new(symbols).map_err(|e| invalid(&e.to_string()))
+    .await?)
 }
 
 /// The connection that serves `symbol` for `account`: the account's non-withdrawn Alpaca
@@ -1120,18 +1187,36 @@ pub async fn ingest_connections(
     account: AccountId,
     environment: domain::enums::Environment,
 ) -> Result<Vec<ConnectionId>, StorageError> {
+    market_connections(tx, account, environment, false).await
+}
+
+/// [`ingest_connections`], plus (`with_discovery`) every such connection whose discovery policy
+/// is on (no stored policy is the default, on) even with an empty universe: a fresh real install
+/// has no symbols until the crew's first scan, which needs the ingest loop and its calendar.
+pub async fn market_connections(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    environment: domain::enums::Environment,
+    with_discovery: bool,
+) -> Result<Vec<ConnectionId>, StorageError> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT c.connection_id FROM desk.broker_connection c
           WHERE c.tenant_id = desk.current_tenant() AND c.account_id = $1
             AND c.environment = $2::desk.environment
             AND c.broker = 'alpaca' AND c.support_status <> 'withdrawn'
-            AND EXISTS (SELECT 1 FROM desk.market_universe u
-                         WHERE u.tenant_id = c.tenant_id AND u.connection_id = c.connection_id
-                           AND u.enabled)
+            AND (EXISTS (SELECT 1 FROM desk.market_universe u
+                          WHERE u.tenant_id = c.tenant_id AND u.connection_id = c.connection_id
+                            AND u.enabled)
+                 OR ($3 AND COALESCE((SELECT (p.policy->>'enabled')::boolean
+                                        FROM desk.discovery_policy p
+                                       WHERE p.tenant_id = c.tenant_id
+                                         AND p.connection_id = c.connection_id),
+                                      c.environment <> 'live')))
           ORDER BY c.connection_id",
     )
     .bind(account.as_uuid())
     .bind(environment.as_str())
+    .bind(with_discovery)
     .fetch_all(&mut **tx)
     .await?;
     Ok(ids.into_iter().map(ConnectionId::from_uuid).collect())

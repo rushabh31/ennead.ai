@@ -140,7 +140,48 @@ pub async fn seed_workspace(pool: &PgPool, fixtures_dir: &Path) -> Result<SeedId
             ConnectionId::new_v4(),
         ],
     };
-    insert_workspace(pool, ids, &fx).await
+    insert_workspace(pool, ids, &fx, None).await
+}
+
+/// Real desk 3.2: the seed's tenant, owner, accounts, connections, providers, prompts and profiles
+/// under the same ids, with `workspace_kind = 'real'`, display numbers from 1 and one paper
+/// mandate "Crew shortlist" (review authority, every Market manifest version, no allowed symbols,
+/// following the discovery shortlist). No run, evidence or marks. Idempotent like the seed: when
+/// the tenant exists (either kind) its ids are returned and nothing is written.
+pub async fn bootstrap_real(
+    pool: &PgPool,
+    fixtures_dir: &Path,
+    strategies_dir: &Path,
+) -> Result<SeedIds, StorageError> {
+    let mut versions: Vec<String> =
+        strategy::load_manifests_for(strategies_dir, domain::live::RunSource::Market)
+            .map_err(|e| DomainError::Invalid(format!("market manifests: {e}")))?
+            .into_iter()
+            .map(|m| m.strategy_version_id)
+            .collect();
+    // The first id names the mandate's strategy (`mandates::from_row`): lead with the Market
+    // version "Event continuation" selects, which has a label.
+    let lead = domain::policy::market_strategy_id_for_label("Event continuation");
+    versions.sort_by_key(|id| Some(id.as_str()) != lead);
+    if versions.is_empty() {
+        return Err(DomainError::Invalid("no Market strategy manifest".into()).into());
+    }
+    let fx = load_fixture(fixtures_dir)?;
+    let w = &fx.seed_workspace;
+    let ids = SeedIds {
+        tenant: TenantId::from_uuid(w.tenant_id),
+        user: UserId::from_uuid(w.user_id),
+        paper_account: AccountId::from_uuid(w.paper_account_id),
+        live_account: AccountId::from_uuid(w.live_account_id),
+        mandate: MandateId::from_uuid(w.mandate_id),
+        providers: (0..PROVIDERS.len()).map(|_| ProviderId::new_v4()).collect(),
+        connections: [
+            ConnectionId::new_v4(),
+            ConnectionId::new_v4(),
+            ConnectionId::new_v4(),
+        ],
+    };
+    insert_workspace(pool, ids, &fx, Some(&versions)).await
 }
 
 /// Used by `testkit::second_tenant`: the same workspace under fresh ids.
@@ -162,7 +203,7 @@ pub(crate) async fn seed_random_workspace(
             ConnectionId::new_v4(),
         ],
     };
-    insert_workspace(pool, ids, &fx).await
+    insert_workspace(pool, ids, &fx, None).await
 }
 
 async fn existing_ids(tx: &mut tx::Tx<'_>, ids: SeedIds) -> Result<SeedIds, StorageError> {
@@ -194,10 +235,13 @@ async fn existing_ids(tx: &mut tx::Tx<'_>, ids: SeedIds) -> Result<SeedIds, Stor
     })
 }
 
+/// `real_versions`: `None` writes the demo seed exactly as always; `Some(Market version ids)`
+/// writes the real workspace of [`bootstrap_real`].
 async fn insert_workspace(
     pool: &PgPool,
     ids: SeedIds,
     fx: &SessionFixture,
+    real_versions: Option<&[String]>,
 ) -> Result<SeedIds, StorageError> {
     let w = &fx.seed_workspace;
     let (tenant, user) = (ids.tenant.as_uuid(), ids.user.as_uuid());
@@ -210,9 +254,14 @@ async fn insert_workspace(
     if exists {
         return existing_ids(&mut t, ids).await;
     }
-    sqlx::query("INSERT INTO desk.tenant (tenant_id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO desk.tenant (tenant_id, name, workspace_kind) VALUES ($1, $2, $3)")
         .bind(tenant)
         .bind(&w.workspace_name)
+        .bind(if real_versions.is_some() {
+            "real"
+        } else {
+            "demo"
+        })
         .execute(&mut *t)
         .await?;
     sqlx::query("INSERT INTO desk.app_user (tenant_id, user_id, display_name, initials) VALUES ($1,$2,$3,$4)")
@@ -259,8 +308,9 @@ async fn insert_workspace(
          VALUES ($1,$2,'UTC','Comfortable',true,'{}')",
     )
     .bind(tenant).bind(&w.workspace_name).execute(&mut *t).await?;
-    sqlx::query("INSERT INTO desk.run_display_seq (tenant_id, next_number) VALUES ($1, 1042)")
+    sqlx::query("INSERT INTO desk.run_display_seq (tenant_id, next_number) VALUES ($1, $2)")
         .bind(tenant)
+        .bind(if real_versions.is_some() { 1_i64 } else { 1042 })
         .execute(&mut *t)
         .await?;
 
@@ -274,12 +324,30 @@ async fn insert_workspace(
         money("100.00")?,
         money("3.00")?,
     );
-    let policy = MandatePolicy::default();
-    let fields = json!({
-        "name": "Event-driven equities", "capital": fmt2(capital), "planned_loss": fmt2(planned),
+    let mut policy = MandatePolicy::default();
+    let (name, versions) = match real_versions {
+        None => (
+            "Event-driven equities",
+            vec!["event-continuation@3".to_string()],
+        ),
+        Some(v) => {
+            policy.allowed_symbols = Vec::new();
+            ("Crew shortlist", v.to_vec())
+        }
+    };
+    let mut fields = json!({
+        "name": name, "capital": fmt2(capital), "planned_loss": fmt2(planned),
         "stress_limit": fmt2(stress), "daily_loss": fmt2(daily), "daily_model_budget": fmt2(model),
         "strategy": "Event continuation", "authority": "review",
     });
+    if real_versions.is_some() {
+        // As `mandates::Terms::digest`: the label and pinned id of the first version.
+        fields["strategy"] = json!(versions
+            .first()
+            .and_then(|id| domain::policy::strategy_label_for_id(id))
+            .unwrap_or_default());
+        fields["strategy_id"] = json!(versions[0]);
+    }
     sqlx::query(
         "INSERT INTO desk.mandate (tenant_id, mandate_id, account_id, environment, current_revision, active_revision)
          VALUES ($1,$2,$3,'paper',1,1)",
@@ -289,14 +357,27 @@ async fn insert_workspace(
         "INSERT INTO desk.mandate_version (tenant_id, mandate_id, revision, status, name, capital_usd, planned_loss_usd,
            stress_limit_usd, daily_loss_usd, daily_model_budget_usd, authority, strategy_version_ids, policy,
            policy_digest, created_by, activated_at)
-         VALUES ($1,$2,1,'active','Event-driven equities',$3,$4,$5,$6,$7,'review',ARRAY['event-continuation@3'],$8,$9,$10,now())",
+         VALUES ($1,$2,1,'active',$11,$3,$4,$5,$6,$7,'review',$12,$8,$9,$10,now())",
     )
     .bind(tenant).bind(mandate).bind(capital).bind(planned).bind(stress).bind(daily).bind(model)
     .bind(serde_json::to_value(&policy).map_err(|e| DomainError::Invalid(e.to_string()))?)
     .bind(policy_digest(&fields, &policy))
     .bind(user)
+    .bind(name)
+    .bind(&versions)
     .execute(&mut *t)
     .await?;
+    if real_versions.is_some() {
+        sqlx::query(
+            "INSERT INTO desk.mandate_discovery (tenant_id, mandate_id, follow_discovery, updated_by)
+             VALUES ($1,$2,true,$3)",
+        )
+        .bind(tenant)
+        .bind(mandate)
+        .bind(user)
+        .execute(&mut *t)
+        .await?;
+    }
     sqlx::query("INSERT INTO desk.mandate_allocation (tenant_id, mandate_id, available_usd, reserved_usd) VALUES ($1,$2,$3,0)")
         .bind(tenant).bind(mandate).bind(capital).execute(&mut *t).await?;
 

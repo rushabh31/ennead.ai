@@ -189,6 +189,9 @@ async function scenario(mock: Mock) {
   const runs = (await get('listRuns', a)) as { items: { run_id: string; decision_id: string | null; status: string }[] };
   const run = runs.items.at(-1)!;
   await get('getLatestOpportunities', a);
+  // real desk 6.1, 7.1
+  await get('getDeskStatus', a);
+  await post('putMandateDiscovery', { mandateId: m.mandate_id }, { follow_discovery: true });
   await get('getRun', { runId: run.run_id });
   await get('getRunSnapshot', { runId: run.run_id }, { environment: 'paper' });
   await get('streamRunEvents', { runId: run.run_id }, { after: '0' });
@@ -237,6 +240,9 @@ async function scenario(mock: Mock) {
   await get('getMarketUniverse', { connectionId: connection.connection_id });
   await post('putMarketUniverse', { connectionId: connection.connection_id }, { symbols: ['KITE'] });
   await get('getMarketFeed', { connectionId: connection.connection_id });
+  await get('getDiscovery', { connectionId: connection.connection_id });
+  await post('putDiscovery', { connectionId: connection.connection_id }, { enabled: true, min_price: '5.00', min_dollar_volume: '2000000.00', max_spread_bp: '10', max_watch: 20, max_new_per_day: 5, use_screener: true, pins: ['AAPL'], excludes: [] });
+  await post('putDiscovery', { connectionId: connection.connection_id }, { max_watch: 0, pins: [], excludes: [] });
   // round 1: strategy-version approval for live entries
   {
     const list = (await get('listStrategyApprovals')) as { items: { strategy_version_id: string; content_digest: string }[] };

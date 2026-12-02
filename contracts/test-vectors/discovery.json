@@ -1,0 +1,932 @@
+{
+  "_doc": "Golden values for real desk design 5.3 (docs/superpowers/specs/2026-12-02-real-desk-design.md): market::discovery::select and rank. Hand-derived; asserted by crates/market/tests/discovery.rs. Do not re-derive in a test. `policy` holds overrides on DiscoveryPolicy::default() (min_price 5.00, min_dollar_volume 2000000.00, max_spread_bp 10, max_watch 20, max_new_per_day 5). A fact field that is absent is unknown (null). `skipped` is in symbol order. Cap rule: survivors are walked in watch order; a full watchlist gives OVER_CAP, else a symbol without history beyond max_new_per_day gives NEW_SYMBOL_CAP and the slot stays open for a later symbol. Duplicate symbols merge: origins united, a fact kept only when every source that knows it agrees (else unknown), has_history only when all agree. Rank: eligible by score desc then symbol; skipped after, in symbol order; an unsupported best pair with no reasons gives NO_MODEL_SUPPORT; a symbol with a supported pair but no positive score gives NO_POSITIVE_SCORE (best = the best supported pair).",
+  "select": [
+    {
+      "name": "each_filter_reason_and_boundaries",
+      "policy": {
+        "excludes": [
+          "EXC",
+          "EXN"
+        ]
+      },
+      "facts": [
+        {
+          "symbol": "EXC",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "EXN",
+          "origins": [
+            "base"
+          ],
+          "tradable": false,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NTR",
+          "origins": [
+            "base"
+          ],
+          "tradable": false,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NLS",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": false,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NTF",
+          "origins": [
+            "base"
+          ],
+          "tradable": false,
+          "listed": true,
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "UNK",
+          "origins": [
+            "base"
+          ],
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "UNL",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NOP",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NOV",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "NOS",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "has_history": true
+        },
+        {
+          "symbol": "CHP",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "4.99",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "ILQ",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "1999999.99",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "WID",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "10.01",
+          "has_history": true
+        },
+        {
+          "symbol": "EDP",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "5.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "EDS",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000",
+          "spread_bp": "10",
+          "has_history": true
+        },
+        {
+          "symbol": "OKA",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "3000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "EDV",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        }
+      ],
+      "expect": {
+        "watch": [
+          "EDP",
+          "EDS",
+          "OKA",
+          "EDV"
+        ],
+        "skipped": [
+          {
+            "symbol": "CHP",
+            "reason": "PRICE_BELOW_MIN"
+          },
+          {
+            "symbol": "EXC",
+            "reason": "EXCLUDED_BY_OWNER"
+          },
+          {
+            "symbol": "EXN",
+            "reason": "EXCLUDED_BY_OWNER"
+          },
+          {
+            "symbol": "ILQ",
+            "reason": "ILLIQUID"
+          },
+          {
+            "symbol": "NLS",
+            "reason": "NOT_TRADABLE"
+          },
+          {
+            "symbol": "NOP",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "NOS",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "NOV",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "NTF",
+            "reason": "NOT_TRADABLE"
+          },
+          {
+            "symbol": "NTR",
+            "reason": "NOT_TRADABLE"
+          },
+          {
+            "symbol": "UNK",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "UNL",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "WID",
+            "reason": "SPREAD_WIDE"
+          }
+        ]
+      }
+    },
+    {
+      "name": "exclude_beats_pin_and_pins_first",
+      "policy": {
+        "pins": [
+          "ZZZ",
+          "PPP",
+          "EXP",
+          "PNT"
+        ],
+        "excludes": [
+          "EXP"
+        ]
+      },
+      "facts": [
+        {
+          "symbol": "ZZZ",
+          "origins": [
+            "pin"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2500000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "PPP",
+          "origins": [
+            "pin"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2100000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "EXP",
+          "origins": [
+            "pin"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "PNT",
+          "origins": [
+            "pin"
+          ],
+          "tradable": false,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "PIO",
+          "origins": [
+            "pin"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "BBB",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "AAA",
+          "origins": [
+            "screener"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        }
+      ],
+      "expect": {
+        "watch": [
+          "PIO",
+          "PPP",
+          "ZZZ",
+          "AAA",
+          "BBB"
+        ],
+        "skipped": [
+          {
+            "symbol": "EXP",
+            "reason": "EXCLUDED_BY_OWNER"
+          },
+          {
+            "symbol": "PNT",
+            "reason": "NOT_TRADABLE"
+          }
+        ]
+      }
+    },
+    {
+      "name": "over_cap_keeps_pins",
+      "policy": {
+        "max_watch": 2,
+        "pins": [
+          "DDD"
+        ]
+      },
+      "facts": [
+        {
+          "symbol": "AAA",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "3000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "BBB",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "CCC",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "4000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "DDD",
+          "origins": [
+            "pin"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2000000",
+          "spread_bp": "2",
+          "has_history": true
+        }
+      ],
+      "expect": {
+        "watch": [
+          "DDD",
+          "BBB"
+        ],
+        "skipped": [
+          {
+            "symbol": "AAA",
+            "reason": "OVER_CAP"
+          },
+          {
+            "symbol": "CCC",
+            "reason": "OVER_CAP"
+          }
+        ]
+      }
+    },
+    {
+      "name": "new_symbol_cap_only_without_history",
+      "policy": {
+        "max_watch": 4,
+        "max_new_per_day": 1
+      },
+      "facts": [
+        {
+          "symbol": "N1",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000",
+          "spread_bp": "2",
+          "has_history": false
+        },
+        {
+          "symbol": "N2",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "8000000",
+          "spread_bp": "2",
+          "has_history": false
+        },
+        {
+          "symbol": "H1",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "7000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "N3",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "6000000",
+          "spread_bp": "2",
+          "has_history": false
+        },
+        {
+          "symbol": "H2",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "H3",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "4000000",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "N4",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "3000000",
+          "spread_bp": "2",
+          "has_history": false
+        },
+        {
+          "symbol": "H4",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "2500000",
+          "spread_bp": "2",
+          "has_history": true
+        }
+      ],
+      "expect": {
+        "watch": [
+          "N1",
+          "H1",
+          "H2",
+          "H3"
+        ],
+        "skipped": [
+          {
+            "symbol": "H4",
+            "reason": "OVER_CAP"
+          },
+          {
+            "symbol": "N2",
+            "reason": "NEW_SYMBOL_CAP"
+          },
+          {
+            "symbol": "N3",
+            "reason": "NEW_SYMBOL_CAP"
+          },
+          {
+            "symbol": "N4",
+            "reason": "OVER_CAP"
+          }
+        ]
+      }
+    },
+    {
+      "name": "two_origins_merge_once",
+      "policy": {},
+      "facts": [
+        {
+          "symbol": "AAPL",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "MSFT",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "8000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "AAPL",
+          "origins": [
+            "screener"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "CNF",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "CNF",
+          "origins": [
+            "screener"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "101.00",
+          "prev_dollar_volume": "5000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "HIS",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "7000000.00",
+          "spread_bp": "2",
+          "has_history": true
+        },
+        {
+          "symbol": "HIS",
+          "origins": [
+            "agent"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "spread_bp": "2",
+          "has_history": false
+        }
+      ],
+      "expect": {
+        "watch": [
+          "AAPL",
+          "MSFT",
+          "HIS"
+        ],
+        "skipped": [
+          {
+            "symbol": "CNF",
+            "reason": "NO_DATA"
+          }
+        ],
+        "origins": {
+          "AAPL": [
+            "base",
+            "screener"
+          ],
+          "HIS": [
+            "base",
+            "agent"
+          ],
+          "CNF": [
+            "base",
+            "screener"
+          ]
+        },
+        "has_history": {
+          "AAPL": true,
+          "HIS": false
+        }
+      }
+    },
+    {
+      "name": "empty",
+      "policy": {},
+      "facts": [],
+      "expect": {
+        "watch": [],
+        "skipped": []
+      }
+    }
+  ],
+  "rank": [
+    {
+      "name": "mixed",
+      "watch": [
+        "FFF",
+        "DDD",
+        "CCC",
+        "BBB",
+        "AAA",
+        "EEE"
+      ],
+      "pairs": [
+        {
+          "symbol": "AAA",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "12"
+        },
+        {
+          "symbol": "AAA",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000002",
+          "calibration_id": "00000000-0000-4000-9000-000000000002",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "30"
+        },
+        {
+          "symbol": "AAA",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000003",
+          "calibration_id": "00000000-0000-4000-9000-000000000003",
+          "model_support": false,
+          "support_reasons": [
+            "LOWER_BOUND_NOT_POSITIVE"
+          ],
+          "score_bp": "50"
+        },
+        {
+          "symbol": "BBB",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000002",
+          "calibration_id": "00000000-0000-4000-9000-000000000002",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "30"
+        },
+        {
+          "symbol": "BBB",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "30"
+        },
+        {
+          "symbol": "CCC",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": false,
+          "support_reasons": [
+            "selection_failed"
+          ],
+          "score_bp": "5"
+        },
+        {
+          "symbol": "CCC",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000002",
+          "calibration_id": "00000000-0000-4000-9000-000000000002",
+          "model_support": false,
+          "support_reasons": [
+            "LOWER_BOUND_NOT_POSITIVE",
+            "selection_failed"
+          ],
+          "score_bp": "8"
+        },
+        {
+          "symbol": "EEE",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "40"
+        },
+        {
+          "symbol": "FFF",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": false,
+          "support_reasons": []
+        },
+        {
+          "symbol": "ZZZ",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "99"
+        }
+      ],
+      "expect": [
+        {
+          "symbol": "EEE",
+          "rank": 1,
+          "state": "eligible",
+          "reason_code": null,
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "symbol": "AAA",
+          "rank": 2,
+          "state": "eligible",
+          "reason_code": null,
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000002"
+        },
+        {
+          "symbol": "BBB",
+          "rank": 3,
+          "state": "eligible",
+          "reason_code": null,
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "symbol": "CCC",
+          "rank": 4,
+          "state": "skipped",
+          "reason_code": "LOWER_BOUND_NOT_POSITIVE",
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000002"
+        },
+        {
+          "symbol": "DDD",
+          "rank": 5,
+          "state": "skipped",
+          "reason_code": "NOT_CALIBRATED",
+          "best_strategy_version_id": null
+        },
+        {
+          "symbol": "FFF",
+          "rank": 6,
+          "state": "skipped",
+          "reason_code": "NO_MODEL_SUPPORT",
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000001"
+        }
+      ]
+    },
+    {
+      "name": "supported_without_positive_score",
+      "watch": [
+        "HHH",
+        "GGG"
+      ],
+      "pairs": [
+        {
+          "symbol": "GGG",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "0"
+        },
+        {
+          "symbol": "HHH",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000001",
+          "calibration_id": "00000000-0000-4000-9000-000000000001",
+          "model_support": true,
+          "support_reasons": [],
+          "score_bp": "-4"
+        },
+        {
+          "symbol": "HHH",
+          "strategy_version_id": "00000000-0000-4000-8000-000000000002",
+          "calibration_id": "00000000-0000-4000-9000-000000000002",
+          "model_support": false,
+          "support_reasons": [
+            "LOWER_BOUND_NOT_POSITIVE"
+          ],
+          "score_bp": "9"
+        }
+      ],
+      "expect": [
+        {
+          "symbol": "GGG",
+          "rank": 1,
+          "state": "skipped",
+          "reason_code": "NO_POSITIVE_SCORE",
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000001"
+        },
+        {
+          "symbol": "HHH",
+          "rank": 2,
+          "state": "skipped",
+          "reason_code": "NO_POSITIVE_SCORE",
+          "best_strategy_version_id": "00000000-0000-4000-8000-000000000001"
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "watch": [],
+      "pairs": [],
+      "expect": []
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 //! Task D handler tests: HTTP against a `desk_api` pool, so row-level security is real.
 mod admin;
 mod connections;
+mod discovery; // real desk E
 mod fix_breaks;
 mod fix_connections;
 mod fix_studio;

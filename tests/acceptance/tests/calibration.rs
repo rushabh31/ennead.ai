@@ -2116,7 +2116,12 @@ async fn a_suspension_leaves_an_open_position_and_its_stop_alone(owner: PgPool) 
     stop_out(&d, &v, &run, qty).await;
     assert_eq!(d.w.count("SELECT count(*) FROM desk.execution").await, 2);
     nothing_open(&v.venue, "open position after a suspension").await;
-    // And the pair no longer starts a run.
+    // And the pair no longer starts a run. The quote refresher stops first: a quote it stamps
+    // after the run's `now` is not the run's (no look-ahead), so the features would lack a spread
+    // and every pair would fail on it (`no_qualifying_event`), a wall-clock race under load.
+    d.fresh.cancel();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    quote(&d.w, d.w.seed.ids.connections[1]).await;
     let out = d.start("cal-open-2").await;
     assert_eq!(
         out.reason_code.as_deref(),

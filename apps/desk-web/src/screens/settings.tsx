@@ -93,7 +93,8 @@ export default function Settings() {
         </Card>
         <Card title="Developer tools">
           <div className="pad">
-            <Row l="Schema" r={schema ?? '—'} />
+            {/* the fixture schema version means nothing on a real workspace */}
+            {store.summary?.workspace_kind === 'real' ? null : <Row l="Schema" r={schema ?? '—'} />}
             <Row l="Data store" r="Local PostgreSQL" />
             <Row l="Workspace events" r={String(total ?? activity?.length ?? '—')} />
             <div className="formactions">

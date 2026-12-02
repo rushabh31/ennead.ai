@@ -535,7 +535,7 @@ pub(crate) fn to_source_error(e: BrokerError) -> SourceError {
 }
 
 pub struct AlpacaDataClient {
-    http: DataHttp,
+    pub(crate) http: DataHttp,
     /// The condition codes of the newest quote read per symbol (R-E 9).
     quote_conditions: Mutex<BTreeMap<String, QuoteConditions>>,
 }
