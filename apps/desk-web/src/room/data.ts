@@ -153,6 +153,12 @@ export interface Review {
 
 export interface RoomData {
   snap: Schemas['RunSnapshot'];
+  /** the chosen strategy's name (`proposal_extras.chosen.name`, else from the proposal's version), null without one */
+  strategyName: string | null;
+  /** bar of the `strategy.selected` row, null before it */
+  strategyBar: number | null;
+  /** the cause of each exit intent (`payload.intent_id`) from `exit.triggered` / `position.reviewed` (agent_exit), tape or not */
+  exitCauses: Map<string, { cause: ExitCause; requestBar: number }>;
   /**
    * A Market run (wall clock, real quotes): no fixture, no replay of a fixed session. Every bar number in `RoomData` is a
    * position in `bars` (0 = the first bar the snapshot sends); the server numbers wall-clock bars by the minute of the
@@ -315,7 +321,7 @@ export function normalize(snapshot: Schemas['RunSnapshot'] | RoomSnapshot): Room
   const live = run.environment === 'live';
   const decision = (s.decision ?? null) as Schemas['Decision'] | null;
   // the strategy card's text is not in the digest-bound proposal: the server sends it at the snapshot root
-  const extras = (s.proposal_extras ?? null) as { rationale?: string; runner_up_note?: string } | null;
+  const extras = (s.proposal_extras ?? null) as { rationale?: string; runner_up_note?: string; chosen?: { name?: string } | null } | null;
   const rawProposal = (decision?.proposal ?? null) as Raw | null;
   const proposal = (rawProposal
     ? {
@@ -439,6 +445,9 @@ export function normalize(snapshot: Schemas['RunSnapshot'] | RoomSnapshot): Room
 
   return {
     snap: s as Schemas['RunSnapshot'],
+    strategyName: extras?.chosen?.name || strategyLabel(proposal?.strategy_version) || null,
+    strategyBar: events.find((e) => e.type === EVENT.strategySelected)?.bar ?? null,
+    exitCauses: exitCausesOf(s.events as Envelope[], (t) => posOf(barOf(t, clock.session_start))),
     market,
     wall,
     label,
@@ -508,6 +517,28 @@ function skewOf(s: Raw, mv: Raw | null): number {
   return 0;
 }
 
+const intentOf = (e: { payload?: unknown }): string | null => {
+  const id = (e.payload as { intent_id?: unknown } | undefined)?.intent_id;
+  return typeof id === 'string' && id ? id : null;
+};
+const RULE_CAUSES: ReadonlySet<string> = new Set<ExitCause>(['scale_out', 'final_target', 'trailing', 'time_stop', 'session_close', 'stop_breached']);
+
+/** intent -> cause from every stored envelope (tape and non-tape); an unknown exit rule is a stop */
+function exitCausesOf(events: readonly Envelope[], barAt: (at: string) => number): RoomData['exitCauses'] {
+  const out: RoomData['exitCauses'] = new Map();
+  for (const e of events) {
+    const intent = intentOf(e);
+    const rule = ruleOf(e);
+    if (!intent) continue;
+    let cause: ExitCause;
+    if (e.type === EVENT.exitTriggered) cause = rule && RULE_CAUSES.has(rule) ? (rule as ExitCause) : 'stop';
+    else if (e.type === EVENT.positionReviewed && rule === EXIT_RULE.agentExit) cause = 'agent_exit';
+    else continue;
+    out.set(intent, { cause, requestBar: barAt(e.occurred_at) });
+  }
+  return out;
+}
+
 /** The hover group of a row, from its event type alone. */
 function overlayOf(e: Ev, v2Bar: number | null, positionByBar: ({ shares: number } | null)[]): string | null {
   const inV2 = v2Bar !== null && e.bar >= v2Bar;
@@ -540,6 +571,26 @@ function overlayOf(e: Ev, v2Bar: number | null, positionByBar: ({ shares: number
 /** the bar the viewer has reached: the server clock, or the replay position */
 export const knownBar = (d: RoomData, replay: number | null): number => (replay !== null ? replay : d.rank);
 
+/** why a sell happened: the `exit.triggered` rule or the monitor's `agent_exit`, else inferred */
+export type ExitCause =
+  | 'scale_out'
+  | 'final_target'
+  | 'trailing'
+  | 'time_stop'
+  | 'session_close'
+  | 'stop_breached'
+  | 'agent_exit'
+  | 'flatten'
+  | 'stop';
+export interface SellMark {
+  ev: Ev;
+  cause: ExitCause;
+  /** the sell left the account flat */
+  closes: boolean;
+  /** bar of the cause event (the request), null when inferred */
+  requestBar: number | null;
+}
+
 /** What the trade looks like at bar `sh`, from the events that have happened by then and the server's per-bar position. */
 export interface Trade {
   vis: Ev[];
@@ -562,6 +613,8 @@ export interface Trade {
   gate: Ev | undefined;
   submitted: boolean;
   full: boolean;
+  /** every sell fill seen by the bar, oldest first, with its cause */
+  sells: SellMark[];
 }
 
 /** The plan as it stood at bar `sh` (the server's `plan_by_bar`), else the plan the snapshot ends with. */
@@ -584,6 +637,20 @@ export function tradeAt(d: RoomData, sh: number): Trade {
   const buyQty = sold ? (d.entry?.qty ?? at?.shares ?? 0) : (at?.shares ?? 0);
   const t2Rule = vis.find((e) => e.type === EVENT.exitTriggered && ruleOf(e.envelope) === EXIT_RULE.finalTarget);
   const t2 = exit && t2Rule && exit.seq > t2Rule.seq ? exit : undefined;
+  const flatten = vis.some((e) => e.type === EVENT.flattenPlanned);
+  const sells = vis
+    .filter((e) => e.qty < 0)
+    .map((ev): SellMark => {
+      const closes = ev === exit;
+      const intent = intentOf(ev.envelope);
+      const known = intent ? d.exitCauses.get(intent) : undefined;
+      if (known) return { ev, cause: known.cause, closes, requestBar: known.requestBar };
+      // no join: agree with `t2` (a final_target row before the close); a partial is a scale-out only when the server
+      // said so (a scale_out row before it), never by default: a partial stop or flatten must not look like a profit-take
+      const scaled = vis.some((e) => e.type === EVENT.exitTriggered && ruleOf(e.envelope) === EXIT_RULE.scaleOut && e.seq < ev.seq);
+      const cause: ExitCause = closes && ev === t2 ? 'final_target' : !closes && scaled ? 'scale_out' : flatten ? 'flatten' : 'stop';
+      return { ev, cause, closes, requestBar: null };
+    });
   const v2Bar = planAt(d, sh)?.revisions.find((r) => r.version > 1 && r.bar <= sh)?.bar ?? null;
   return {
     vis,
@@ -594,7 +661,7 @@ export function tradeAt(d: RoomData, sh: number): Trade {
     exit,
     t1,
     t2,
-    flatten: vis.some((e) => e.type === EVENT.flattenPlanned),
+    flatten,
     v2Bar,
     planned: vis.some((e) => e.type === EVENT.proposalCreated),
     declined:
@@ -603,6 +670,7 @@ export function tradeAt(d: RoomData, sh: number): Trade {
     gate: d.status === 'Abstained' ? vis.find((e) => e.type === EVENT.runAbstained) : undefined,
     submitted: vis.some((e) => e.type === EVENT.orderAcknowledged),
     full: !!d.proposal && buyQty >= d.proposal.quantity,
+    sells,
   };
 }
 

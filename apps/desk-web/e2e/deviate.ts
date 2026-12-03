@@ -117,7 +117,8 @@ export function textOf(n: RawNode): string {
 export type Op =
   | { id: string; op: 'text'; root: string; path: number[]; to: string }
   | { id: string; op: 'attr'; root: string; path: number[]; attr: string; to: string | null }
-  | { id: string; op: 'remove'; root: string; path: number[] };
+  | { id: string; op: 'remove'; root: string; path: number[] }
+  | { id: string; op: 'hide'; root: string; path: number[] };
 
 interface Hit {
   root: string;
@@ -146,11 +147,18 @@ export function findHits(roots: Roots, d: Deviation): Hit[] {
     walkHits(roots, (hit, node) => {
       if (typeof node === 'string' && squash(node) === want) hits.push(hit);
     });
-  } else if (d.kind === 'attr' || d.kind === 'remove') {
+  } else if (d.kind === 'attr' || d.kind === 'remove' || d.kind === 'app-only') {
     const steps = parseSelector(d.selector);
     walkHits(roots, (hit, node, chain) => {
       if (typeof node === 'string' || !matchesSteps(node, chain, steps)) return;
       if (d.kind === 'remove' && d.hasText !== undefined && textOf(node) !== squash(d.hasText)) return;
+      if (d.kind === 'app-only') {
+        if (d.textMatches !== undefined && !new RegExp(`^(?:${d.textMatches})$`).test(textOf(node))) return;
+        if (d.attr !== undefined) {
+          const have = Object.entries(node.a).find(([k]) => k.toLowerCase() === d.attr!.toLowerCase());
+          if (!have || !new RegExp(d.strip!).test(have[1])) return;
+        }
+      }
       if (d.kind === 'attr') {
         const have = Object.entries(node.a).find(([k]) => k.toLowerCase() === d.attr.toLowerCase());
         if (d.ref === null ? have : !have || have[1] !== d.ref) return;
@@ -170,8 +178,17 @@ export interface Applied {
   counts: Record<string, number>;
 }
 
-/** Applies the entries that fit (route, env). Behaviour entries are not part of the skeleton. */
-export function applyDeviations(roots: Roots, table: readonly Deviation[], route: string, env: 'paper' | 'live'): Applied {
+/**
+ * Applies the entries that fit (route, env). Behaviour entries are not part of the skeleton. `side` 'ref' (default)
+ * applies the reference entries to the reference's roots; 'app' applies the `app-only` entries to the app's roots.
+ */
+export function applyDeviations(
+  roots: Roots,
+  table: readonly Deviation[],
+  route: string,
+  env: 'paper' | 'live',
+  side: 'ref' | 'app' = 'ref',
+): Applied {
   const copy: Roots = structuredClone(roots);
   const stale: string[] = [];
   const counts: Record<string, number> = {};
@@ -187,12 +204,12 @@ export function applyDeviations(roots: Roots, table: readonly Deviation[], route
     }
     return { parent, node };
   };
-  for (const d of entriesFor(route, env, table)) {
+  for (const d of entriesFor(route, env, table, side)) {
     const hits = findHits(roots, d);
     counts[d.id] = hits.length;
     const want = d.count ?? 1;
     if (hits.length !== want)
-      stale.push(`deviation "${d.id}" matched ${hits.length} place(s) in the reference's ${route}/${env} page, expected ${want}: it is stale or too loose`);
+      stale.push(`deviation "${d.id}" matched ${hits.length} place(s) in the ${side === 'app' ? 'app' : 'reference'}'s ${route}/${env} page, expected ${want}: it is stale or too loose`);
     for (const h of hits) {
       if (d.kind === 'text') {
         const { parent } = at(h.root, h.path);
@@ -208,6 +225,16 @@ export function applyDeviations(roots: Roots, table: readonly Deviation[], route
         const { parent, node } = at(h.root, h.path);
         if (parent) removals.push({ parent, node: node as RawNode });
         ops.push({ id: d.id, op: 'remove', root: h.root, path: h.path });
+      } else if (d.kind === 'app-only') {
+        const { parent, node } = at(h.root, h.path);
+        const n = node as RawNode;
+        if (d.attr !== undefined) {
+          // skeleton only: an attribute is not drawn, so the app page needs no change for boxes and pixels
+          for (const k of Object.keys(n.a)) if (k.toLowerCase() === d.attr.toLowerCase()) n.a[k] = n.a[k]!.replace(new RegExp(d.strip!, 'g'), '');
+        } else {
+          if (parent) removals.push({ parent, node: n });
+          ops.push({ id: d.id, op: 'hide', root: h.root, path: h.path });
+        }
       }
     }
   }
@@ -238,6 +265,7 @@ export function applyOpsInPage({ ops, selectors }: { ops: Op[]; selectors: Recor
   for (const { o, node } of targets) {
     if (!node) continue;
     if (o.op === 'text') node.nodeValue = o.to;
+    else if (o.op === 'hide') (node as HTMLElement).style.setProperty('display', 'none', 'important');
     else if (o.op === 'attr') {
       const el = node as Element;
       if (o.to === null) el.removeAttribute(o.attr);
@@ -267,11 +295,21 @@ export function validateDeviations(table: readonly Deviation[], routes: readonly
     if (d.kind === 'text') {
       if (!squash(d.ref)) p('ref text is empty');
       if (squash(d.ref) === squash(d.app)) p('ref and app text are equal');
-    } else if (d.kind === 'attr' || d.kind === 'remove') {
+    } else if (d.kind === 'attr' || d.kind === 'remove' || d.kind === 'app-only') {
       try {
         parseSelector(d.selector);
       } catch (e) {
         p((e as Error).message);
+      }
+      if (d.kind === 'app-only') {
+        if ((d.attr === undefined) !== (d.strip === undefined)) p('attr and strip go together');
+        for (const re of [d.textMatches, d.strip])
+          if (re !== undefined)
+            try {
+              if (new RegExp(`^(?:${re})$`).test('')) p(`regex /${re}/ matches the empty string`);
+            } catch (e) {
+              p((e as Error).message);
+            }
       }
       if (d.kind === 'attr') {
         if (!d.attr) p('attr is empty');

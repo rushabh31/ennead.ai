@@ -2,14 +2,19 @@
  * The deviations table: every deliberate difference between the app and docs/design/ennead-v10-reference.html (Ennead_10).
  *
  * Nothing else is excused. The structural run applies the entries that fit the cell (route, book) to the REFERENCE's
- * skeleton before comparing (and to the reference page itself, so the box and screenshot checks see the same change).
- * An entry that does not match exactly `count` (default 1) place(s) in the reference fails the cell, so a stale entry
- * cannot linger. With PARITY_SUBJECT=ref the entries are ignored on both sides.
+ * skeleton before comparing (and to the reference page itself, so the box and screenshot checks see the same change);
+ * `app-only` entries are applied to the APP's skeleton and page instead. An entry that does not match exactly `count`
+ * (default 1) place(s) on its side fails the cell, so a stale entry cannot linger. With PARITY_SUBJECT=ref the entries
+ * are ignored on both sides.
  *
  * Kinds
  *   text       one text node of the reference, exact text (whitespace collapsed)      -> `app` text
  *   attr       one attribute of the elements `selector` matches                       -> `app` value (null = no attribute)
  *   remove     the element(s) `selector` matches (optionally only those whose text is `hasText`) -> gone
+ *   app-only   an addition the reference lacks, applied to the APP: the element(s) `selector` matches (optionally only
+ *              those whose whole text matches the regex `textMatches`) are dropped from the app's skeleton and hidden
+ *              (display:none) on the app page; with `attr` + `strip`, only the text the regex `strip` matches in that
+ *              attribute is removed (e.g. sentences the app appends to an aria-label)
  *   behaviour  something the skeleton cannot show (a dialog, a palette action, a status line): the flow specs open it
  *              on the reference and on the app and assert `ref` and `app` respectively
  *
@@ -49,6 +54,16 @@ export interface RemoveDeviation extends Base {
   selector: string;
   hasText?: string;
 }
+export interface AppOnlyDeviation extends Base {
+  kind: 'app-only';
+  selector: string;
+  /** regex source, matched against the element's whole (whitespace-collapsed) text */
+  textMatches?: string;
+  /** with `strip`: the attribute to clean instead of dropping the element */
+  attr?: string;
+  /** regex source; every match is removed from `attr` (the element must carry at least one) */
+  strip?: string;
+}
 export interface BehaviourDeviation extends Base {
   kind: 'behaviour';
   /** where it shows (read by the flow spec and printed in the table) */
@@ -62,7 +77,7 @@ export interface BehaviourDeviation extends Base {
    */
   covered?: string;
 }
-export type Deviation = TextDeviation | AttrDeviation | RemoveDeviation | BehaviourDeviation;
+export type Deviation = TextDeviation | AttrDeviation | RemoveDeviation | AppOnlyDeviation | BehaviourDeviation;
 
 export const DEVIATIONS: readonly Deviation[] = [
   {
@@ -972,6 +987,36 @@ export const DEVIATIONS: readonly Deviation[] = [
     covered: 'apps/desk-web/src/__tests__/room/t2-fill.test.tsx',
   },
   {
+    id: 'room-chart-strategy-label',
+    kind: 'app-only',
+    routes: ['room'],
+    book: 'both',
+    selector: 'div.mk.ov.k-plan.plain.mk-v1',
+    textMatches: '.+ · predicted levels',
+    reason: 'The chosen strategy is named on the chart beside the levels it predicts (from the strategy.selected bar); the mock shows it only in the run header. Reuses mk ov k-plan plain mk-v1, no new CSS.',
+  },
+  {
+    id: 'room-chart-summary-strategy',
+    kind: 'app-only',
+    routes: ['room'],
+    book: 'both',
+    selector: 'div.tvchart',
+    attr: 'aria-label',
+    strip: 'Strategy .+?\\.(?: |$)|Closed by .+? ET\\.(?: |$)',
+    reason: 'The chart summary names the strategy ("Strategy <name>.") and, once closed, the cause ("Closed by <cause> at <HH:MM> ET."), so a screen reader hears what the new label and exit markers show.',
+  },
+  {
+    id: 'room-exit-cause-marker',
+    kind: 'behaviour',
+    routes: ['room'],
+    book: 'both',
+    where: 'exit dot and marker of a sell caused by a time stop, the session close or the Position monitor (no reference state)',
+    ref: '(no reference state)',
+    app: 'Exit · time limit · N @ P / Exit · session close · N @ P / Exit · Position monitor · N @ P / Position monitor · sold N @ P',
+    reason: 'Each sell is drawn by its cause (joined on payload.intent_id) instead of every non-target close reading "stop hit"; amber mk-gate or the monitor colour, the cause always in words. Fixture states keep their DOM.',
+    covered: 'apps/desk-web/src/__tests__/room/chart-overlay.test.tsx',
+  },
+  {
     id: 'room-plan-draft-pending-grid',
     kind: 'behaviour',
     routes: ['room'],
@@ -1328,10 +1373,15 @@ export const DEVIATIONS: readonly Deviation[] = [
   },
 ];
 
-/** Entries the skeleton run applies in a cell. */
-export function entriesFor(route: string, env: 'paper' | 'live', table: readonly Deviation[] = DEVIATIONS): Deviation[] {
+/** Entries the skeleton run applies in a cell, to the reference (default) or to the app (`app-only`). */
+export function entriesFor(
+  route: string,
+  env: 'paper' | 'live',
+  table: readonly Deviation[] = DEVIATIONS,
+  side: 'ref' | 'app' = 'ref',
+): Deviation[] {
   return table.filter(
-    (d) => d.kind !== 'behaviour' && (d.routes === 'all' || d.routes.includes(route)) && (d.book === 'both' || d.book === env),
+    (d) => (side === 'app' ? d.kind === 'app-only' : d.kind !== 'behaviour' && d.kind !== 'app-only') && (d.routes === 'all' || d.routes.includes(route)) && (d.book === 'both' || d.book === env),
   );
 }
 
@@ -1342,12 +1392,17 @@ function referenceOf(d: Deviation): string {
   if (d.kind === 'text') return `text ${code(d.ref)}`;
   if (d.kind === 'attr') return `${code(d.selector)} ${d.ref === null ? `has no ${code(d.attr)}` : `${code(d.attr + '=' + d.ref)}`}`;
   if (d.kind === 'remove') return `${code(d.selector)}${d.hasText ? ` with text ${code(d.hasText)}` : ''}`;
+  if (d.kind === 'app-only') return d.attr ? `${code(d.selector)} ${code(d.attr)} without ${code('/' + d.strip + '/')}` : '(no element)';
   return `${d.where}: ${code(d.ref)}`;
 }
 function appOf(d: Deviation): string {
   if (d.kind === 'text') return `text ${code(d.app)}`;
   if (d.kind === 'attr') return d.app === null ? `no ${code(d.attr)}` : d.app === '' ? `${code(d.attr)} present` : `${code(d.attr + '=' + d.app)}`;
   if (d.kind === 'remove') return 'element absent';
+  if (d.kind === 'app-only')
+    return d.attr
+      ? `${code(d.attr)} adds ${code('/' + d.strip + '/')}`
+      : `${code(d.selector)}${d.textMatches ? ` with text ${code('/' + d.textMatches + '/')}` : ''}`;
   return d.app === null ? 'absent' : code(d.app);
 }
 
@@ -1367,6 +1422,9 @@ The normalizer project fails when this file and the table disagree.
 
 How a row is treated: the structural run applies each row's replacement to the reference (skeleton, boxes and
 screenshot) before comparing, and fails a cell in which a row matches nothing in the reference (a stale row).
+Rows of kind \`app-only\` are the reverse: an addition the reference lacks is dropped from the app's skeleton (or the
+matched text stripped from the named attribute) and hidden on the app page, and a row that matches nothing in the app
+is stale the same way.
 Rows of kind \`behaviour\` (dialogs, palette, status lines) are asserted by the flow specs on both sides.
 Nothing else is masked. The volatile values the DOM comparison always ignores (clock, ids, timestamps, money) are not
 deviations; they are listed in \`apps/desk-web/e2e/normalize.ts\`.

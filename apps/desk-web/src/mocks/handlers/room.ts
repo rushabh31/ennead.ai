@@ -314,6 +314,25 @@ export function room(w: World): Record<string, Handler> {
     return r.source === 'market' ? marketView(r, base) : base;
   }
 
+  /**
+   * The run's envelopes with `payload.intent_id` as the server writes it: the entry fills carry the entry intent, each
+   * `exit.triggered` its own, the next sell fill the pending exit's (consumed), and a sell with none (a flatten) its own.
+   * Ids come from the run number and `seq`, so every snapshot gives the same ones.
+   * shortcut: only the snapshot carries them, the streamed envelopes (world.ts syncEvents/payloadOf) do not; add them there when the Room reads intents off the stream.
+   */
+  function withIntents(r: RunRec) {
+    const n = Number(r.id.slice(2));
+    const own = (seq: number) => uuid(1_000_000 + n * 1000 + seq);
+    let pending: string | null = null;
+    return r.events.map((e: any) => {
+      let intent: string | undefined;
+      if (e.type === 'exit.triggered') intent = pending = own(e.seq);
+      else if (e.type === 'fill.booked' && Number(e.display?.qty ?? 0) < 0) [intent, pending] = [pending ?? own(e.seq), null];
+      else if (e.type === 'fill.booked') intent = uuid(20000 + n);
+      return intent === undefined ? e : { ...e, payload: { ...e.payload, intent_id: intent } };
+    });
+  }
+
   function fixtureSnapshot(r: RunRec) {
     const { events_tape: _t, $events_rule: _r, ...tmpl } = w.base.getRunSnapshot as any;
     const k = r.bar;
@@ -334,7 +353,7 @@ export function room(w: World): Record<string, Handler> {
       };
     });
     return {
-      ...clone(tmpl), ...projection(r), run: w.runView(r), clock: w.clockView(r), bars: w.bars, events: r.events, role_states: roleStates,
+      ...clone(tmpl), ...projection(r), run: w.runView(r), clock: w.clockView(r), bars: w.bars, events: withIntents(r), role_states: roleStates,
       last_seq: r.events.length, decision: decisionView(r),
       spend: { settled: fmt(w.spendAt(r, k)), pending_attempts: 0, currency: 'USD' }, waiting_for: waiting, live_authority: r.env === 'live' && w.liveReady(),
     };

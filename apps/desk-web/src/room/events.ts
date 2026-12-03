@@ -39,7 +39,7 @@ export const EVENT = {
 } as const satisfies Record<string, EventType>;
 
 /** `payload.rule` of an `exit.triggered` event (the server's rule names) */
-export const EXIT_RULE = { scaleOut: 'scale_out', trailing: 'trailing', timeStop: 'time_stop', finalTarget: 'final_target' } as const;
+export const EXIT_RULE = { scaleOut: 'scale_out', trailing: 'trailing', timeStop: 'time_stop', finalTarget: 'final_target', sessionClose: 'session_close', stopBreached: 'stop_breached', agentExit: 'agent_exit' } as const;
 
 export const ruleOf = (envelope: { payload?: unknown } | undefined): string | null => {
   const rule = (envelope?.payload as { rule?: unknown } | undefined)?.rule;

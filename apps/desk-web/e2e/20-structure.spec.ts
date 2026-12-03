@@ -50,7 +50,7 @@ function cell(name: string, route: Route, theme: Theme, env: Env, width: number,
             }
 
             const norm = { strictMoney: STRICT_MONEY };
-            // Deviations (e2e/deviations.ts) are changes to the REFERENCE only; the harness self-check ignores them.
+            // Deviations (e2e/deviations.ts) change the REFERENCE (app-only ones the app, below); the harness self-check ignores them.
             let refRoots = await captureRoots(ref);
             if (SUBJECT === 'app') {
               const applied = applyDeviations(refRoots, DEVIATIONS, route, env);
@@ -61,8 +61,14 @@ function cell(name: string, route: Route, theme: Theme, env: Env, width: number,
               // normalizer-masked rows: the same text on the reference page, so wrapping (boxes, pixels) matches
               await applyRefPageText(ref, REF_PAGE_TEXT);
             }
-            const appRoots = await captureRoots(app);
+            let appRoots = await captureRoots(app);
             if (SUBJECT === 'app') {
+              // app-only deviations: additions the reference lacks, dropped from the app's skeleton and hidden on its page
+              const own = applyDeviations(appRoots, DEVIATIONS, route, env, 'app');
+              appRoots = own.roots;
+              if (own.stale.length) info.annotations.push({ type: 'dom', description: own.stale.join('\n') });
+              expect.soft(own.stale, 'stale app-only deviation entries (they must match the app)').toEqual([]);
+              expect.soft(await applyOpsToPage(app, own.ops), 'app-only deviations hidden on the app page').toBe(own.ops.length);
               // deviation strategy-score-unscored: only the "Observed score" stat, only where the app has no score yet
               const masked = maskUnscoredScores(refRoots, appRoots);
               refRoots = maskUnscoredNotes(masked.roots, appRoots, masked.indexes.length > 0);

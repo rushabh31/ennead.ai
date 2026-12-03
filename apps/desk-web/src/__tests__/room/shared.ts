@@ -41,5 +41,11 @@ export const BOTH: [RegExp, string][] = [...HIDDEN_BANDS, ...YOU_ROWS, ...EVENT_
 /** deviation strategy-version-label (rulings §13): the Target 2 strategy is @5, so the app prints v5 where the reference prints v3 */
 export const STRATEGY_V5: [RegExp, string][] = [[/Event continuation v5/g, 'Event continuation v3']];
 
-export const APP_ONLY: [RegExp, string][] = [...STRATEGY_V5];
+/** deviations room-chart-strategy-label and room-exit-cause-marker: the chart's strategy label and the summary's strategy and close */
+export const CHART_STRATEGY: [RegExp, string][] = [
+  [/<div class="mk ov k-plan plain mk-v1" style="left:6px;top:calc\(100% - 42px\)">[^<]*<\/div>/g, ''],
+  [/(aria-label="[^"]*?)Strategy [^."]+\. (?:Closed by [^"]*? ET\. )?/g, '$1'],
+];
+
+export const APP_ONLY: [RegExp, string][] = [...STRATEGY_V5, ...CHART_STRATEGY];
 export const REF_ONLY: [RegExp, string][] = [...LIVE_COPY, ...STANDING_SUMMARY];

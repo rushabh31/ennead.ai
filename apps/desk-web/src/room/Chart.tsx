@@ -3,7 +3,7 @@ import { useRef, type CSSProperties, type ReactNode } from 'react';
 import { agentColor } from '../ui/primitives';
 import { money, smoney } from '../ui/format';
 import { useTheme } from '../theme';
-import { atBar, negate, planAt, tradeAt, type Level, type RoomData } from './data';
+import { atBar, negate, planAt, tradeAt, type ExitCause, type Level, type RoomData, type SellMark } from './data';
 import { EVENT } from './events';
 import { levelsAt, useNegotiation, type Negotiation } from './negotiation';
 import { DragHandle } from './DragHandle';
@@ -221,6 +221,7 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
     }
   }
 
+  const monitorAt = (i: number) => (t.sells.some((x) => x.cause === 'agent_exit' && x.requestBar === i) ? [7] : []);
   for (let i = 0; i <= last; i++) {
     const b = bars[i]!;
     const up = Number(b.close) >= Number(b.open);
@@ -245,7 +246,7 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
             height: pc(yp(bot) - yp(top)),
           }}
         />
-        {[...new Set(t.vis.filter((e) => e.bar === i).map((e) => e.role))].slice(0, 3).map((role, j) => (
+        {[...new Set([...t.vis.filter((e) => e.bar === i).map((e) => e.role), ...monitorAt(i)])].slice(0, 3).map((role, j) => (
           <i
             key={role}
             className="pin"
@@ -293,6 +294,24 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
       'plan',
     );
 
+  // one marker per sell, coloured and worded by its cause (deviation room-exit-cause-marker); partial sells sit where
+  // the mock's Target 1 marker does (before Plan v2), closing sells where its exit marker does (after it)
+  const drawSell = ({ ev: f, cause, closes }: SellMark) => {
+    const [color, cls, partial, words] = SELL[cause];
+    const k = partial || !closes ? 't1' : 'exit';
+    const n = -f.qty + ' @ ' + f.price;
+    pt(xp(f.bar), f.price, color === 'monitor' ? agentColor(7) : color, k);
+    if (k === 't1')
+      mk(
+        xp(f.bar),
+        `calc(${pc(yp(Number(barAt(f.bar).high)))} - 8px)`,
+        'translate(calc(-100% - 8px),-100%)',
+        cls,
+        (cause === 'agent_exit' ? 'Position monitor' : 'Target 1') + ' · sold ' + n,
+        k,
+      );
+    else mk(xp(f.bar), `calc(${pc(yp(Number(barAt(f.bar).low)))} + 12px)`, 'translateX(-50%)', cls, `Exit · ${words} · ${n}`, k);
+  };
   const quantity = d.proposal?.quantity;
   if (t.buys.length) {
     t.buys.forEach((f) => pt(xp(f.bar), f.price, 'var(--blue)', 'entry'));
@@ -313,17 +332,7 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
       'entry',
     );
   }
-  if (t.t1) {
-    pt(xp(t.t1.bar), t.t1.price, 'var(--green)', 't1');
-    mk(
-      xp(t.t1.bar),
-      `calc(${pc(yp(Number(barAt(t.t1.bar).high)))} - 8px)`,
-      'translate(calc(-100% - 8px),-100%)',
-      'mk-t1',
-      `Target 1 · sold ${-t.t1.qty} @ ${t.t1.price}`,
-      't1',
-    );
-  }
+  t.sells.filter((x) => !x.closes).forEach(drawSell);
   if (t.v2Bar !== null) {
     const x = xp(t.v2Bar);
     add(
@@ -338,28 +347,14 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
     );
     mk(x, '2px', 'translateX(-50%)', 'mk-v2', 'Plan v2' + (raised ? ' · stop raised to ' + raised.price : ''), 'v2');
   }
-  if (t.exit && t.t2) {
-    // the final target filled: a winning exit, in the profit-take colour (deviation room-t2-exit-marker)
-    pt(xp(t.exit.bar), t.exit.price, 'var(--green)', 'exit');
-    mk(
-      xp(t.exit.bar),
-      `calc(${pc(yp(Number(barAt(t.exit.bar).low)))} + 12px)`,
-      'translateX(-50%)',
-      'mk-t1',
-      'Exit · target 2 · ' + -t.exit.qty + ' @ ' + t.exit.price,
-      'exit',
+  t.sells.filter((x) => x.closes).forEach(drawSell);
+  const strategy = d.strategyName && d.strategyBar !== null && sh >= d.strategyBar && !t.declined && d.status !== 'Abstained' ? d.strategyName : null;
+  if (strategy)
+    add(
+      <div className="mk ov k-plan plain mk-v1" style={{ left: '6px', top: 'calc(100% - 42px)' }}>
+        {strategy + ' · predicted levels'}
+      </div>,
     );
-  } else if (t.exit) {
-    pt(xp(t.exit.bar), t.exit.price, 'var(--red)', 'exit');
-    mk(
-      xp(t.exit.bar),
-      `calc(${pc(yp(Number(barAt(t.exit.bar).low)))} + 12px)`,
-      'translateX(-50%)',
-      'mk-exit',
-      (t.flatten ? 'Exit · your flatten · ' : 'Exit · stop hit · ') + -t.exit.qty + ' @ ' + t.exit.price,
-      'exit',
-    );
-  }
   const close = bars[last]!.close;
   add(<i className="hln ln-last" style={{ left: 0, width: '100%', top: pc(yp(Number(close))) }} />);
   add(<i className="vln vl-cursor" style={{ left: pc(xp(last)) }} />);
@@ -422,9 +417,12 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
     )),
   ];
   const held = t.held;
+  const closed = t.sells.find((x) => x.closes);
   const summary =
     `${d.symbol} one-minute candles through ${clockLabel(last)} ET. Last ${money(close)}. ` +
     (held ? `${held} shares held. ` : '') +
+    (strategy ? `Strategy ${strategy}. ` : '') +
+    (closed ? `Closed by ${SELL[closed.cause][3]} at ${clockLabel(closed.ev.bar)} ET. ` : '') +
     (pnl !== null ? `Market P&L ${smoney(pnl)}.` : '');
   return (
     <div className="tvchart" role="group" aria-label={summary}>
@@ -444,5 +442,18 @@ export function Chart({ d, sh, filter, hover, onCandle, staticMode = false, neg:
     </div>
   );
 }
+
+/** per cause: dot colour ('monitor' = agent 7), marker class, drawn as the partial (Target 1) marker, words after "Exit ·" */
+const SELL: Record<ExitCause, readonly [string, string, boolean, string]> = {
+  scale_out: ['var(--green)', 'mk-t1', true, 'target 1'],
+  final_target: ['var(--green)', 'mk-t1', false, 'target 2'],
+  stop: ['var(--red)', 'mk-exit', false, 'stop hit'],
+  stop_breached: ['var(--red)', 'mk-exit', false, 'stop hit'],
+  trailing: ['var(--red)', 'mk-exit', false, 'stop hit'],
+  flatten: ['var(--red)', 'mk-exit', false, 'your flatten'],
+  time_stop: ['var(--amber)', 'mk-gate', false, 'time limit'],
+  session_close: ['var(--amber)', 'mk-gate', false, 'session close'],
+  agent_exit: ['monitor', 'mk-gate', false, 'Position monitor'],
+};
 
 const Keyed = ({ children }: { children: ReactNode }) => <>{children}</>;

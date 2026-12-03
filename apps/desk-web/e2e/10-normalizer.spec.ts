@@ -250,6 +250,49 @@ test.describe('[deviations]', () => {
     expect(applyDeviations(t, [{ ...label, ref: null }], 'settings', 'paper').stale).toHaveLength(1);
   });
 
+  test('app-only: drops the element, or strips text from an attribute, on the app side only; counted like the others', () => {
+    const app = () =>
+      ({
+        main: el('main', [], {}, [
+          el('div', ['tvchart'], { role: 'group', 'aria-label': 'KITE candles. Last $1.00. Strategy Event continuation v5. Closed by time limit at 10:30 ET. Market P&L $2.00.' }, [
+            el('div', ['mk', 'ov', 'k-plan', 'plain', 'mk-v1'], {}, ['Plan v1 · 10:10']),
+            el('div', ['mk', 'ov', 'k-plan', 'plain', 'mk-v1'], {}, ['Event continuation v5 · predicted levels']),
+          ]),
+        ]),
+      }) as Record<string, RawNode | null>;
+    const b = { routes: ['room'], book: 'both' as const, reason: 'a long enough reason' };
+    const drop: Deviation = { ...b, id: 'd', kind: 'app-only', selector: 'div.mk.ov.k-plan.plain.mk-v1', textMatches: '.+ · predicted levels' };
+    const strip: Deviation = {
+      ...b, id: 's', kind: 'app-only', selector: 'div.tvchart', attr: 'aria-label', strip: 'Strategy .+?\\.(?: |$)|Closed by .+? ET\\.(?: |$)',
+    };
+    const t = app();
+    const before = JSON.stringify(t);
+    const out = applyDeviations(t, [drop, strip], 'room', 'paper', 'app');
+    expect(out.stale).toEqual([]);
+    expect(JSON.stringify(t)).toBe(before);
+    const lines = normalizeRoots(out.roots).join('\n');
+    expect(lines).not.toContain('predicted levels');
+    expect(lines).toContain('"Plan v1 · 10:10"'); // the reference's own marker with the same classes stays
+    expect(lines).toContain('aria-label="KITE candles. Last $#. Market P&L $#."');
+    expect(out.ops).toEqual([{ id: 'd', op: 'hide', root: 'main', path: [0, 1] }]); // the attribute needs no page op
+    // reference side ignores app-only rows; app side ignores the others
+    expect(applyDeviations(t, [drop, strip], 'room', 'paper').ops).toEqual([]);
+    expect(entriesFor('settings', 'paper', [text, drop], 'app')).toEqual([]);
+    expect(entriesFor('room', 'paper', [{ ...text, routes: ['room'] }, drop], 'app')).toEqual([drop]);
+    // stale: no label, or an aria-label without the appended sentences
+    const bare = { main: el('main', [], {}, [el('div', ['tvchart'], { 'aria-label': 'KITE candles. Last $1.00.' })]) };
+    expect(applyDeviations(bare, [drop, strip], 'room', 'paper', 'app').stale).toEqual([
+      expect.stringContaining('"d" matched 0 place(s) in the app'),
+      expect.stringContaining('"s" matched 0 place(s) in the app'),
+    ]);
+    // validation
+    expect(validateDeviations([drop, strip], ROUTES)).toEqual([]);
+    const bad = validateDeviations([{ ...strip, id: 'x', strip: undefined }, { ...drop, id: 'y', textMatches: '.*' }, { ...drop, id: 'z', textMatches: '(' }], ROUTES);
+    expect(bad.join('\n')).toMatch(/attr and strip go together/);
+    expect(bad.join('\n')).toMatch(/matches the empty string/);
+    expect(bad.join('\n')).toMatch(/Invalid regular expression/);
+  });
+
   test('table: ids unique, routes real, selectors parse, replacements differ, reasons given', () => {
     expect(validateDeviations(DEVIATIONS, ROUTES)).toEqual([]);
     const bad = validateDeviations(
@@ -340,5 +383,14 @@ test.describe('[deviations]', () => {
     expect(normalizeRoots(after)).toEqual(normalizeRoots(out.roots));
     expect(await page.locator('#main .danger').count()).toBe(0);
     expect(await page.locator('button.switch').getAttribute('disabled')).toBe('');
+  });
+
+  test('page: an app-only element is hidden (display:none), not removed', async ({ page }) => {
+    await page.setContent('<div id="main"><div class="tvchart"><div class="mk ov k-plan plain mk-v1">S · predicted levels</div></div></div>');
+    const drop: Deviation = { id: 'd', routes: ['room'], book: 'both', reason: 'a long enough reason', kind: 'app-only', selector: 'div.mk-v1', textMatches: '.+ · predicted levels' };
+    const out = applyDeviations(await captureRoots(page), [drop], 'room', 'paper', 'app');
+    expect(await applyOpsToPage(page, out.ops)).toBe(1);
+    await expect(page.locator('.mk-v1')).toBeHidden();
+    expect(await page.locator('.mk-v1').count()).toBe(1);
   });
 });

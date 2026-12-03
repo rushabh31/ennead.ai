@@ -39,6 +39,8 @@ channels:
           approval; exit.triggered carries payload.rule "final_target" (besides scale_out, trailing, time_stop, session_close and
           stop_breached) when the supervisor sells the remainder at Target 2, with the gateway tape template
           exit.final_target.
+          fill.booked, exit.triggered and position.reviewed (rule agent_exit) carry payload.intent_id; a fill's cause is
+          the event with the same intent_id. position.reviewed may carry payload.rule = "agent_exit" (paper only).
         payload: { $ref: '../schemas/event-envelope.v1.json' }
       clock:
         name: clock

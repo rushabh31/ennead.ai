@@ -9,6 +9,9 @@ The normalizer project fails when this file and the table disagree.
 
 How a row is treated: the structural run applies each row's replacement to the reference (skeleton, boxes and
 screenshot) before comparing, and fails a cell in which a row matches nothing in the reference (a stale row).
+Rows of kind `app-only` are the reverse: an addition the reference lacks is dropped from the app's skeleton (or the
+matched text stripped from the named attribute) and hidden on the app page, and a row that matches nothing in the app
+is stale the same way.
 Rows of kind `behaviour` (dialogs, palette, status lines) are asserted by the flow specs on both sides.
 Nothing else is masked. The volatile values the DOM comparison always ignores (clock, ids, timestamps, money) are not
 deviations; they are listed in `apps/desk-web/e2e/normalize.ts`.
@@ -103,6 +106,9 @@ deviations; they are listed in `apps/desk-web/e2e/normalize.ts`.
 | room-t2-exit-marker | room | behaviour | Target 2 fill on the chart (no reference state): `(no reference state)` | `Exit · target 2 · 15 @ 51.18` | Real final target (rulings §7); green mk-t1 styling. |
 | room-t2-ladder-filled | room | behaviour | ladder after Target 2 fills (no reference state): `(no reference state)` | `Target 2 · sell 15 ✓` | Real final target (rulings §7). |
 | room-t2-history | room | behaviour | history card after Target 2 fills (no reference state): `The crew manages exits under Plan v` | `Target 2 filled at 10:22 ET.` | Real final target (rulings §7). |
+| room-chart-strategy-label | room | app-only | (no element) | `div.mk.ov.k-plan.plain.mk-v1` with text `/.+ · predicted levels/` | The chosen strategy is named on the chart beside the levels it predicts (from the strategy.selected bar); the mock shows it only in the run header. Reuses mk ov k-plan plain mk-v1, no new CSS. |
+| room-chart-summary-strategy | room | app-only | `div.tvchart` `aria-label` without `/Strategy .+?\.(?: \|$)\|Closed by .+? ET\.(?: \|$)/` | `aria-label` adds `/Strategy .+?\.(?: \|$)\|Closed by .+? ET\.(?: \|$)/` | The chart summary names the strategy ("Strategy <name>.") and, once closed, the cause ("Closed by <cause> at <HH:MM> ET."), so a screen reader hears what the new label and exit markers show. |
+| room-exit-cause-marker | room | behaviour | exit dot and marker of a sell caused by a time stop, the session close or the Position monitor (no reference state): `(no reference state)` | `Exit · time limit · N @ P / Exit · session close · N @ P / Exit · Position monitor · N @ P / Position monitor · sold N @ P` | Each sell is drawn by its cause (joined on payload.intent_id) instead of every non-target close reading "stop hit"; amber mk-gate or the monitor colour, the cause always in words. Fixture states keep their DOM. |
 | room-plan-draft-pending-grid | room | behaviour | a stored draft with no grid loaded yet (no reference state): `(no reference state)` | `Approve disabled until the grid resolves the draft` | A draft is never silently replaced by the crew terms. |
 | room-call-standby-count | room | behaviour | call card standby count: `2 on standby` | `{k} on standby, counted from votes` | Server data from votes. |
 | room-call-standing-summary | room | behaviour | call card, the standing Challenger line (masked in the structure run by the normalizer rule `standing-summary`): `Challenger: a stop can fill below its trigger. Sized so the gap case stays inside your limit.` | `Challenger: {RoomDissent.summary}` | Rulings §19: the line is the server’s recorded Challenger summary, not the mock’s fixed sentence (the room tests normalise the reference side in __tests__/room/shared.ts). |
