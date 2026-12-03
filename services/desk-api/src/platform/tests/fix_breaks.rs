@@ -205,10 +205,21 @@ async fn a_fresh_install_has_a_healthy_idle_worker(pool: PgPool) {
     );
     assert_eq!(
         report["gateway"],
-        json!({"kind": "simulator", "capabilities_ok": true, "writer_epoch": 1})
+        json!({"kind": "simulator", "capabilities_ok": true, "writer_epoch": 1, "held": false})
     );
     assert_eq!(report["stream_lag_ms"], 0);
     assert_eq!(report["stream"], "none");
+
+    // No lease: the row names where the paper account routes, not a default simulator.
+    owner_sql(
+        &app,
+        "UPDATE desk.broker_connection SET support_status = 'withdrawn'
+          WHERE tenant_id = $1 AND broker = 'simulator' AND environment = 'paper'",
+    )
+    .await;
+    let (_, report) = app.get("/v1/admin/health-report").await;
+    assert_eq!(report["gateway"]["kind"], "alpaca_paper", "{report}");
+    assert_eq!(report["gateway"]["held"], false, "{report}");
 
     // Work that no writer holds is not healthy.
     insert_run(&app, &app.seeded, &RunSpec::r1042(&app.seeded)).await;
@@ -239,7 +250,7 @@ async fn the_report_shows_the_lease_holding_gateway_and_its_stream(pool: PgPool)
     let (_, report) = app.get("/v1/admin/health-report").await;
     assert_eq!(
         report["gateway"],
-        json!({"kind": "alpaca_paper", "capabilities_ok": true, "writer_epoch": 7})
+        json!({"kind": "alpaca_paper", "capabilities_ok": true, "writer_epoch": 7, "held": true})
     );
     assert_eq!(report["egress"]["paper_broker"], "alpaca_paper");
     assert_eq!(report["account_worker"]["healthy"], true);

@@ -2883,7 +2883,7 @@ components:
         fixtures: { type: array, items: { type: object, properties: { fixture: { type: string }, digest: { type: string }, ok: { type: boolean } } } }
         mode: { type: string, enum: [paper, live], description: 'The configured mode (DESK_MODE of this API process), not a statement about what is routed; both books are readable either way.' }
         live_trading: { type: boolean, description: 'Operator flag DESK_LIVE_TRADING=enabled on this API process (condition (a)).' }
-        gateway: { type: object, properties: { kind: { type: string }, capabilities_ok: { type: boolean }, writer_epoch: { type: integer } } }
+        gateway: { type: object, properties: { kind: { type: string, description: "The writer lease holder's venue; without a lease, where the paper account routes." }, capabilities_ok: { type: boolean }, writer_epoch: { type: integer }, held: { type: boolean, description: "False when no worker holds the account (it takes it when a run starts)." } } }
         time_skew_ms: { type: integer }
         feed:
           type: object

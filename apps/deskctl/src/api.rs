@@ -225,11 +225,18 @@ pub fn checks(report: &Value) -> Vec<Check> {
     add(
         "gateway".into(),
         flag(&gateway["capabilities_ok"]),
-        format!(
-            "{}, writer epoch {}",
-            word(&gateway["kind"]),
-            gateway["writer_epoch"]
-        ),
+        if gateway["held"] == false {
+            format!(
+                "orders go to {}; no worker holds the account until a run starts",
+                word(&gateway["kind"])
+            )
+        } else {
+            format!(
+                "{}, writer epoch {}",
+                word(&gateway["kind"]),
+                gateway["writer_epoch"]
+            )
+        },
     );
     let skew = report["time_skew_ms"].as_i64();
     add(

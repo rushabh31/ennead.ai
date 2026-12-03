@@ -185,6 +185,7 @@ async fn get_health_report(
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
     let (account_epoch, _) = workspace::writer_state(&mut t).await?;
     let worker = reconcile::worker_status(&mut t).await?;
+    let routing = workspace::paper_routing(&mut t).await?;
     let has_key = |id| state.session_keys.contains(id);
     let model_routes: Vec<Value> = providers::list(&mut t)
         .await?
@@ -252,8 +253,10 @@ async fn get_health_report(
     let lease = worker.lease_expires_at;
     let account_healthy = lease.map_or(!worker.has_work, |expires| expires > now);
     let account_seen: Option<DateTime<Utc>> = lease.map(|expires| expires.min(now));
-    // Without a lease nothing has chosen a broker: the simulator is the default.
-    let gateway = worker.gateway.unwrap_or(GatewayKind::Simulator);
+    // The lease holder's venue; without a lease, where the paper account routes (a worker takes
+    // the account when a run starts), and the simulator only when there is no paper account.
+    let held = worker.gateway.is_some();
+    let gateway = worker.gateway.or(routing).unwrap_or(GatewayKind::Simulator);
     let writer_epoch = worker.writer_epoch.unwrap_or(account_epoch);
     // Zero means there is no stream; `stream` says so.
     let (stream, stream_lag_ms) = match worker.stream_lag_ms {
@@ -267,7 +270,7 @@ async fn get_health_report(
         "mode": state.cfg.mode,
         "live_trading": live_trading,
         "gateway": {"kind": gateway, "capabilities_ok": !worker.schema_drift,
-                    "writer_epoch": writer_epoch},
+                    "writer_epoch": writer_epoch, "held": held},
         "time_skew_ms": time_skew_ms,
         "feed": match &market_feed {
             Some((name, at, healthy)) => json!({"kind": "market", "name": name, "last_success_at": at,

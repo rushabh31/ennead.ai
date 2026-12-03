@@ -3526,9 +3526,12 @@ export interface components {
             /** @description Operator flag DESK_LIVE_TRADING=enabled on this API process (condition (a)). */
             live_trading?: boolean;
             gateway: {
+                /** @description The writer lease holder's venue; without a lease, where the paper account routes. */
                 kind?: string;
                 capabilities_ok?: boolean;
                 writer_epoch?: number;
+                /** @description False when no worker holds the account (it takes it when a run starts). */
+                held?: boolean;
             };
             time_skew_ms: number;
             /** @description The API's own view of market data, read from stored data; it does not read the worker's market-data setting. */
