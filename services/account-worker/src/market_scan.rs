@@ -3,7 +3,8 @@
 //! Nothing starts a Market run without a person today (M1), and a backtest enters at every signal
 //! bar while a run evaluates the signal only at the minute it starts (M2). This scan closes both:
 //! after an ingest poll that stored a new closed bar, it evaluates, for the connection's account,
-//! every active unpaused `AutoPaper` mandate without a working order or position, symbol by
+//! every active unpaused `AutoPaper` mandate (and, real desk 7.5 D3, every `review` mandate that
+//! follows the shortlist) without a working order or position, symbol by
 //! symbol in sorted order, keyed per mandate, symbol and bar. It involves no model and no text.
 //!
 //! Inert unless `DESK_MARKET_SCAN` is `paper` or `paper+live` (default off; anything unreadable is
@@ -284,7 +285,11 @@ async fn plan(
             continue;
         }
         let state = research::mandate_state(&mut t, mandate, None, None).await?;
-        if state.authority != Authority::AutoPaper
+        // Real desk 7.5 (D3): a `review` mandate that follows the shortlist is scanned too; its
+        // run is an ordinary approval-required proposal. `research_only` is never scanned.
+        let review = state.authority == Authority::Review
+            && storage::discovery::follows(&mut t, mandate).await?;
+        if !(state.authority == Authority::AutoPaper || review)
             || state.paused
             || state.account_paused
             || state.outstanding_order
@@ -293,9 +298,8 @@ async fn plan(
             report.skipped_mandates += 1;
             continue;
         }
-        let mut symbols = state.policy.allowed_symbols.clone();
-        symbols.sort();
-        symbols.dedup();
+        // Sorted, unique: `allowed_symbols` plus a followed shortlist, excludes removed (5.6).
+        let symbols = storage::discovery::mandate_symbols(&mut t, mandate, now).await?;
         let mut candidates = Vec::new();
         for symbol in symbols {
             // Only symbols of this connection's own universe.
@@ -319,8 +323,23 @@ async fn plan(
                 continue;
             }
             let index = (bar.start - session.open_at).num_minutes().clamp(0, 389);
+            let date = session.date.to_string();
+            let key = if review {
+                let key = scan_review_key(mandate, &symbol, &date);
+                if storage::scan::key_taken(&mut t, &key).await? {
+                    continue;
+                }
+                // Only abstained runs hold the day key: this bar retries under its own key.
+                if storage::scan::key_used(&mut t, &key).await? {
+                    format!("{key}:{index}")
+                } else {
+                    key
+                }
+            } else {
+                scan_key(mandate, &symbol, &date, index)
+            };
             candidates.push(Candidate {
-                key: scan_key(mandate, &symbol, &session.date.to_string(), index),
+                key,
                 mandate,
                 symbol,
             });
@@ -337,4 +356,10 @@ async fn plan(
 /// request.
 pub fn scan_key(mandate: MandateId, symbol: &str, session_date: &str, bar: i64) -> String {
     format!("scan:{}:{symbol}:{session_date}:{bar}", mandate.as_uuid())
+}
+
+/// `scan-review:{mandate_id}:{symbol}:{session_date}`: at most one scan-started proposal per
+/// review mandate, symbol and day (real desk 7.5); a retry after an abstained run appends `:{bar}`.
+pub fn scan_review_key(mandate: MandateId, symbol: &str, session_date: &str) -> String {
+    format!("scan-review:{}:{symbol}:{session_date}", mandate.as_uuid())
 }

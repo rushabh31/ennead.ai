@@ -292,6 +292,8 @@ export interface paths {
          *     Writes activity '<display_id> · <status>' (kind Research). Same Idempotency-Key + payload returns the original run.
          *     409 PROFILE_REVOKED, with no run created, when a role the variant needs has only a revoked profile revision
          *     or its published profile routes to a disabled provider.
+         *     409 CONFLICT, with no run created, for a fixture run (no run_source, or a fixture source) when the workspace
+         *     is real (desk.tenant.workspace_kind = 'real'): "This workspace trades real market data only. Recorded sessions are not available."
          */
         post: operations["startRun"];
         delete?: never;
@@ -1537,8 +1539,60 @@ export interface paths {
         };
         /** @description The connection's allowlist of real venue symbols that Market runs may trade (scope connection:read). Empty until set. Never run against the real Alpaca data API (mock servers only). */
         get: operations["getMarketUniverse"];
-        /** @description Replaces the allowlist (scope connection:write). 422 for a fixture id (SYN:*), anything that is not an upper-case venue symbol, or a max_quote_age_ms outside 1000-60000. Symbols come back sorted. */
+        /** @description Replaces the allowlist (scope connection:write). 422 for a fixture id (SYN:*), anything that is not an upper-case venue symbol, or a max_quote_age_ms outside 1000-60000, and 422 when the list plus the crew's discovery rows still held by an open position or order would exceed the universe cap of 100. Symbols come back sorted. */
         put: operations["putMarketUniverse"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connections/{connectionId}/discovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The connection's discovery policy, its revision and the newest scan summary (scope connection:read). Before any save the policy is DiscoveryPolicy defaults with revision 0. Real desk design 5, 7.1. The Alpaca screener, snapshot and asset endpoints have never been exercised against the real service. */
+        get: operations["getDiscovery"];
+        /** @description Replaces the discovery policy (scope connection:write; a live connection also needs live:unlock, as putMarketUniverse). 422 outside the bounds (max_watch 1-50, a pin or exclude that is not a venue symbol). Writes an activity row. Saving the policy of a live connection re-locks an unlocked live account (live_access::relock_for_connection, reason "discovery"). Agents and the research worker cannot call it. */
+        put: operations["putDiscovery"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mandates/{mandateId}/discovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** @description Sets whether the mandate trades the crew's shortlist (scope mandate:write). Writes an activity row. On a live mandate the change re-locks an unlocked live account through the mandate's connection. */
+        put: operations["putMandateDiscovery"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/accounts/{accountId}/desk-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Codes and counts for the Desk status card (real desk design 6.1). Computed on read; nothing stored. The browser maps codes to sentences (copy.ts) and computes nothing. */
+        get: operations["getDeskStatus"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1885,6 +1939,11 @@ export interface components {
             connection_health: "ok" | "degraded" | "disconnected";
             /** @description True when any run is in Partial fill (prototype desk notice). */
             partial_fill_unprotected: boolean;
+            /**
+             * @description Real desk 3.2. Optional (absent on older servers): a demo workspace holds the fixture seed; a real one trades venue data only.
+             * @enum {string}
+             */
+            workspace_kind?: "demo" | "real";
             /** @description Projection watermark (max trace seq folded into this view). */
             watermark: number;
             /** @description Daily-loss headroom summed over active mandates; null when there is none. */
@@ -2053,6 +2112,8 @@ export interface components {
             paused: boolean;
             policy_digest: components["schemas"]["Digest"];
             strategy_version_ids: string[];
+            /** @description Real desk 5.6. Whether the mandate trades the symbols eligible in its connection's newest discovery scan (desk.mandate_discovery). Optional (absent on older servers); absent means false. */
+            follow_discovery?: boolean;
             /** @description Ennead_8. Fixtures whose primary pair this mandate's pinned strategies may run (domain::policy::fixture_strategies_for: a pinned version may run an older version of the same strategy, never a newer one). A @3 mandate lists earnings-session and wide-spread-session; a @5 mandate lists all three. Optional (absent on older servers). */
             runnable_fixtures?: components["schemas"]["FixtureId"][];
             allocation?: {
@@ -2546,6 +2607,8 @@ export interface components {
             state: "Eligible" | "Skipped";
             why: string;
             rejection_code?: string | null;
+            /** @description Real desk 5.3. For a discovery item, the skip reason code (EXCLUDED_BY_OWNER, NOT_TRADABLE, NO_DATA, PRICE_BELOW_MIN, ILLIQUID, SPREAD_WIDE, OVER_CAP, NEW_SYMBOL_CAP, NOT_CALIBRATED, NO_POSITIVE_SCORE (a supported pair without a positive score), or the first support reason of the best pair); null when eligible. Optional. */
+            reason_code?: string | null;
             candidate_rank: number;
             /**
              * @description Validity label computed on the server from the decision expiry (sim time for fixture runs) in the workspace timezone; null when the candidate has no decision.
@@ -2568,6 +2631,146 @@ export interface components {
                 /** @description Per-pair reason line ('Other strategies' rows); the gate message for a rejected pair, else null when there is no copy. */
                 note?: string | null;
             }[];
+        };
+        /** @description Real desk 5.3. The owner's rules for the daily scan of one connection. Money and ratios are Decimal strings. */
+        DiscoveryPolicy: {
+            enabled: boolean;
+            /** @description USD; default 5.00. */
+            min_price: components["schemas"]["Decimal"];
+            /** @description Previous session dollar volume on the connection's feed; default 2000000.00 (IEX scale). */
+            min_dollar_volume: components["schemas"]["Decimal"];
+            /** @description Default 10. */
+            max_spread_bp: components["schemas"]["Decimal"];
+            /** @description Default 20. */
+            max_watch: number;
+            /** @description Symbols needing a first backfill per day; default 5. */
+            max_new_per_day: number;
+            /** @description Alpaca most-actives as a source; default true. */
+            use_screener: boolean;
+            pins: string[];
+            excludes: string[];
+        };
+        DiscoveryScanSummary: {
+            /** Format: uuid */
+            scan_id: string;
+            /** Format: date */
+            session_date: string;
+            policy_revision: number;
+            /**
+             * @example {
+             *       "base": "ok",
+             *       "screener": "unavailable",
+             *       "agent": "none"
+             *     }
+             */
+            source_status: {
+                [key: string]: string;
+            };
+            considered: number;
+            passed_filter: number;
+            calibrated: number;
+            with_edge: number;
+            digest: components["schemas"]["Digest"];
+            finished_at: components["schemas"]["Timestamp"];
+        };
+        Discovery: {
+            /** Format: uuid */
+            connection_id: string;
+            policy: components["schemas"]["DiscoveryPolicy"];
+            /** @description 0 until the policy is first saved (defaults shown). */
+            revision: number;
+            scan: null | components["schemas"]["DiscoveryScanSummary"];
+        };
+        /** @description Real desk 6.1. Codes and counts only; sentences live in apps/desk-web/src/copy.ts. stage priority PAUSED, LIMIT_REACHED, a non-terminal run's stage, SETUP_NEEDED, SCANNING, CALIBRATING, SCAN_PENDING with NO_SYMBOLS_YET (a real desk whose connection lists no symbol and has no feed row yet, discovery on: waiting for the crew's first scan), FEED_DOWN (session open only), CLOSED (the account's newest run closed this session date with no newer run since, so it stays CLOSED for the rest of that session date, ahead of MARKET_CLOSED, SCAN_PENDING, WATCHING and NO_EDGE; stage_reason STILL_WATCHING while candidates are still watched), MARKET_CLOSED, SCAN_PENDING, WATCHING, NO_EDGE. `watching` lists only followed eligible candidates of the newest scan that the connection's enabled universe lists; on the live book also only under an unlocked, unexpired live access on that connection and with a person-approved usable calibration (else NO_EDGE with LIVE_LOCKED or NEEDS_APPROVAL). `autonomy.authority` is the most permissive authority among the book's active mandates that follow discovery (null when none follows). */
+        DeskStatus: {
+            /** @enum {string} */
+            workspace_kind: "demo" | "real";
+            /** @enum {string} */
+            stage: "SETUP_NEEDED" | "FEED_DOWN" | "MARKET_CLOSED" | "SCAN_PENDING" | "SCANNING" | "CALIBRATING" | "NO_EDGE" | "WATCHING" | "RESEARCHING" | "PROPOSAL_READY" | "ORDER_SENT" | "IN_POSITION" | "CLOSED" | "PAUSED" | "LIMIT_REACHED";
+            /** @description Reason code: NO_DATA_CONNECTION, INGEST_OFF, NO_SYMBOLS_YET, NO_FOLLOWING_MANDATE, DAILY_LOSS_LATCHED, DRAWDOWN_LATCHED, COOLDOWN_ACTIVE, ACCOUNT_PAUSED, LIVE_DISABLED, EXITS_ONLY, LIVE_LOCKED (live access locked, revoked or expired), LIVE_REVIEW (live access is review-only: no autonomous live entry), NEEDS_APPROVAL (no watched live symbol has a person-approved calibration), STILL_WATCHING (CLOSED while candidates are still watched), NO_MODEL_SUPPORT, MANUAL_START, DEMO_WORKSPACE, ... Open vocabulary: an unknown code reads as no detail. */
+            stage_reason: string | null;
+            market: {
+                /** @enum {string} */
+                session: "open" | "closed";
+                opens_at: null | components["schemas"]["Timestamp"];
+                closes_at: null | components["schemas"]["Timestamp"];
+                /** Format: date */
+                session_date: string | null;
+            };
+            feed: {
+                /** @enum {string} */
+                state: "ok" | "stale" | "down" | "off";
+                age_ms: number | null;
+                kinds: {
+                    kind: string;
+                    last_success_at: null | components["schemas"]["Timestamp"];
+                    consecutive_failures: number;
+                }[];
+            };
+            discovery: {
+                enabled: boolean;
+                /** @enum {string} */
+                phase: "idle" | "sources" | "filter" | "backfill" | "calibrate" | "rank" | "done" | "failed";
+                total: number;
+                done: number;
+                /** Format: date */
+                session_date: string | null;
+                last_scan_at: null | components["schemas"]["Timestamp"];
+                considered: number;
+                passed_filter: number;
+                calibrated: number;
+                with_edge: number;
+                source_status: {
+                    [key: string]: string;
+                };
+                next_scan_at: null | components["schemas"]["Timestamp"];
+                /** @description While phase is failed, the worker's one-sentence reason in plain English (the asset list or prices did not load from Alpaca, or calibration did not finish); null otherwise. The scan is retried at next_scan_at. Optional (absent on older servers). */
+                last_error?: string | null;
+            };
+            watching: {
+                symbol: string;
+                strategy_version_id: string;
+                strategy_name: string;
+                score_bp: null | components["schemas"]["Decimal"];
+                valid_until: null | components["schemas"]["Timestamp"];
+            }[];
+            lifecycle: null | {
+                /** Format: uuid */
+                run_id: string;
+                display_id: string;
+                symbol: string | null;
+                status: string;
+                /** @enum {string} */
+                step: "research" | "decide" | "enter" | "manage" | "exit" | "receipt";
+                quantity: null | components["schemas"]["Decimal"];
+                entry_price: null | components["schemas"]["Decimal"];
+                stop_price: null | components["schemas"]["Decimal"];
+                /** @enum {string} */
+                stop_state: "none" | "working" | "moved" | "lost";
+                target_prices: components["schemas"]["Decimal"][];
+                /** @description From the receipt, 2 dp half-even. */
+                realized_net: null | components["schemas"]["Decimal"];
+                reason_code: string | null;
+                reason: string | null;
+            };
+            autonomy: {
+                /** @description The most permissive authority among the account's active mandates that follow discovery (auto_paper before review before research_only); null when none follows. On the live book auto_paper is reported as review unless the live access is unlocked, unexpired and automatic (LiveAuthority auto): the desk never claims autonomy it does not have. */
+                authority: string | null;
+                /**
+                 * @description The worker's own setting, from discovery_state.
+                 * @enum {string}
+                 */
+                scan_mode: "off" | "paper" | "paper+live";
+                /**
+                 * @description The worker's own setting, from discovery_state.
+                 * @enum {string}
+                 */
+                live_mode: "off" | "exits_only" | "enabled";
+                live_sessions_traded: number;
+                /** @constant */
+                live_sessions_recommended: 3;
+            };
+            as_of: components["schemas"]["Timestamp"];
         };
         TeamQuestion: {
             /** @description "q-" + 16 hex, made by the research worker. */
@@ -2597,6 +2800,11 @@ export interface components {
             last_evaluation_at: string | null;
             /** @example Next scheduled bar close or a new issuer release */
             next_trigger: string | null;
+            /**
+             * @description Real desk 6.1. run: candidates of the newest scored run; discovery: the newest discovery scan (run_id and display_id null). Optional (absent means run).
+             * @enum {string}
+             */
+            source?: "run" | "discovery";
         };
         Decision: {
             /** Format: uuid */
@@ -3683,6 +3891,8 @@ export interface components {
             connection_id: string;
             /** @description Sorted venue symbols. */
             symbols: string[];
+            /** @description Real desk: the sorted owner symbols only (enabled rows the owner saved, origin owner), a subset of symbols; the rest are the crew's discovery rows. A form that edits the owner's list prefills from this, never from symbols. */
+            pinned: string[];
             /**
              * @description FIX-MKT2: the data feed the connection is ingested from (default iex, indicative).
              * @enum {string}
@@ -6527,6 +6737,111 @@ export interface operations {
             };
             404: components["responses"]["Error"];
             422: components["responses"]["Error"];
+        };
+    };
+    getDiscovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connectionId: components["parameters"]["ConnectionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Discovery"];
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    putDiscovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connectionId: components["parameters"]["ConnectionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscoveryPolicy"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Discovery"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    putMandateDiscovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                mandateId: components["parameters"]["MandateId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    follow_discovery: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Mandate"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    getDeskStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: components["parameters"]["AccountId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeskStatus"];
+                };
+            };
+            404: components["responses"]["Error"];
         };
     };
     getMarketFeed: {

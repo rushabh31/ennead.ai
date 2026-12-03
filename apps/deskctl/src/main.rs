@@ -4,6 +4,7 @@
 mod api;
 mod calibrate;
 mod compose;
+mod discover;
 mod init;
 mod live;
 mod migrate;
@@ -51,10 +52,15 @@ enum Command {
         roles_only: bool,
         #[arg(long)]
         load_reference: bool,
-        #[arg(long)]
+        #[arg(long, group = "dataset")]
         seed: bool,
-        /// Store this file's content as the one-use setup token (with --seed).
-        #[arg(long, requires = "seed")]
+        /// Real desk 3.2: `demo` is `--load-reference --seed`; `real` loads strategy versions and
+        /// bootstraps a workspace with no fixture evidence, marks or run. A kind mismatch with the
+        /// database changes no data, warns and exits 0.
+        #[arg(long, group = "dataset", conflicts_with = "load_reference", value_parser = ["demo", "real"])]
+        workspace: Option<String>,
+        /// Store this file's content as the one-use setup token (with --seed or --workspace).
+        #[arg(long, requires = "dataset")]
         setup_token_file: Option<PathBuf>,
         /// Owner connection.
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -208,6 +214,16 @@ enum MarketAction {
         #[command(subcommand)]
         action: UniverseAction,
     },
+    /// Real desk 7.3: run one discovery scan in process and print the ranked list. It never
+    /// starts a run, approves anything or sends an order.
+    Discover {
+        /// The connection (default: the paper account's Alpaca connection).
+        #[arg(long)]
+        connection: Option<String>,
+        /// Write nothing; print what the scan would record.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Per-feed poll status of a connection (diagnostics; entries check freshness themselves).
     Status {
         /// The connection (default: the paper account's Alpaca connection).
@@ -358,14 +374,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             roles_only,
             load_reference,
             seed,
+            workspace,
             setup_token_file,
             database_url,
         } => {
+            let workspace = workspace
+                .map(|w| w.parse::<storage::discovery::WorkspaceKind>())
+                .transpose()
+                .map_err(anyhow::Error::msg)?;
             migrate::migrate(migrate::MigrateOptions {
                 bootstrap_roles,
                 roles_only,
                 load_reference,
                 seed,
+                workspace,
                 setup_token_file,
                 database_url,
             })
@@ -454,6 +476,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 println!("{connection}: {report:?}");
             }
         }
+        Command::Market {
+            action:
+                MarketAction::Discover {
+                    connection,
+                    dry_run,
+                },
+        } => discover::run(connection, dry_run).await?,
         Command::Market { action } => {
             let api = api::Api::connect(&compose)?;
             let result = match action {
@@ -469,7 +498,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     action: UniverseAction::Show { connection },
                 } => api::show_universe(&api, connection).await,
                 MarketAction::Status { connection } => api::market_status(&api, connection).await,
-                MarketAction::PollOnce { .. } => unreachable!("handled above"),
+                MarketAction::PollOnce { .. } | MarketAction::Discover { .. } => {
+                    unreachable!("handled above")
+                }
             };
             api.close().await;
             result?;
@@ -792,6 +823,35 @@ mod tests {
             Ok(Command::Breaks {
                 account: Some(_),
                 ..
+            })
+        ));
+    }
+
+    /// Real desk 3.2: `--workspace` excludes `--seed` and `--load-reference`; the setup token
+    /// needs one of `--seed` or `--workspace`.
+    #[test]
+    fn migrate_workspace_flags() {
+        let ok = |a: &[&str]| assert!(parse(a).is_ok(), "{a:?}");
+        let bad = |a: &[&str]| assert!(parse(a).is_err(), "{a:?}");
+        ok(&["migrate", "--workspace", "real", "--setup-token-file", "t"]);
+        ok(&[
+            "migrate",
+            "--load-reference",
+            "--seed",
+            "--setup-token-file",
+            "t",
+        ]);
+        bad(&["migrate", "--workspace", "real", "--seed"]);
+        bad(&["migrate", "--workspace", "real", "--load-reference"]);
+        bad(&["migrate", "--workspace", "other"]);
+        bad(&["migrate", "--setup-token-file", "t"]);
+        assert!(matches!(
+            parse(&["market", "discover", "--dry-run"]),
+            Ok(Command::Market {
+                action: MarketAction::Discover {
+                    connection: None,
+                    dry_run: true
+                }
             })
         ));
     }

@@ -1,13 +1,20 @@
 /** Prototype `opportunities()` (reference line 626). */
+import { copy } from '../copy';
+import { useMarketConnection, useUniverse } from '../state/connections';
 import { useLoad } from '../state/hooks';
 import { useStore } from '../state/store';
-import { Card, Empty, Head, Notice } from '../ui/primitives';
+import { Card, Empty, Head, LinkTo, Notice } from '../ui/primitives';
 import { FILTERS, useFilter, zoned } from './desk/data';
 import { OppRows } from './desk/OppRows';
 
 export default function OpportunitiesScreen() {
-  useLoad(['candidates', 'prefs']);
-  const { candidates, prefs, errors } = useStore();
+  useLoad(['candidates', 'prefs', 'summary']);
+  const { candidates, prefs, errors, summary, mode } = useStore();
+  const real = summary?.workspace_kind === 'real';
+  // real desk 5.7: on the live book each candidate says whether it is in the live connection's universe
+  const realLive = real && mode === 'live';
+  const { connection } = useMarketConnection(realLive);
+  const liveSymbols = useUniverse(connection?.connection_id, realLive).data?.symbols;
   const [filter, setFilter] = useFilter();
   const list = (candidates?.items ?? []).filter((c) => filter === 'All' || c.state === filter || (filter === 'Watchlist' && !!prefs?.watchlist?.includes(c.sym)));
   const tz = prefs?.timezone ?? 'America/New_York';
@@ -40,8 +47,17 @@ export default function OpportunitiesScreen() {
       <Card title="Ranked candidates" sub={sub || undefined}>
         {!candidates ? (
           errors.candidates ? <Notice>{errors.candidates}</Notice> : <Empty>Loading…</Empty>
+        ) : real && !candidates.last_evaluation_at ? (
+          <Empty>{copy.deskStatus.oppsEmpty}</Empty>
         ) : list.length ? (
-          <OppRows list={list} />
+          <>
+            <OppRows list={list} liveSymbols={realLive ? liveSymbols : undefined} />
+            {realLive ? (
+              <div className="formactions">
+                <LinkTo label={copy.deskStatus.openBrokers} route="brokers" />
+              </div>
+            ) : null}
+          </>
         ) : (
           <Empty>No instruments in this view. Open a candidate and add it to your watchlist.</Empty>
         )}

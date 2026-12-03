@@ -164,6 +164,23 @@ async fn platform_connections_are_listed_per_book(pool: PgPool) {
         (status, &read["symbols"]),
         (StatusCode::OK, &json!(["AAPL"]))
     );
+    assert_eq!(saved["pinned"], json!(["AAPL"]), "{saved}");
+    // A crew (discovery) row is in `symbols` but never in `pinned`.
+    sqlx::query(
+        "INSERT INTO desk.market_universe (tenant_id, connection_id, symbol, origin)
+         VALUES ($1, $2::uuid, 'NVDA', 'discovery')",
+    )
+    .bind(app.seeded.ids.tenant.as_uuid())
+    .bind(id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (_, read) = app.get(&universe).await;
+    assert_eq!(
+        (&read["symbols"], &read["pinned"]),
+        (&json!(["AAPL", "NVDA"]), &json!(["AAPL"])),
+        "{read}"
+    );
     let draft = json!({"environment": "Live", "alias": "x", "ref": "vault:x",
                        "endpoint": "https://api.alpaca.markets"});
     let (status, _) = app

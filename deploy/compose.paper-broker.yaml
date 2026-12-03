@@ -32,8 +32,18 @@
 # The second command is needed: the Alpaca worker releases the account within 10 s but runs no
 # simulator, so nothing trades until the account worker is recreated without this overlay.
 #
-# Symbols: the desk's symbols are synthetic (SYN:KITE), and Alpaca is sent nothing for one without
-# a mapping. Set the map before `up`, in the shell or deploy/.env, for example
+# Workspace: this overlay creates a REAL workspace on a fresh database (DESK_WORKSPACE, default
+# real): no fixture evidence, marks or recorded run, and the server refuses fixture runs. An
+# existing demo database stays demo (migrate warns and changes nothing): back it up and start a
+# fresh database volume to get a real desk (docs: Paper trading).
+#
+# The crew finds the symbols: with DESK_DISCOVERY=on (default here) the worker scans once per
+# session day before the open, filters, calibrates and ranks, and DESK_MARKET_SCAN=paper (default
+# here) watches the pairs that showed an edge. Discovery needs the market-data ingest, so
+# DESK_MARKET_DATA defaults to paper here. Owner pins and excludes stay (Broker connections).
+#
+# Demo workspaces only: the demo desk's symbols are synthetic (SYN:KITE), and Alpaca is sent
+# nothing for one without a mapping. A real workspace has nothing to map (no fixture run can start).
 #   DESK_ALPACA_SYMBOL_MAP='{"SYN:KITE":"<a paper-tradable ticker>"}'
 # Fixture prices are made up: limits and stops will not match the real market of that ticker.
 # The worker reads the map when it starts (a connection's own map wins): recreate it after a change.
@@ -41,6 +51,8 @@
 # "Test connection" for Alpaca: the API gets no key and calls no venue here. It reports whether the
 # account worker has read the paper account within the last two minutes.
 services:
+  migrate:
+    command: [migrate, --bootstrap-roles, --workspace, "${DESK_WORKSPACE:-real}", --setup-token-file, /run/secrets/setup_token]
   api:
     environment:
       DESK_ALPACA_CHECK: worker
@@ -51,15 +63,22 @@ services:
       DESK_GATEWAY: alpaca-paper
       DESK_ALPACA_KEY_ID_FILE: /run/secrets/alpaca_key_id
       DESK_ALPACA_SECRET_FILE: /run/secrets/alpaca_secret
+      # Demo workspaces only (see the header).
       DESK_ALPACA_SYMBOL_MAP: ${DESK_ALPACA_SYMBOL_MAP:-}
-      # Market-data ingest (optional, off when unset): DESK_MARKET_DATA=paper reads Alpaca market
+      # Daily candidate discovery ("on" exactly; anything else is off) and the per-bar scan of
+      # "Automatic execution" and review mandates (off | paper). Set either to off to stop it.
+      DESK_DISCOVERY: ${DESK_DISCOVERY:-on}
+      DESK_MARKET_SCAN: ${DESK_MARKET_SCAN:-paper}
+      # Market-data ingest, default paper here (discovery needs it). Any value other than paper
+      # keeps it off (the worker logs "market data ingest not started"; orders are unaffected) and
+      # then discovery has no data. It reads Alpaca market
       # data with the paper data key files below (only "paper" matches this worker), polling every
       # DESK_MARKET_POLL_SECS (1-3600, default 5) from DESK_MARKET_FEED (iex | sip, default iex).
       # Name the key files in deploy/.env, relative to deploy/:
       #   ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_paper_data_key_id
       #   ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_paper_data_secret
       # Unset ones mount /dev/null (an empty key): the worker then refuses to start the ingest.
-      DESK_MARKET_DATA: ${DESK_MARKET_DATA:-}
+      DESK_MARKET_DATA: ${DESK_MARKET_DATA:-paper}
       DESK_MARKET_POLL_SECS: ${DESK_MARKET_POLL_SECS:-}
       DESK_MARKET_FEED: ${DESK_MARKET_FEED:-}
       DESK_ALPACA_DATA_PAPER_KEY_ID_FILE: /run/secrets/alpaca_paper_data_key_id

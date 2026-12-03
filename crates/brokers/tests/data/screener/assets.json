@@ -1,0 +1,7 @@
+[
+  {"id": "b0b6dd9d-8b9b-48a9-ba46-b9d54906e415", "class": "us_equity", "exchange": "NASDAQ", "symbol": "AAPL", "name": "Apple Inc. Common Stock", "status": "active", "tradable": true, "marginable": true, "shortable": true, "easy_to_borrow": true, "fractionable": true, "attributes": ["has_options"], "maintenance_margin_requirement": 30, "margin_requirement_long": "30"},
+  {"id": "6f1c3c33-0000-4000-8000-000000000002", "class": "us_equity", "exchange": "NYSE", "symbol": "BRK.B", "name": "Berkshire Hathaway Inc. Class B", "status": "active", "tradable": true},
+  {"id": "6f1c3c33-0000-4000-8000-000000000003", "class": "us_equity", "exchange": "OTC", "symbol": "ABCDW", "name": "Example warrant", "status": "active", "tradable": false},
+  {"id": "6f1c3c33-0000-4000-8000-000000000004", "class": "us_equity", "exchange": "NASDAQ", "symbol": "TEST-P", "name": "Not a venue symbol", "status": "active", "tradable": true},
+  {"id": "6f1c3c33-0000-4000-8000-000000000005", "class": "us_equity", "exchange": "", "symbol": "OLDCO", "status": "inactive", "tradable": false}
+]

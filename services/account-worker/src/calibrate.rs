@@ -8,7 +8,7 @@
 //! never relaxes a live condition.
 use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue, DataFeed};
 use calibration::{CalibrationBody, CostModel, MethodParams, PairData, SessionBars};
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use domain::enums::GatewayKind;
 use domain::ids::{ConnectionId, TenantId};
 use market::TradingSession;
@@ -75,12 +75,7 @@ pub struct CalibrateReport {
 /// no timezone table; past sessions need this rule (today's and the next one are dated by the
 /// venue clock in the live ingest).
 pub fn us_eastern_offset(date: NaiveDate) -> FixedOffset {
-    let nth_sunday = |month: u32, n: u32| -> NaiveDate {
-        NaiveDate::from_weekday_of_month_opt(date.year(), month, Weekday::Sun, n as u8)
-            .expect("a month has at least four Sundays")
-    };
-    let dst = date >= nth_sunday(3, 2) && date < nth_sunday(11, 1);
-    FixedOffset::west_opt(if dst { 4 } else { 5 } * 3600).expect("a valid offset")
+    domain::live::us_eastern_offset(date)
 }
 
 /// The cost model of design 4.3 for one pair.
@@ -479,7 +474,8 @@ pub async fn context(
         _ => domain::enums::Environment::Paper,
     };
     let mut t = tx::scoped_read(&pool, tenant).await?;
-    let known = md::ingest_connections(&mut t, account, env).await?;
+    // A fresh install's connection has no universe yet; its discovery policy makes it known.
+    let known = md::market_connections(&mut t, account, env, true).await?;
     let feed = match (connection, known.first()) {
         (Some(c), _) => {
             let id: ConnectionId = c
@@ -492,7 +488,7 @@ pub async fn context(
         }
         (None, Some(first)) => *first,
         (None, None) => anyhow::bail!(
-            "the bound account has no Alpaca connection with a universe (deskctl market universe set)"
+            "the bound account has no Alpaca connection with a universe or discovery on (deskctl market universe set)"
         ),
     };
     let connection = feed;

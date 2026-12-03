@@ -902,6 +902,15 @@ async fn start_in_tx(
     s: &Start,
 ) -> Result<Started, StorageError> {
     let Start { input, data, now } = s;
+    // Real desk 3.2: before anything is written. Every fixture start, evaluation lab included
+    // (3.4: recorded sessions are demo-only); fails closed on an unreadable kind.
+    if crate::discovery::workspace_kind(tx).await? == crate::discovery::WorkspaceKind::Real {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "This workspace trades real market data only. Recorded sessions are not available.",
+        )
+        .into());
+    }
     let (fx, now) = (&data.fx, *now);
     let scope = start_run_scope(input.mandate_id);
     let (key, hash) = (&input.idempotency_key, &input.request_hash);

@@ -64,6 +64,21 @@ pub struct CalibrationRow {
     pub created_at: DateTime<Utc>,
 }
 
+impl CalibrationRow {
+    /// `(lower_bound - lambda * es95) / reserved_capital * 10000`, 2 dp: the scorer's formula
+    /// (`strategy::score_pair`), for display and the discovery rank.
+    pub fn score_bp(&self) -> Option<Decimal> {
+        let (lower, es) = (self.lower_bound?, self.es95?);
+        if self.reserved_capital.is_zero() {
+            return None;
+        }
+        Some(
+            ((lower - self.lambda * es) / self.reserved_capital * Decimal::from(10_000))
+                .round_dp(2),
+        )
+    }
+}
+
 /// Derived at read time, never stored (6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -769,6 +784,17 @@ pub async fn list(
     now: DateTime<Utc>,
 ) -> Result<Vec<CalibrationView>, StorageError> {
     let mut t = tx::scoped_read(pool, tenant).await?;
+    let out = list_in(&mut t, filter, now).await?;
+    t.commit().await?;
+    Ok(out)
+}
+
+/// [`list`] inside the caller's transaction.
+pub async fn list_in(
+    tx: &mut Tx<'_>,
+    filter: ListFilter,
+    now: DateTime<Utc>,
+) -> Result<Vec<CalibrationView>, StorageError> {
     let joined: Vec<Joined> = sqlx::query_as(&format!(
         "{SELECT_JOINED}
             AND ($1::text IS NULL OR c.symbol = $1)
@@ -777,10 +803,9 @@ pub async fn list(
     ))
     .bind(filter.symbol)
     .bind(filter.strategy_version_id)
-    .fetch_all(&mut *t)
+    .fetch_all(&mut **tx)
     .await?;
-    let mut out = views(&mut t, joined, now).await?;
-    t.commit().await?;
+    let mut out = views(tx, joined, now).await?;
     if let Some(status) = filter.status {
         out.retain(|v| v.status == status);
     }

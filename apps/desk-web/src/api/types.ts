@@ -135,3 +135,16 @@ export type PreferencesX = Schemas['Preferences'];
 export type ModelCatalogItem = Schemas['ModelCatalogEntry'];
 export type RoutingSummary = Schemas['ModelRoutingSummary'];
 export type PublishResult = Schemas['RoutingPublishResult'];
+
+// ---- real desk (docs/superpowers/specs/2026-12-02-real-desk-design.md 6.1, 7.1) -----------------------------------
+export type DeskStatus = Schemas['DeskStatus'];
+export type DeskStage = DeskStatus['stage'];
+export type DeskLifecycle = NonNullable<DeskStatus['lifecycle']>;
+export type DeskLifecycleStep = DeskLifecycle['step'];
+export type DeskWatched = DeskStatus['watching'][number];
+export type DiscoveryProgress = DeskStatus['discovery'];
+export type DiscoveryPhase = DiscoveryProgress['phase'];
+export type Discovery = Schemas['Discovery'];
+export type DiscoveryPolicy = Schemas['DiscoveryPolicy'];
+export type DiscoveryScanSummary = Schemas['DiscoveryScanSummary'];
+export type WorkspaceKind = DeskStatus['workspace_kind'];

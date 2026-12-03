@@ -39,3 +39,30 @@ pub async fn has_open_run(tx: &mut Tx<'_>, mandate: MandateId) -> Result<bool, S
     .fetch_one(&mut **tx)
     .await?)
 }
+
+/// Whether `key`'s day is taken: a run under the day key or one of its bar retries
+/// (`{key}:{bar}`) in any status but `Abstained`. A review proposal is made at most once per
+/// mandate, symbol and day, even after it was declined or expired (real desk 7.5); an abstained
+/// run proposed nothing, so a later bar may try again.
+pub async fn key_taken(tx: &mut Tx<'_>, key: &str) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.workflow_run
+                         WHERE tenant_id = desk.current_tenant()
+                           AND (idempotency_key = $1 OR left(idempotency_key, length($1) + 1) = $1 || ':')
+                           AND status <> 'Abstained')",
+    )
+    .bind(key)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Whether any run was started under exactly `key`, whatever its status.
+pub async fn key_used(tx: &mut Tx<'_>, key: &str) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.workflow_run
+                         WHERE tenant_id = desk.current_tenant() AND idempotency_key = $1)",
+    )
+    .bind(key)
+    .fetch_one(&mut **tx)
+    .await?)
+}

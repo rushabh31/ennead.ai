@@ -32,7 +32,7 @@
       {
         "mandate_id": "00000000-0000-4000-8000-000000000010", "account_id": "00000000-0000-4000-8000-000000000002", "environment": "paper",
         "name": "Event-driven equities", "capital": "2050.00", "planned_loss": "25.00", "stress_limit": "55.00", "daily_loss": "100.00", "daily_model_budget": "3.00",
-        "strategy": "Event continuation", "authority": "review", "revision": 1, "active_revision": 1, "status": "active", "paused": false,
+        "strategy": "Event continuation", "authority": "review", "revision": 1, "active_revision": 1, "status": "active", "paused": false, "follow_discovery": false,
         "strategy_version_ids": ["event-continuation@3"], "runnable_fixtures": ["earnings-session", "wide-spread-session"], "policy_digest": "<digest>", "policy": { "max_spread_bp": "15", "fee_buffer": "1.00", "per_run_model_cap": "1.00", "per_call_model_cap": "0.40" },
         "allocation": { "available": "2050.00", "reserved": "0.00" },
         "preview": { "freeze_event": "New entries freeze when realized plus marked loss for the session reaches $100.00 or the account is paused.", "reset": "Loss limits reset at the next regular session open (09:30 ET).", "can_exceed_planned_loss": "A gap through the $49.50 stop can fill below it; the modeled gap scenario loses $46.60." }

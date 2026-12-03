@@ -1,6 +1,8 @@
 //! Calibration package I: the deterministic Market scan. Data is written straight into the market
 //! tables as the worker role (no network); every call is a database call as `desk_worker`.
-use account_worker::market_scan::{scan, scan_key, ScanMode, ScanPort, ScanReport, StoragePort};
+use account_worker::market_scan::{
+    scan, scan_key, scan_review_key, ScanMode, ScanPort, ScanReport, StoragePort,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use domain::enums::Environment;
@@ -446,4 +448,296 @@ async fn one_run_per_mandate_symbol_and_bar_as_the_worker_role(pool: PgPool) {
     let second = run_scan(&d, ScanMode::Paper, &port).await;
     assert!(second.started.is_empty(), "{second:?}");
     assert_eq!(d.runs().await, 1);
+}
+
+// Real desk C4 (design 5.6 and 7.5, D3 yes): the scan reads `discovery::mandate_symbols`, and a
+// `review` mandate that follows the shortlist is scanned once per symbol and day.
+
+impl Desk {
+    async fn sql(&self, sql: &str) {
+        sqlx::raw_sql(sql).execute(&self.owner).await.unwrap();
+    }
+
+    /// The seeded mandate follows the shortlist, holds no `allowed_symbols`, and today's scan on
+    /// the connection lists `eligible` as eligible until the close.
+    async fn follow_with(&self, eligible: &[&str]) {
+        let (tenant, c, m) = (
+            self.t.ids.tenant,
+            self.connection().as_uuid(),
+            self.t.ids.mandate.as_uuid(),
+        );
+        let scan = uuid::Uuid::new_v4();
+        let policy = serde_json::to_string(&market::discovery::DiscoveryPolicy::default()).unwrap();
+        self.sql(&format!(
+            "UPDATE desk.mandate_version SET policy = jsonb_set(policy, '{{allowed_symbols}}', '[]');
+             INSERT INTO desk.mandate_discovery (tenant_id, mandate_id, follow_discovery)
+             VALUES ('{tenant}', '{m}', true);
+             INSERT INTO desk.discovery_policy (tenant_id, connection_id, policy)
+             VALUES ('{tenant}', '{c}', '{policy}');
+             INSERT INTO desk.discovery_scan (tenant_id, scan_id, connection_id, session_date,
+               policy_revision, policy, source_status, considered, passed_filter, calibrated,
+               with_edge, digest, finished_at)
+             VALUES ('{tenant}', '{scan}', '{c}', '2026-12-01', 1, '{policy}', '{{}}', 1, 1, 1, 1,
+               'sha256:test', '2026-12-01T14:00:00Z');"
+        ))
+        .await;
+        for (rank, symbol) in eligible.iter().enumerate() {
+            self.sql(&format!(
+                "INSERT INTO desk.discovery_candidate (tenant_id, scan_id, symbol, origins, rank,
+                   state, strategy_version_id, valid_until)
+                 VALUES ('{tenant}', '{scan}', '{symbol}', ARRAY['base'], {}, 'eligible',
+                   'range-breakout@3', '2026-12-01T21:00:00Z')",
+                rank + 1
+            ))
+            .await;
+        }
+    }
+}
+
+#[test]
+fn the_review_key_has_no_bar() {
+    let m = MandateId::new_v4();
+    assert_eq!(
+        scan_review_key(m, "AAPL", "2026-12-01"),
+        format!("scan-review:{}:AAPL:2026-12-01", m.as_uuid())
+    );
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_following_automatic_mandate_is_asked_about_its_shortlist(pool: PgPool) {
+    let d = desk(pool, &["AAPL", "MSFT"], "auto_paper").await;
+    d.follow_with(&["MSFT"]).await;
+    let port = Fake {
+        qualify: true,
+        ..Fake::default()
+    };
+    let report = run_scan(&d, ScanMode::Paper, &port).await;
+    assert_eq!(*port.asked.lock().unwrap(), vec!["MSFT".to_string()]);
+    assert_eq!(report.started.len(), 1, "{report:?}");
+    assert!(report.started[0].starts_with("scan:"), "{report:?}");
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_research_only_mandate_is_never_scanned_even_when_it_follows(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "research_only").await;
+    d.follow_with(&["AAPL"]).await;
+    let port = Fake {
+        qualify: true,
+        ..Fake::default()
+    };
+    let report = run_scan(&d, ScanMode::Paper, &port).await;
+    assert_eq!(report.skipped_mandates, 1);
+    assert!(port.asked.lock().unwrap().is_empty());
+}
+
+/// D3: a following review mandate gets one approval-required proposal per symbol and day, keyed
+/// without the bar; a later bar of the same day (after the first proposal is declined) starts
+/// nothing. The real start runs as `desk_worker` with a test calibration.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_following_review_mandate_gets_one_pending_proposal_per_symbol_and_day(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "review").await;
+    d.follow_with(&["AAPL"]).await;
+    let mut port = StoragePort::new(d.worker.clone(), strategies(), false);
+    port.scoring = Arc::new(TestCalibration);
+    struct Always<'a>(&'a StoragePort);
+    #[async_trait]
+    impl ScanPort for Always<'_> {
+        async fn would_qualify(
+            &self,
+            _: TenantId,
+            _: MandateId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+
+        async fn start(
+            &self,
+            tenant: TenantId,
+            input: StartMarketRunInput,
+            at: DateTime<Utc>,
+        ) -> Result<MarketRunStart, StorageError> {
+            self.0.start(tenant, input, at).await
+        }
+    }
+    let port = Always(&port);
+    let first = run_scan(&d, ScanMode::Paper, &port).await;
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert_eq!(
+        first.started,
+        vec![scan_review_key(d.t.ids.mandate, "AAPL", "2026-12-01")]
+    );
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM desk.decision")
+        .fetch_all(&d.owner)
+        .await
+        .unwrap();
+    assert_eq!(statuses, vec!["pending_approval".to_string()]);
+    // The person declines; later bars of the same day propose nothing more.
+    d.sql("UPDATE desk.workflow_run SET status = 'Declined'")
+        .await;
+    for minute in [1, 5, 30] {
+        let at = now() + Duration::minutes(minute);
+        let report = scan(
+            &d.worker,
+            d.t.ids.tenant,
+            d.connection(),
+            ScanMode::Paper,
+            false,
+            &port,
+            at,
+        )
+        .await
+        .unwrap();
+        assert!(report.started.is_empty(), "{report:?}");
+        // The mandate itself was not skipped: the day key, not a mandate-level rule, held it.
+        assert_eq!(report.skipped_mandates, 0, "{report:?}");
+    }
+    assert_eq!(d.runs().await, 1);
+}
+
+/// rd_fix2: an abstained review run does not burn the day: a later bar proposes again under the
+/// day key plus its bar; once that run is declined the day is taken.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn an_abstained_review_run_leaves_the_day_open_for_a_later_bar(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "review").await;
+    d.follow_with(&["AAPL"]).await;
+    let mut port = StoragePort::new(d.worker.clone(), strategies(), false);
+    port.scoring = Arc::new(TestCalibration);
+    struct Always<'a>(&'a StoragePort);
+    #[async_trait]
+    impl ScanPort for Always<'_> {
+        async fn would_qualify(
+            &self,
+            _: TenantId,
+            _: MandateId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+
+        async fn start(
+            &self,
+            tenant: TenantId,
+            input: StartMarketRunInput,
+            at: DateTime<Utc>,
+        ) -> Result<MarketRunStart, StorageError> {
+            self.0.start(tenant, input, at).await
+        }
+    }
+    let port = Always(&port);
+    let day = scan_review_key(d.t.ids.mandate, "AAPL", "2026-12-01");
+    let first = run_scan(&d, ScanMode::Paper, &port).await;
+    assert_eq!(first.started, vec![day.clone()], "{first:?}");
+    d.sql("UPDATE desk.workflow_run SET status = 'Abstained'")
+        .await;
+    // The fixture's data is fresh at `now` only; the retry key carries the bar either way.
+    let at = now();
+    let retry = scan(
+        &d.worker,
+        d.t.ids.tenant,
+        d.connection(),
+        ScanMode::Paper,
+        false,
+        &port,
+        at,
+    )
+    .await
+    .unwrap();
+    assert!(retry.errors.is_empty(), "{retry:?}");
+    assert_eq!(retry.started.len(), 1, "{retry:?}");
+    assert!(
+        retry.started[0].starts_with(&format!("{day}:")),
+        "{retry:?}"
+    );
+    assert_eq!(d.runs().await, 2);
+    // Declined: the day is taken, whichever key the run was under.
+    d.sql(&format!(
+        "UPDATE desk.workflow_run SET status = 'Declined' WHERE idempotency_key <> '{day}'"
+    ))
+    .await;
+    let later = now() + Duration::minutes(30);
+    let report = scan(
+        &d.worker,
+        d.t.ids.tenant,
+        d.connection(),
+        ScanMode::Paper,
+        false,
+        &port,
+        later,
+    )
+    .await
+    .unwrap();
+    assert!(report.started.is_empty(), "{report:?}");
+    assert_eq!(d.runs().await, 2);
+}
+
+/// A live review mandate that follows the shortlist is skipped under `paper`, and under
+/// `paper+live` with the operator flag off; with both on it is no longer skipped by the mode.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_following_live_mandate_is_scanned_only_with_both_settings(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "review").await;
+    let (tenant, paper, live) = (d.t.ids.tenant, d.t.ids.mandate, d.t.ids.live_account);
+    let mandate = uuid::Uuid::new_v4();
+    d.sql(&format!(
+        "INSERT INTO desk.mandate (tenant_id, mandate_id, account_id, environment,
+           current_revision, active_revision)
+         VALUES ('{tenant}', '{mandate}', '{live}', 'live', 1, 1);
+         INSERT INTO desk.mandate_version (tenant_id, mandate_id, revision, status, name,
+           capital_usd, planned_loss_usd, stress_limit_usd, daily_loss_usd,
+           daily_model_budget_usd, authority, strategy_version_ids, policy, policy_digest)
+         SELECT tenant_id, '{mandate}', 1, 'active', 'Live market', capital_usd,
+           planned_loss_usd, stress_limit_usd, daily_loss_usd, daily_model_budget_usd,
+           'review', strategy_version_ids, policy, policy_digest
+           FROM desk.mandate_version WHERE mandate_id = '{paper}' AND revision = 1;
+         INSERT INTO desk.mandate_discovery (tenant_id, mandate_id, follow_discovery)
+         VALUES ('{tenant}', '{mandate}', true);"
+    ))
+    .await;
+    let api = role_pool(&d.owner, "desk_api").await;
+    storage::live_access::save_broker(
+        &api,
+        tenant,
+        d.t.ids.user,
+        storage::live_access::BrokerInput {
+            broker: storage::live_access::LiveBroker::Alpaca,
+            alias: "Main".into(),
+            credential_ref: "vault:live-key".into(),
+        },
+        true,
+        now(),
+    )
+    .await
+    .unwrap();
+    let c: uuid::Uuid = sqlx::query_scalar(&format!(
+        "SELECT connection_id FROM desk.broker_connection
+          WHERE account_id = '{live}' AND broker = 'alpaca'"
+    ))
+    .fetch_one(&d.owner)
+    .await
+    .unwrap();
+    let c = domain::ids::ConnectionId::from_uuid(c);
+    for (mode, flag, skipped) in [
+        (ScanMode::Paper, false, 1),
+        (ScanMode::Paper, true, 1),
+        (ScanMode::PaperLive, false, 1),
+        (ScanMode::PaperLive, true, 0),
+    ] {
+        let port = Fake {
+            qualify: true,
+            ..Fake::default()
+        };
+        let report = scan(&d.worker, tenant, c, mode, flag, &port, now())
+            .await
+            .unwrap();
+        assert_eq!(
+            report.skipped_mandates, skipped,
+            "{mode:?} {flag}: {report:?}"
+        );
+        if skipped == 1 {
+            assert!(port.asked.lock().unwrap().is_empty(), "{mode:?} {flag}");
+        }
+        assert!(report.started.is_empty(), "{mode:?} {flag}: {report:?}");
+    }
 }

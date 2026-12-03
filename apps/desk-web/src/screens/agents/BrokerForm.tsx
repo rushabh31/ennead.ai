@@ -5,22 +5,26 @@ import { closeDialog, openDialog } from '../../shell/dialog';
 import { toast } from '../../shell/toast';
 import { copy } from '../../copy';
 import { saveUniverse, useMarketConnection, useUniverse } from '../../state/connections';
+import { discoveryKey, setRead, useDiscovery } from '../../state/reads';
 import { useStore } from '../../state/store';
 import { Field, Input, LinkTo, Notice, Pill, Select } from '../../ui/primitives';
 import { SAVED, toastError } from '../common';
 
 type Connection = Schemas['Connection'];
 
-export function openBroker(connection: Connection): void {
+/** `real`: a real workspace, where the simulator's seeded demo scenario is not described. */
+export function openBroker(connection: Connection, real = false): void {
   if (connection.broker === 'simulator')
     openDialog(
       connection.name,
       <>
         <Pill cl="mint">Paper engine</Pill>
-        <p>
-          Executes the seeded KITE scenario on the desk paper simulator. Partial fills, duplicate-fill suppression and
-          trade economics come from a fixed replay.
-        </p>
+        {real ? null : (
+          <p>
+            Executes the seeded KITE scenario on the desk paper simulator. Partial fills, duplicate-fill suppression and
+            trade economics come from a fixed replay.
+          </p>
+        )}
         <LinkTo label="View positions" route="orders" />
       </>,
     );
@@ -130,8 +134,15 @@ export function UniverseForm({ connection }: { connection: Connection }) {
  * /v1/connections/{id}/market-universe). Not in the reference: it reuses the dialog's form classes.
  */
 function UniverseEditor({ connection }: { connection: Connection }) {
-  const { refetch } = useStore();
+  const { refetch, summary } = useStore();
   const id = connection.connection_id;
+  // real desk row 15: on a real workspace the owner's symbols are pins next to the crew's discovery rules
+  const real = summary?.workspace_kind === 'real';
+  const discovery = useDiscovery(real ? id : undefined);
+  const policy = discovery.data?.policy;
+  const [findOn, setFindOn] = useState<boolean>();
+  const enabled = findOn ?? policy?.enabled ?? false;
+  const excludesInput = useRef<HTMLInputElement>(null);
   // the shared read of this connection's universe (state/connections.ts): the same read as the Market-run dialog's, with
   // the client's 429 cool-down and a retry after Retry-After; a save puts its answer into it
   const read = useUniverse(id);
@@ -140,6 +151,12 @@ function UniverseEditor({ connection }: { connection: Connection }) {
   const [pending, setPending] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const symbols = read.data?.symbols;
+  // "Always include" edits the owner's own rows only: the crew's discovery rows are never saved back as owner pins
+  // (on live that would re-lock live access).
+  const pins = read.data?.pinned;
+  // live terms: any edit here re-locks an unlocked live account when saved
+  const [edited, setEdited] = useState(false);
+  const relocks = connection.environment === 'live' && (edited || findOn !== undefined);
   const feed = chosenFeed ?? read.data?.feed ?? 'iex';
   const retrying = symbols === undefined && !!read.error && !!read.transient;
   const readRefused = symbols === undefined && !!read.error && !read.transient ? read.error : undefined;
@@ -151,9 +168,22 @@ function UniverseEditor({ connection }: { connection: Connection }) {
     setPending(true);
     setSaveError(undefined);
     try {
-      const saved = await saveUniverse(id, { symbols: next, feed });
-      setFeed(saved.feed ?? feed);
-      if (input.current) input.current.value = saved.symbols.join(', ');
+      // on a real workspace each PUT is sent only when its part changed (on live either one re-locks live access)
+      const universeChanged = !real || next.join(',') !== (pins ?? []).join(',') || feed !== (read.data?.feed ?? 'iex');
+      if (universeChanged) {
+        const saved = await saveUniverse(id, { symbols: next, feed });
+        setFeed(saved.feed ?? feed);
+        if (input.current) input.current.value = saved.pinned.join(', ');
+      }
+      if (real && policy) {
+        const excludes = parseSymbols(excludesInput.current?.value ?? '');
+        if (enabled !== policy.enabled || excludes.join(',') !== [...policy.excludes].sort().join(',')) {
+          // PUT replaces the policy: send the one read with only the two fields this form edits changed
+          setRead(discoveryKey(id), await api.putDiscovery({ connectionId: id }, { ...policy, enabled, excludes }));
+          setFindOn(undefined);
+        }
+      }
+      setEdited(false);
       toast('Market symbols saved');
       void refetch(['activity']);
     } catch (err) {
@@ -164,7 +194,7 @@ function UniverseEditor({ connection }: { connection: Connection }) {
   };
 
   return (
-    <form id="universeForm" aria-label="Market symbols" onSubmit={submit} style={{ marginTop: 18 }}>
+    <form id="universeForm" aria-label="Market symbols" onSubmit={submit} onInput={() => setEdited(true)} style={{ marginTop: 18 }}>
       <div className="eyebrow">Market symbols</div>
       <p className="muted" style={{ margin: '4px 0 10px', fontSize: 13 }}>
         The symbols Market runs may trade with real quotes from this connection.
@@ -174,18 +204,38 @@ function UniverseEditor({ connection }: { connection: Connection }) {
       ) : symbols === undefined && !error ? (
         <Notice>Loading…</Notice>
       ) : (
-        <Field label="Symbols" help="Comma-separated venue symbols, for example AAPL, MSFT.">
+        <Field label={real ? copy.deskStatus.pinsLabel : 'Symbols'} help="Comma-separated venue symbols, for example AAPL, MSFT.">
           <input
-            key={symbols?.join(',') ?? 'none'}
+            key={pins?.join(',') ?? 'none'}
             ref={input}
             name="symbols"
             type="text"
             autoComplete="off"
             spellCheck={false}
-            defaultValue={(symbols ?? []).join(', ')}
+            defaultValue={(pins ?? []).join(', ')}
           />
         </Field>
       )}
+      {real && policy ? (
+        <>
+          <Field label={copy.deskStatus.excludesLabel} help="Comma-separated venue symbols, for example AAPL, MSFT.">
+            <input
+              key={policy.excludes.join(',')}
+              ref={excludesInput}
+              name="excludes"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue={policy.excludes.join(', ')}
+            />
+          </Field>
+          <Field label={copy.deskStatus.discoverySwitch}>
+            <button type="button" className="switch" role="switch" aria-checked={enabled} onClick={() => setFindOn(!enabled)} />
+          </Field>
+        </>
+      ) : real && discovery.error ? (
+        <Notice cls="bad">{discovery.error}</Notice>
+      ) : null}
       {symbols !== undefined || error ? (
         <Field
           label="Data feed"
@@ -197,8 +247,9 @@ function UniverseEditor({ connection }: { connection: Connection }) {
           </select>
         </Field>
       ) : null}
+      {relocks ? <Notice>{copy.deskStatus.relockWarning}</Notice> : null}
       {error ? <Notice cls="bad">{error}</Notice> : null}
-      <button type="submit" className="btn" disabled={pending || (symbols === undefined && !error)}>
+      <button type="submit" className="btn" disabled={pending || (symbols === undefined && !error) || (real && !policy)}>
         Save symbols
       </button>
     </form>

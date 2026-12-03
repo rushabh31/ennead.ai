@@ -5,7 +5,8 @@
  * one request, and a failed read keeps the last good data (marked by `error`) so nothing goes blank.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { onClientReset, readsCoolUntil } from '../api/client';
+import { api, onClientReset, readsCoolUntil } from '../api/client';
+import type { Discovery } from '../api/types';
 
 /** A read younger than this is served from the cache when a screen mounts or is opened again. */
 export const FRESH_MS = 15_000;
@@ -201,4 +202,14 @@ export function useSharedRead<T>(key: string | undefined, load: () => Promise<T>
   const retryIn = failed ? Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) : undefined;
   const reload = useCallback(() => (key ? fetchRead(key, () => latest.current(), 0) : Promise.resolve()), [key]);
   return { ...state, retryIn, reload };
+}
+
+/** Real desk 7.1: a connection's discovery policy, revision and newest scan (`getDiscovery`), shared by key. */
+export const DISCOVERY_READ = 'discovery:';
+export const discoveryKey = (connectionId: string): string => DISCOVERY_READ + connectionId;
+/** The discovery read of `connectionId` (Broker connections form, Opportunities); undefined reads nothing. */
+export function useDiscovery(connectionId: string | undefined) {
+  return useSharedRead<Discovery>(connectionId ? discoveryKey(connectionId) : undefined, () =>
+    api.getDiscovery({ connectionId: connectionId! }),
+  );
 }

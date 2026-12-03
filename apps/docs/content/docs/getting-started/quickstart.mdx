@@ -132,7 +132,7 @@ Docker Desktop must be running and show "Engine running". If every `docker` comm
 
 ```bash
 cargo run -p deskctl --locked -- init
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
 ```
 
 `deskctl init` generates random secret files under `deploy/secrets`, writes `deploy/.env` with the image references from `deploy/release.lock`, and prints a one-use setup URL of the form `http://127.0.0.1:8080/setup?token=...`. It never overwrites an existing installation and, in this release, supports only `--mode paper` bound to `127.0.0.1`. The `compose.build.yaml` overlay builds the images locally from `Dockerfile.desk` and `Dockerfile.research`; the first build takes several minutes. See [Deployment](/docs/operations/deployment).
@@ -142,7 +142,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
 If `init` stops with `deploy/.env exists: refusing to overwrite an existing installation`, you already have an install. Skip `init` and start the stack:
 
 ```bash
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
 ```
 
 If you have set up a workspace before, open `http://127.0.0.1:8080`. If you need a new sign-in link (the one from `init` is valid once, for 24 hours), register a fresh setup token while the stack is up:
@@ -178,6 +178,16 @@ cargo run -p deskctl --locked -- replay fixtures/earnings-session --seed 42
 `doctor` prints the health report and exits non-zero if any item is unhealthy. `replay` runs a fixture session unattended and prints its economic event digest; two replays with the same seed produce identical economic events. `--variant` selects `baseline`, `news_analyst` or `full_team`. See [deskctl](/docs/operations/deskctl) and [Fixtures and replay](/docs/operations/fixtures-and-replay).
 
 In the UI, the seeded workspace shows run `R-1042`. On the host path, check the API with `cargo run -p deskctl --locked -- health --local`.
+
+To watch or stop the Compose stack:
+
+```bash
+docker compose -f deploy/compose.yaml ps                         # container status
+docker compose -f deploy/compose.yaml logs -f api account-worker # follow logs
+docker compose -f deploy/compose.yaml down                       # stop; data volumes are kept
+```
+
+`down -v` also deletes the volumes (the database and the worker state); use it only to start over.
 
 ## What is deliberately off
 

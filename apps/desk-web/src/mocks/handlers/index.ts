@@ -5,11 +5,12 @@ import { agents } from './agents';
 import { book } from './book';
 import { calibrations } from './calibrations';
 import { desk } from './desk';
+import { discovery } from './discovery';
 import { room } from './room';
 import { shell } from './shell';
 import { evidence } from './evidence';
 
-export const areas = { shell, desk, room, book, agents, admin, evidence, calibrations } as const;
+export const areas = { shell, desk, room, book, agents, admin, evidence, calibrations, discovery } as const;
 export type Area = keyof typeof areas;
 
 /** operation id -> handler, merged from every area; an operation handled twice is a bug. */

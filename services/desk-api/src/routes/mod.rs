@@ -6,6 +6,7 @@ pub mod admin;
 pub mod agent_exit;
 pub mod calibrations; // market calibration E (stub by P0)
 pub mod connections;
+pub mod discovery; // real desk E (stub by P0)
 pub mod economics;
 pub mod guards;
 pub mod identity;
@@ -49,4 +50,5 @@ pub fn routes() -> Router<AppState> {
         .merge(team_questions::routes())
         .merge(agent_exit::routes())
         .merge(calibrations::routes())
+        .merge(discovery::routes())
 }

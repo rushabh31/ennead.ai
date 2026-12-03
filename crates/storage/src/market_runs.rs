@@ -345,8 +345,10 @@ async fn evaluate(
     // R-E 2: the mandate's own `allowed_symbols` bound a Market run, as they bound the fixture
     // screen. Fail closed: a symbol the list does not name is refused, so a mandate that still
     // carries the fixture default list (KITE, ORLN, VLTA, MRDN) trades no real symbol until the
-    // user edits the list.
-    if !mandate.policy.allowed_symbols.iter().any(|s| s == symbol) {
+    // user edits the list. Real desk 5.6: a mandate that follows discovery also trades the
+    // connection's eligible, unexpired shortlist; excludes win (`discovery::mandate_symbols`).
+    let tradable = crate::discovery::mandate_symbols(tx, mandate_id, now).await?;
+    if !tradable.iter().any(|s| s == symbol) {
         return Err(refused(
             ErrorCode::PolicyRejected,
             format!("NOT_IN_UNIVERSE: {symbol} is not in the mandate's allowed symbols."),

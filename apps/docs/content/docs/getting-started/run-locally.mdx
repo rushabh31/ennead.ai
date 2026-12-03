@@ -1,0 +1,163 @@
+---
+title: Run it locally, step by step
+description: Mock UI, the simulator in Docker Compose, real models, Alpaca paper, and Alpaca live.
+---
+
+Pick the level you need. Each level builds on the one before it. Everything runs on your machine and binds `127.0.0.1` only.
+
+| Level | What you get | Needs |
+|---|---|---|
+| 1. Mock UI | The whole Ennead UI with made-up data, no backend | Node + pnpm |
+| 2. Simulator (Compose) | The desk's services (API, worker, research crew, Postgres) on a **demo** workspace: recorded sessions and a built-in simulator | Docker, Rust |
+| 3. Real models | The research crew calls a real model (for example Groq) | Level 2 + a model API key |
+| 4. Alpaca paper | A **real** workspace: the crew scans the market daily and orders go to your Alpaca **paper** account (fake money): [its own page](/docs/getting-started/paper-trading) | Docker, Rust, Alpaca paper key |
+| 5. Alpaca live | **Real money.** Off by default and gated: [its own page](/docs/getting-started/live-trading) | Level 4 + Alpaca live key |
+
+Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service. Treat level 5 as an experiment with the smallest limits. Nothing here promises a trade or a profit.
+
+**Demo or real.** A database is created as one workspace kind and keeps it. Level 2 makes a **demo** workspace (`DESK_WORKSPACE=demo`): recorded sessions with synthetic symbols, because the simulator has no real data source. Levels 4 and 5 make a **real** workspace on a fresh database: only Alpaca's data and the desk's own records, and the crew finds the symbols. A database made at level 2 stays demo, with a banner, when you add the Alpaca overlays; [move it](/docs/getting-started/paper-trading#moving-an-existing-install-to-a-real-workspace) to a fresh database to get a real desk.
+
+## Before you start
+
+- **Docker Desktop** (or Docker Engine) with Compose v2: `docker compose version`.
+- **Rust stable** (`rustup`), for the `deskctl` command: `cargo --version`.
+- **Node 22+ and pnpm** for the mock UI only: `pnpm --version`.
+- Clone the repo and run every command from its root.
+
+Keys and passwords live in `deploy/secrets/` and `deploy/.env`. They are git-ignored. Never commit or paste them.
+
+## Level 1: mock UI (no backend)
+
+```bash
+cd apps/desk-web
+pnpm install --frozen-lockfile
+VITE_MOCK=1 pnpm dev
+```
+
+Open `http://127.0.0.1:5173/`. All data is mocked. Or from the repo root: `scripts/dev-up.sh --mock`.
+
+## Level 2: the real desk on the simulator (Docker Compose)
+
+**1. Create the installation** (once). It writes `deploy/.env` and random secrets under `deploy/secrets/`, and prints a one-use setup link. It never overwrites an existing installation.
+
+```bash
+cargo run -p deskctl --locked -- init
+```
+
+Copy the link it prints: `http://127.0.0.1:8080/setup?token=...`.
+
+Already ran `init` before? It refuses with `deploy/secrets exists: refusing to overwrite an existing installation`. That is expected: skip this step. The setup token is kept in `deploy/secrets/setup_token` and registered again whenever the database is created, so you can print the link yourself:
+
+```bash
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+The link works once per database and signs the browser in for 12 hours. To sign in again later, make a new link:
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml run --rm --no-deps migrate register-setup-token /run/secrets/setup_token
+echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+**2. Build and start.** `--build` matters: without it an old local image is reused even if the code changed.
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
+```
+
+The first build takes a few minutes. You should see `postgres`, `api`, `account-worker` and `research` Healthy, and `migrate` Exited (it runs once).
+
+**3. Open the setup link** from step 1 and create your owner account.
+
+**4. Check it.**
+
+```bash
+cargo run -p deskctl --locked -- doctor                          # every item should be ok
+docker compose -f deploy/compose.yaml ps                         # container status
+docker compose -f deploy/compose.yaml logs -f api account-worker # follow logs (Ctrl-C to stop)
+```
+
+The research crew uses an offline fixture model at this level, so runs work without any API key. Runs replay recorded sessions; nothing here is live market data.
+
+**Stop and start again**
+
+```bash
+docker compose -f deploy/compose.yaml down                       # stop; your data is kept
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
+```
+
+**Start over from an empty database** (deletes all desk data):
+
+```bash
+docker compose -f deploy/compose.yaml down -v
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
+```
+
+If `migrate` fails with `migration N was previously applied but has been modified`, the database volume was created by an older image. Start over as above.
+
+## Level 3: real models for the research crew
+
+1. Write your provider key to a file, for example Groq:
+   ```bash
+   printf '%s' 'YOUR_GROQ_KEY' > deploy/secrets/model_groq && chmod 600 deploy/secrets/model_groq
+   ```
+2. Name it in `deploy/.env` (paths are relative to `deploy/`):
+   ```
+   MODEL_GROQ_KEY_FILE=./secrets/model_groq
+   ```
+   Other providers: `MODEL_OPENAI_KEY_FILE`, `MODEL_ANTHROPIC_KEY_FILE`, `MODEL_GOOGLE_KEY_FILE`, `MODEL_OPENROUTER_KEY_FILE`, `MODEL_CUSTOM_KEY_FILE`.
+3. Start with the model-egress overlay (only the research worker gets internet access; it never holds a broker key):
+   ```bash
+   docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml \
+     -f deploy/compose.model-egress.yaml up -d --wait --build
+   ```
+4. In the app, open **Administration → Providers & API**, add the provider (credential reference `vault:model/groq` for Groq), run its test, then point the roles at it in **Model routing**.
+
+Model calls cost money on your provider account. See [Model gateway](/docs/research/model-gateway).
+
+## Level 4 and 5: Alpaca paper and live
+
+Each has its own copy-from-top-to-bottom page:
+
+- [Run with Alpaca paper trading](/docs/getting-started/paper-trading): fake money, real market prices.
+- [Run with Alpaca live trading](/docs/getting-started/live-trading): real money, after paper.
+
+## Developer setup without Docker
+
+For working on the code: the services run from source on your machine, against a local PostgreSQL 16.
+
+You need Rust stable, PostgreSQL 16, Python 3.13 with `uv`, and Node with `pnpm`.
+
+```bash
+export DATABASE_URL=postgres://localhost:5432/desk_dev
+export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+
+brew services start postgresql@16
+scripts/dev-db.sh          # roles, database, migrations, reference data
+scripts/dev-seed.sh        # seed workspace; prints a one-use setup URL
+
+export DESK_SERVICE_TOKEN_FILE="$(mktemp)"; openssl rand -hex 32 > "$DESK_SERVICE_TOKEN_FILE"
+
+# terminal 1: API
+DESK_DATABASE_URL=postgres://desk_api:dev@localhost:5432/desk_dev cargo run -p deskctl --locked -- serve
+# terminal 2: account worker on the simulator
+DESK_DATABASE_URL=postgres://desk_worker:dev@localhost:5432/desk_dev cargo run -p deskctl --locked -- worker --gateway simulator
+# terminal 3: research crew with the offline fixture model
+cd services/research-worker && DESK_API_URL=http://127.0.0.1:8080 \
+  DESK_RESEARCH_DSN="host=localhost dbname=desk_dev user=desk_research password=dev" \
+  uv run --frozen research-worker --provider fixture
+# terminal 4: the UI, then open the setup URL
+cd apps/desk-web && pnpm install --frozen-lockfile && pnpm dev
+```
+
+### Troubleshooting the developer setup
+
+- **No backend, whole Ennead_10 story:** `cd apps/desk-web && VITE_MOCK=1 pnpm dev`, then open the printed `http://127.0.0.1:5173/`. All data is mocked.
+- **A fresh desk opens in *Review every proposal*.** To see the autonomous Desk panel ("The crew is researching ..."), open Mandates, edit the mandate and switch authority to *Automatic execution*.
+- **Stale processes.** A leftover `deskctl serve` still holding port 8080 can answer in place of the new API, and its service token will not match the new research worker (every research call then fails with `401 UNAUTHENTICATED` and no run progresses). `scripts/dev-up.sh` now refuses to start while 8080 or 5173 is held and names the process; `scripts/dev-up.sh --kill-stale` stops a leftover `deskctl serve` or `vite` (and nothing else), and `scripts/dev-up.sh --mock` starts the mocked UI only. It also stops with a clear message when the research worker is refused with a token mismatch. You can check by hand with `lsof -nP -iTCP:8080 -sTCP:LISTEN`. Do not kill processes you do not recognise.
+- **`DESK_WEB_DIR` serves whatever is in that folder.** Nothing rebuilds `apps/desk-web/dist` for you, so run `pnpm build` in `apps/desk-web` first. `pnpm dev` always serves current source.
+- **Which build am I looking at?** Every bundle logs `[desk] build {sha, at, mock}` in the browser console and carries `<meta name="desk-build" content="<sha>@<built-at>">` in the page head.
+
+This is paper trading only. Alpaca live routing is gated and has never been exercised against the real service.
+

@@ -134,6 +134,11 @@ export const routes: Record<OperationId, readonly [Method, string, true?]> = {
   getConnectionCapabilities: ['GET', '/v1/connections/{connectionId}/capabilities'],
   testConnection: ['POST', '/v1/connections/{connectionId}/test'],
   getMarketUniverse: ['GET', '/v1/connections/{connectionId}/market-universe'],
+  // real desk (design 6.1, 7.1)
+  getDiscovery: ['GET', '/v1/connections/{connectionId}/discovery'],
+  putDiscovery: ['PUT', '/v1/connections/{connectionId}/discovery'],
+  putMandateDiscovery: ['PUT', '/v1/mandates/{mandateId}/discovery'],
+  getDeskStatus: ['GET', '/v1/accounts/{accountId}/desk-status'],
   putMarketUniverse: ['PUT', '/v1/connections/{connectionId}/market-universe'],
   getMarketFeed: ['GET', '/v1/connections/{connectionId}/market-feed'],
   activateConnection: ['POST', '/v1/connections/{connectionId}/activate', true],

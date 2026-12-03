@@ -8,13 +8,16 @@ import { announce } from '../../shell/announce';
 import { toast } from '../../shell/toast';
 import { useUi } from '../../room/uiState';
 import { useActions } from '../../state/actions';
-import { useStore } from '../../state/store';
+import { useDeskStatus, useStore } from '../../state/store';
+import { isTerminal } from '../../room/model';
+import { useLoad } from '../../state/hooks';
 import { useLiveHealth } from '../admin/data';
 import { moneyStr, smoney } from '../../ui/format';
 import { AGlyph, Btn, Empty, Icon, LinkTo, Notice } from '../../ui/primitives';
 import { openFlatten } from '../book/FlattenDialog';
 import { ApprovalItem } from './ApprovalItem';
 import { AutoPanel } from './AutoPanel';
+import { StatusCard } from './StatusCard';
 import { openRun, startRun, useRunSymbol, type Run } from './data';
 import { deskItemTitle, stagedLine, useDeskIndex, useDeskQueue, type DeskItem } from './queue';
 
@@ -157,10 +160,19 @@ export function AllClear() {
   );
 }
 
+function PollDeskStatus() {
+  useDeskStatus();
+  return null;
+}
+
 const FOCUSABLE = 'button:not([disabled]),a[href],input,select,textarea,[tabindex]:not([tabindex="-1"])';
 
 export function Queue() {
-  const { mode: env } = useStore();
+  const { mode: env, runs, summary, deskStatus: status } = useStore();
+  const real = summary?.workspace_kind === 'real';
+  // real desk 6.1: a real desk polls its status (PollDeskStatus below); a demo desk reads it with the shell's polls only,
+  // for the demo-on-real-install banner, so the demo Desk stays inside its request budget
+  useLoad(real ? [] : ['deskStatus']);
   const q = useDeskQueue();
   const { items, guard } = q;
   const ui = useUi();
@@ -232,7 +244,10 @@ export function Queue() {
         <QueueItemBody item={item} key={item.key} onChanged={q.reload} />
       </>
     );
-  } else if (guard === 'clear') main = <AutoPanel fallback={<AllClear />} />;
+  } else if (guard === 'clear')
+    // real desk 6.2: on a real workspace with no run in flight the status card is the left card; a demo desk is unchanged
+    main =
+      real && status && !runs?.some((r) => !isTerminal(r.status)) ? <StatusCard status={status} /> : <AutoPanel fallback={<AllClear />} />;
   else if (guard === 'error') main = <Notice>{q.error}</Notice>;
   else if (guard === 'mismatch') main = <Notice>Something may need you. Refreshing…</Notice>;
   else
@@ -243,6 +258,7 @@ export function Queue() {
     );
   return (
     <div ref={box} onFocus={(e) => (lastFocus.current = e.target as HTMLElement)}>
+      {real ? <PollDeskStatus /> : null}
       {main}
     </div>
   );

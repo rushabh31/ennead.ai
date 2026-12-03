@@ -5,7 +5,9 @@ import { toast } from '../shell/toast';
 import { useLoad } from '../state/hooks';
 import { fetchRead, peekRead } from '../state/reads';
 import { nonce } from '../ui/format';
-import { Card, Empty, Field, Head, Input, Select, Table } from '../ui/primitives';
+import { copy } from '../copy';
+import { useStore } from '../state/store';
+import { Card, Empty, Field, Head, Input, Notice, Select, Table } from '../ui/primitives';
 import { useAgentsStore } from './agents/data';
 import { plainMoney } from './agents/rules';
 import { SAVED, toastError, waiting } from './common';
@@ -18,6 +20,8 @@ const POLL_MS = 3000;
 export default function Lab() {
   const { evaluations, strategies, mandates, refetch, errors } = useAgentsStore();
   useLoad(['evaluations', 'strategies', 'mandates']);
+  // A real workspace has no recorded sessions to compare on.
+  const real = useStore().summary?.workspace_kind === 'real';
   const [pending, setPending] = useState(false);
   const attempt = useRef({ signature: '', key: '' });
   const refresh = useRef(refetch);
@@ -127,7 +131,8 @@ export default function Lab() {
               <Field label="Starting capital · USD">
                 <Input name="capital" value={2050} type="number" required min="2050" step="0.01" />
               </Field>
-              <button type="submit" className="btn primary" disabled={pending}>
+              {real ? <Notice>{copy.deskStatus.recordedUnavailable}</Notice> : null}
+              <button type="submit" className="btn primary" disabled={pending || real}>
                 Run fixture comparison
               </button>
             </form>

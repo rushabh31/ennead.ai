@@ -4,6 +4,9 @@
   "pages": [
     "index",
     "quickstart",
+    "run-locally",
+    "paper-trading",
+    "live-trading",
     "installation",
     "configuration",
     "project-layout",

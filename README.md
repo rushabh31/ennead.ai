@@ -96,78 +96,26 @@ All seven are unvalidated drafts: not backtested, not paper tested and untuned. 
 
 No outcome is guaranteed. This is research software.
 
-## Quick start (paper, on fixtures)
+## Run it
 
-You need Rust stable, PostgreSQL 16, Python 3.13 with `uv`, and Node with `pnpm`.
+Pick one. Each page is a list of commands you copy from top to bottom.
 
-```bash
-export DATABASE_URL=postgres://localhost:5432/desk_dev
-export DESK_FIXTURES_DIR="$PWD/fixtures" DESK_STRATEGIES_DIR="$PWD/strategies"
+| I want to | Follow | Needs |
+|---|---|---|
+| Look at the UI only, with sample data | `cd apps/desk-web && pnpm install --frozen-lockfile && VITE_MOCK=1 pnpm dev`, then open http://127.0.0.1:5173 | Node, pnpm |
+| Run the whole desk on the built-in simulator | [Run it locally](apps/docs/content/docs/getting-started/run-locally.mdx) (Docker Compose) | Docker, Rust |
+| Trade with **Alpaca paper** (fake money, real prices) | [Run with Alpaca paper trading](apps/docs/content/docs/getting-started/paper-trading.mdx) | Docker, Rust, an Alpaca paper key |
+| Trade with **Alpaca live** (real money) | [Run with Alpaca live trading](apps/docs/content/docs/getting-started/live-trading.mdx), after paper | The above, plus an Alpaca live key |
 
-brew services start postgresql@16
-scripts/dev-db.sh          # roles, database, migrations, reference data
-scripts/dev-seed.sh        # seed workspace; prints a one-use setup URL
-
-export DESK_SERVICE_TOKEN_FILE="$(mktemp)"; openssl rand -hex 32 > "$DESK_SERVICE_TOKEN_FILE"
-
-# terminal 1: API
-DESK_DATABASE_URL=postgres://desk_api:dev@localhost:5432/desk_dev cargo run -p deskctl --locked -- serve
-# terminal 2: account worker on the simulator
-DESK_DATABASE_URL=postgres://desk_worker:dev@localhost:5432/desk_dev cargo run -p deskctl --locked -- worker --gateway simulator
-# terminal 3: research crew with the offline fixture model
-cd services/research-worker && DESK_API_URL=http://127.0.0.1:8080 \
-  DESK_RESEARCH_DSN="host=localhost dbname=desk_dev user=desk_research password=dev" \
-  uv run --frozen research-worker --provider fixture
-# terminal 4: the UI, then open the setup URL
-cd apps/desk-web && pnpm install --frozen-lockfile && pnpm dev
-```
-
-### See the current UI
-
-- **No backend, whole Ennead_10 story:** `cd apps/desk-web && VITE_MOCK=1 pnpm dev`, then open the printed `http://127.0.0.1:5173/`. All data is mocked.
-- **A fresh desk opens in *Review every proposal*.** To see the autonomous Desk panel ("The crew is researching ..."), open Mandates, edit the mandate and switch authority to *Automatic execution*.
-- **Stale processes.** A leftover `deskctl serve` still holding port 8080 can answer in place of the new API, and its service token will not match the new research worker (every research call then fails with `401 UNAUTHENTICATED` and no run progresses). `scripts/dev-up.sh` now refuses to start while 8080 or 5173 is held and names the process; `scripts/dev-up.sh --kill-stale` stops a leftover `deskctl serve` or `vite` (and nothing else), and `scripts/dev-up.sh --mock` starts the mocked UI only. It also stops with a clear message when the research worker is refused with a token mismatch. You can check by hand with `lsof -nP -iTCP:8080 -sTCP:LISTEN`. Do not kill processes you do not recognise.
-- **`DESK_WEB_DIR` serves whatever is in that folder.** Nothing rebuilds `apps/desk-web/dist` for you, so run `pnpm build` in `apps/desk-web` first. `pnpm dev` always serves current source.
-- **Which build am I looking at?** Every bundle logs `[desk] build {sha, at, mock}` in the browser console and carries `<meta name="desk-build" content="<sha>@<built-at>">` in the page head.
-
-This is paper trading only. Alpaca live routing is gated and has never been exercised against the real service.
-
-## Run with Docker
-
-You need Docker Desktop, started and showing "Engine running". Everything runs in containers on `127.0.0.1`, on paper, with the built-in Simulator.
-
-**First install**
+The quickest real desk, on the simulator:
 
 ```bash
-cargo run -p deskctl --locked -- init                                  # secrets, deploy/.env, one-use sign-in URL
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait   # build images and start the stack
+cargo run -p deskctl --locked -- init
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
+echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
 ```
 
-Open the URL `init` prints (`http://127.0.0.1:8080/setup?token=...`). It works once, within 24 hours.
-
-**Existing install** (`init` says `deploy/.env exists: refusing to overwrite an existing installation`)
-
-Skip `init`. Start the stack, then register a new sign-in link if you need one:
-
-```bash
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait
-openssl rand -hex 32 > deploy/secrets/setup_token
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml run --rm --no-deps -T migrate register-setup-token /run/secrets/setup_token
-echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
-```
-
-If you have already set up a workspace, just open http://127.0.0.1:8080.
-
-**Options**
-
-- **Research crew models:** the `research` container has no internet access by default. Add `-f deploy/compose.model-egress.yaml` to let it call hosted model providers, or `--profile ollama` to run a local model.
-- **Alpaca paper:** add `-f deploy/compose.paper-broker.yaml` to trade against Alpaca's paper venue instead of the Simulator.
-- **Check health:** `cargo run -p deskctl --locked -- doctor`
-- **Stop:** `docker compose -f deploy/compose.yaml down`
-
-**If every `docker` command hangs**, Docker Desktop's engine is stuck. That includes `docker info` and `docker compose ps`. Quit Docker Desktop from the menu bar (or run `killall Docker && killall com.docker.backend`), reopen it, wait for "Engine running", and check that `docker info` answers within seconds.
-
-More detail: [quickstart](apps/docs/content/docs/getting-started/quickstart.mdx) (Path B) and [deployment](apps/docs/content/docs/operations/deployment.mdx).
+Live trading is off unless you follow the live page. Alpaca live has never been exercised against the real service.
 
 ## Documentation
 

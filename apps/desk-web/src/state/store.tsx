@@ -9,6 +9,7 @@ import { api, apiX, isUnauthorized, onAuthChange, onCoolDown, onLiveDisabled, re
 import type {
   AccountSummaryX,
   ActivityItemX,
+  DeskStatus,
   EquityHistoryX,
   Guards,
   LiveAccess,
@@ -52,7 +53,9 @@ export type StoreKey =
   | 'liveAccess'
   | 'catalog'
   | 'presets'
-  | 'routingSummary';
+  | 'routingSummary'
+  // real desk 6.1: read and polled only while a screen calls `useDeskStatus` (Desk, Agent Room)
+  | 'deskStatus';
 
 export interface StoreData {
   me: MeX | undefined;
@@ -82,6 +85,8 @@ export interface StoreData {
   catalog: ModelCatalogItem[] | undefined;
   presets: RoutingPreset[] | undefined;
   routingSummary: RoutingSummary | undefined;
+  /** per book: `GET /v1/accounts/{id}/desk-status` (codes and counts; sentences in `copy.deskStatus`) */
+  deskStatus: DeskStatus | undefined;
 }
 
 export interface Store extends StoreData {
@@ -156,6 +161,12 @@ export const ENNEAD_KEYS: StoreKey[] = [
   'liveConnections',
 ];
 
+/** every key a book's slice holds: `ENNEAD_KEYS` (read on start) plus the keys read only on demand */
+const SLICE_KEYS: StoreKey[] = [...ENNEAD_KEYS, 'deskStatus'];
+
+/** real desk 6.1: how often a mounted Desk or Agent Room re-reads the desk status */
+export const DESK_STATUS_POLL_MS = 5_000;
+
 /**
  * A burst of run events (a trade's fills, orders and exits) re-reads each invalidated key once at once and at most once
  * more at the end of this window, however many events arrive; the staleness mark itself is immediate.
@@ -165,7 +176,7 @@ const COALESCE_MS = 2_000;
 const ATTENTION_MS = 10_000;
 
 /** keys partitioned by account (tenant + account + environment) */
-const ACCOUNT_KEYS: StoreKey[] = ['summary', 'mandates', 'runs', 'candidates', 'orders', 'receipts', 'performance', 'equity', 'guards'];
+const ACCOUNT_KEYS: StoreKey[] = ['summary', 'mandates', 'runs', 'candidates', 'orders', 'receipts', 'performance', 'equity', 'guards', 'deskStatus'];
 /** keys partitioned by environment only */
 const MODE_KEYS: StoreKey[] = ['profiles', 'routingSummary'];
 
@@ -194,6 +205,7 @@ const EMPTY: StoreData = {
   catalog: undefined,
   presets: undefined,
   routingSummary: undefined,
+  deskStatus: undefined,
 };
 
 async function pages<T>(read: (cursor: string | undefined) => Promise<{ items: T[]; next_cursor?: string | null }>) {
@@ -291,6 +303,8 @@ function read(key: Exclude<StoreKey, 'me'>, accountId: string, mode: Mode, held?
       return apiX.listModelRoutingPresets(mode).then((r) => r.items);
     case 'routingSummary':
       return apiX.getModelRoutingSummary(mode);
+    case 'deskStatus':
+      return api.getDeskStatus({ accountId });
   }
 }
 
@@ -550,14 +564,14 @@ export function StoreProvider({
 
   const slice = (m: Mode): StoreData => {
     const out: StoreData = { ...EMPTY };
-    for (const key of ENNEAD_KEYS) (out as unknown as Record<string, unknown>)[key] = cache[partition(key, m, me)]?.data;
+    for (const key of SLICE_KEYS) (out as unknown as Record<string, unknown>)[key] = cache[partition(key, m, me)]?.data;
     return out;
   };
   const data = slice(mode);
   const errors: Partial<Record<StoreKey, string>> = {};
   const receivedAt: Partial<Record<StoreKey, number>> = {};
   const refreshing: Partial<Record<StoreKey, true>> = {};
-  for (const key of ENNEAD_KEYS) {
+  for (const key of SLICE_KEYS) {
     const entry = cache[partition(key, mode, me)];
     if (entry?.at) receivedAt[key] = entry.at;
     if (entry?.stale) refreshing[key] = true;
@@ -593,4 +607,30 @@ export function useStore(): Store {
   const store = useContext(Context);
   if (!store) throw new Error('useStore requires StoreProvider');
   return store;
+}
+
+/**
+ * Real desk 6.1: the desk status of the current book, read on mount and every `DESK_STATUS_POLL_MS` while the calling
+ * screen is mounted and the page visible, through the store's freshness gate (`ensure`); marked as shown so a failed
+ * read is retried by the shell. Call it from the Desk and the Agent Room only.
+ */
+export function useDeskStatus(): DeskStatus | undefined {
+  const store = useStore();
+  const latest = useRef(store);
+  latest.current = store;
+  const mode = store.mode;
+  useEffect(() => {
+    const s = latest.current;
+    const release = s.watch?.(['deskStatus']);
+    const tick = () => {
+      if (document.visibilityState !== 'hidden') void latest.current.ensure?.(['deskStatus'], undefined, DESK_STATUS_POLL_MS - 500);
+    };
+    tick();
+    const timer = setInterval(tick, DESK_STATUS_POLL_MS);
+    return () => {
+      clearInterval(timer);
+      release?.();
+    };
+  }, [mode]);
+  return store.deskStatus;
 }

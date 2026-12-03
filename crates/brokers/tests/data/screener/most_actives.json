@@ -1,0 +1,10 @@
+{
+  "most_actives": [
+    {"symbol": "NVDA", "trade_count": 1203345, "volume": 312450012},
+    {"symbol": "TSLA", "trade_count": 1501220, "volume": 98234556},
+    {"symbol": "BRK.B", "trade_count": 40211, "volume": 4120033},
+    {"symbol": "abcd", "trade_count": 1, "volume": 1},
+    {"symbol": "SPY", "trade_count": 640120, "volume": 61234500, "extra_field": {"x": 1.5}}
+  ],
+  "last_updated": "2026-12-01T20:59:59.123456789Z"
+}

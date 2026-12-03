@@ -88,6 +88,9 @@ pub struct IngestConfig {
     pub calendar_every: Duration,
     /// The condition codes of the quotes `data` returns (R-E 9); none by default.
     pub quote_conditions: QuoteConditionSource,
+    /// Real desk 5.1: the venue sources of the daily discovery scan; none by default (fixture
+    /// sources, tests), and then discovery is not called.
+    pub discovery: crate::discovery::DiscoverySources,
 }
 
 impl IngestConfig {
@@ -103,6 +106,7 @@ impl IngestConfig {
             news_lookback: Duration::hours(4),
             calendar_every: Duration::hours(1),
             quote_conditions: QuoteConditionSource::default(),
+            discovery: crate::discovery::DiscoverySources::default(),
         }
     }
 }
@@ -156,6 +160,37 @@ async fn note(
     Ok(())
 }
 
+/// The venue calendar (sessions) of one poll; a source failure is recorded, not returned.
+async fn poll_calendar(
+    pool: &PgPool,
+    cfg: &IngestConfig,
+    data: &dyn MarketDataSource,
+    now: DateTime<Utc>,
+    report: &mut PollReport,
+) -> Result<(), IngestError> {
+    let c = cfg.connection;
+    let sessions = async {
+        let clock = data.clock().await?;
+        let today = clock.timestamp.date_naive();
+        let days = data.calendar(today, today + chrono::Days::new(7)).await?;
+        sessions_from_venue(&days, &clock)
+    }
+    .await;
+    match sessions {
+        Ok(s) => {
+            let mut t = tx::scoped(pool, cfg.tenant).await?;
+            report.sessions = md::record_sessions(&mut t, c, &s, now).await?;
+            md::record_feed_attempt(&mut t, c, FeedKind::Calendar, now, None).await?;
+            t.commit().await?;
+        }
+        Err(e) => {
+            report.failed(FeedKind::Calendar, &e);
+            note(pool, cfg, FeedKind::Calendar, now, Some(&e.to_string())).await?;
+        }
+    }
+    Ok(())
+}
+
 /// One poll at wall-clock `now`. Source failures are recorded, not returned; storage failures
 /// are returned.
 pub async fn poll_once(
@@ -180,10 +215,15 @@ pub async fn poll_once(
         let bars = md::bar_resume_from(&mut t, cfg.connection).await?;
         (symbols, latest, bars)
     };
+    let c = cfg.connection;
     if symbols.is_empty() {
+        // Even on an empty universe: a fresh real install has no symbols until the crew scans,
+        // and the scan is due only once today's session is stored.
+        if refresh_calendar {
+            poll_calendar(pool, cfg, data, now, &mut report).await?;
+        }
         return Ok(report);
     }
-    let c = cfg.connection;
 
     match data.latest_quotes(&symbols).await {
         Ok(q) => {
@@ -232,25 +272,7 @@ pub async fn poll_once(
     }
 
     if refresh_calendar {
-        let sessions = async {
-            let clock = data.clock().await?;
-            let today = clock.timestamp.date_naive();
-            let days = data.calendar(today, today + chrono::Days::new(7)).await?;
-            sessions_from_venue(&days, &clock)
-        }
-        .await;
-        match sessions {
-            Ok(s) => {
-                let mut t = tx::scoped(pool, cfg.tenant).await?;
-                report.sessions = md::record_sessions(&mut t, c, &s, now).await?;
-                md::record_feed_attempt(&mut t, c, FeedKind::Calendar, now, None).await?;
-                t.commit().await?;
-            }
-            Err(e) => {
-                report.failed(FeedKind::Calendar, &e);
-                note(pool, cfg, FeedKind::Calendar, now, Some(&e.to_string())).await?;
-            }
-        }
+        poll_calendar(pool, cfg, data, now, &mut report).await?;
     }
 
     if let Some(source) = news {
@@ -366,6 +388,14 @@ pub async fn run(
         let now = clock.now();
         let due = last_calendar.is_none_or(|t| now - t >= cfg.calendar_every);
         let mut wait = cfg.poll_every;
+        // Real desk 5.1: before the poll and independent of its result (a fresh install has an
+        // empty universe, and `poll_once` returns early on one).
+        if let Some(source) = cfg.discovery.source.clone() {
+            let data = cfg.discovery.data.clone();
+            if let Err(e) = crate::discovery::tick(&pool, &cfg, source, data, now).await {
+                tracing::warn!(error = %e, "discovery");
+            }
+        }
         match poll_once(&pool, &cfg, data.as_ref(), news.as_deref(), due, now).await {
             Ok(report) => {
                 if due

@@ -53,6 +53,10 @@
 # the worker is stopped (SIGTERM) it cancels working live entries first, bounded by the send
 # deadline, so that a stopped worker does not leave a buy working with shares unprotected.
 services:
+  migrate:
+    # A real workspace on a fresh database (DESK_WORKSPACE, default real); an existing demo
+    # database stays demo (migrate warns and changes nothing).
+    command: [migrate, --bootstrap-roles, --workspace, "${DESK_WORKSPACE:-real}", --setup-token-file, /run/secrets/setup_token]
   api:
     environment:
       # Read once, at GO LIVE, to record the live account id and its cash.
@@ -103,6 +107,24 @@ services:
       DESK_MARKET_FEED: ${DESK_MARKET_FEED:-}
       DESK_ALPACA_DATA_LIVE_KEY_ID_FILE: /run/secrets/alpaca_live_data_key_id
       DESK_ALPACA_DATA_LIVE_SECRET_FILE: /run/secrets/alpaca_live_data_secret
+      # Daily candidate discovery on the live connection ("on" exactly; anything else is off).
+      DESK_DISCOVERY: ${DESK_DISCOVERY:-on}
+      # Autonomous live (owner decision O-1, 2026-12-02, recorded in CLAUDE.md): with paper+live
+      # the scan may start runs on live mandates. It only starts a run; a live entry is still sent
+      # only when ALL of these hold, each checked again at T1 and at send, failing closed:
+      #   - DESK_LIVE_TRADING=enabled on the API and this worker (without it: exits only);
+      #   - the five live-access steps done and unlocked by typing GO LIVE;
+      #   - the live authority unexpired, unrevoked and set to "Automatic execution" (with
+      #     review authority the crew only proposes and a person approves each order);
+      #   - the account's active connection is Alpaca live;
+      #   - a strategy version a person approved (fixture versions never);
+      #   - a calibration a person approved for that symbol and strategy (with its paper record);
+      #   - the mandate and account limits, daily loss ceiling, staleness and quote checks.
+      # Set DESK_MARKET_SCAN_LIVE=paper to turn the live scan off (a person then starts each live
+      # run). The hard stop is stopping this worker
+      # (`docker compose ... stop account-worker-live`): open positions keep their stops resting
+      # at the broker.
+      DESK_MARKET_SCAN: ${DESK_MARKET_SCAN_LIVE:-paper+live}
     volumes:
       - evidence:/var/lib/desk/evidence
     networks: [book, live-broker-egress]
