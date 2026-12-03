@@ -532,11 +532,19 @@ fn negotiate_gap_offset_matches_vector_on_every_grid_point() {
     let v = vector();
     let gap = d(&v["gap_offset"]);
     assert_eq!(gap, dec!(0.60));
-    assert_eq!(d(&v["crew"]["stop_trigger"]) - d(&v["crew"]["stress_exit_price"]), gap);
+    assert_eq!(
+        d(&v["crew"]["stop_trigger"]) - d(&v["crew"]["stress_exit_price"]),
+        gap
+    );
     let fx = Fx::new(true);
     let g = grid(&fx.input());
     assert_eq!(g.len(), 104);
     for p in &g {
-        assert_eq!(p.stop_trigger - p.stress_exit_price, gap, "stop {}", p.stop_trigger);
+        assert_eq!(
+            p.stop_trigger - p.stress_exit_price,
+            gap,
+            "stop {}",
+            p.stop_trigger
+        );
     }
 }

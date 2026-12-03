@@ -17,8 +17,14 @@ fn strategies_pin_event_continuation_5_for_new_fixture_mandates() {
         strategy_id_for_label("Event continuation"),
         Some("event-continuation@5")
     );
-    assert_eq!(strategy_id_for_label("Range breakout"), Some("range-breakout@2"));
-    assert_eq!(strategy_id_for_label("Trend following"), Some("trend-following@4"));
+    assert_eq!(
+        strategy_id_for_label("Range breakout"),
+        Some("range-breakout@2")
+    );
+    assert_eq!(
+        strategy_id_for_label("Trend following"),
+        Some("trend-following@4")
+    );
     assert_eq!(strategy_id_for_label("event continuation"), None);
     // New mandates never pin the legacy @3.
     assert!(LABELS
@@ -32,8 +38,14 @@ fn market_strategies_select_event_continuation_6() {
         market_strategy_id_for_label("Event continuation"),
         Some("event-continuation@6")
     );
-    assert_eq!(market_strategy_id_for_label("Range breakout"), Some("range-breakout@3"));
-    assert_eq!(market_strategy_id_for_label("Trend following"), Some("trend-following@5"));
+    assert_eq!(
+        market_strategy_id_for_label("Range breakout"),
+        Some("range-breakout@3")
+    );
+    assert_eq!(
+        market_strategy_id_for_label("Trend following"),
+        Some("trend-following@5")
+    );
 }
 
 #[test]

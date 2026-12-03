@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Enable once per clone: git config core.hooksPath .githooks
+# Fast checks on the staged files only; CI runs everything.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -n "$staged" ] || exit 0
+
+if echo "$staged" | grep -Eq '(^|/)\.env$|^deploy/secrets/|\.pem$|\.key$'; then
+  echo "pre-commit: refusing to commit a secrets file:" >&2
+  echo "$staged" | grep -E '(^|/)\.env$|^deploy/secrets/|\.pem$|\.key$' >&2
+  exit 1
+fi
+
+rs=$(echo "$staged" | grep '\.rs$' || true)
+if [ -n "$rs" ]; then
+  # shellcheck disable=SC2086
+  rustfmt --edition 2021 --check $rs || { echo "pre-commit: run 'cargo fmt --all'" >&2; exit 1; }
+fi
+
+py=$(echo "$staged" | grep '^services/research-worker/.*\.py$' | sed 's|^services/research-worker/||' || true)
+if [ -n "$py" ]; then
+  # shellcheck disable=SC2086
+  (cd services/research-worker && uv run --frozen ruff format --check $py && uv run --frozen ruff check $py)
+fi
