@@ -6966,7 +6966,10 @@ export interface operations {
     };
     getDeskStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Book of the request; when omitted, the API process mode (DESK_MODE, paper by default). 404 NOT_FOUND when the run belongs to the other book (no cross-mode leakage). */
+                environment?: components["parameters"]["BookEnvironment"];
+            };
             header?: never;
             path: {
                 accountId: components["parameters"]["AccountId"];

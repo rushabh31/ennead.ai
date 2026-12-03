@@ -1313,7 +1313,7 @@ paths:
       operationId: getDeskStatus
       x-owner: platform
       description: Codes and counts for the Desk status card (real desk design 6.1). Computed on read; nothing stored. The browser maps codes to sentences (copy.ts) and computes nothing.
-      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      parameters: [ { $ref: '#/components/parameters/AccountId' }, { $ref: '#/components/parameters/BookEnvironment' } ]
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/DeskStatus' } } } }
         '404': { $ref: '#/components/responses/Error' }

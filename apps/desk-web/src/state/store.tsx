@@ -304,7 +304,7 @@ function read(key: Exclude<StoreKey, 'me'>, accountId: string, mode: Mode, held?
     case 'routingSummary':
       return apiX.getModelRoutingSummary(mode);
     case 'deskStatus':
-      return api.getDeskStatus({ accountId });
+      return api.getDeskStatus({ accountId, environment: mode });
   }
 }
 
