@@ -34,6 +34,7 @@ fn base() -> PolicyContext {
         adds_position: true,
         orders_today: 0,
         gross_exposure: Decimal::ZERO,
+        account_exposure: Decimal::ZERO,
         issuer_exposure: Decimal::ZERO,
         can_hold_overnight: false,
         guards: PolicyGuards::default(),
@@ -290,6 +291,20 @@ proptest! {
         c.policy.max_issuer_concentration_pct = dec!(1000000);
         c.capital = Decimal::from(capital);
         c.gross_exposure = Decimal::from(held);
+        let over = Decimal::from(held) + dec!(2002) > Decimal::from(capital);
+        expect(&c, GateCode::ExposureLimit, over)?;
+    }
+
+    /// #10: open plus pending notional of every mandate of the account, plus this entry, stays
+    /// within the mandate's capital, whatever the leverage cap allows.
+    #[test]
+    fn exposure_limit_on_account_gross(capital in 0i64..10_000, held in 0i64..10_000) {
+        let mut c = base();
+        c.policy.max_gross_exposure = dec!(1000000);
+        c.policy.max_issuer_concentration_pct = dec!(1000000);
+        c.policy.leverage_cap = dec!(100);
+        c.capital = Decimal::from(capital);
+        c.account_exposure = Decimal::from(held);
         let over = Decimal::from(held) + dec!(2002) > Decimal::from(capital);
         expect(&c, GateCode::ExposureLimit, over)?;
     }

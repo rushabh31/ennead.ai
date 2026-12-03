@@ -3053,3 +3053,101 @@ REVOKE ALL ON FUNCTION desk.refuse_lane_change() FROM PUBLIC;
 DROP TRIGGER IF EXISTS workflow_run_lane_frozen ON desk.workflow_run;
 CREATE TRIGGER workflow_run_lane_frozen BEFORE UPDATE OF lane ON desk.workflow_run
     FOR EACH ROW EXECUTE FUNCTION desk.refuse_lane_change();
+-- @migration 0041_fill_quality.sql
+-- 0041: fill quality (firm review #4). One row per booked execution, written in the booking
+-- transaction: the intent's kind and order type, the price the cost model assumed (the limit of a
+-- limit order, the trigger of a stop; NULL for a market order, which carries no price), the
+-- realized price, signed slippage in bp (positive = worse than modelled; NULL without a modelled
+-- price) and the intent's filled fraction after this fill. Append-only; keyed on the execution's
+-- source key, so a fill is recorded exactly once. No CHECK a real fill could break: a booking must
+-- never fail on this row.
+CREATE TABLE IF NOT EXISTS desk.fill_quality (
+    tenant_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    environment desk.environment NOT NULL,
+    source_key text NOT NULL,                -- 'exec:' || desk.execution.broker_execution_id
+    broker_execution_id text NOT NULL,
+    intent_id uuid NOT NULL,
+    kind text NOT NULL,
+    order_type text NOT NULL,
+    side text NOT NULL,
+    gateway text NOT NULL,
+    modelled_usd numeric(24,8),
+    realized_usd numeric(24,8) NOT NULL,
+    slippage_bp numeric(24,8),
+    fill_qty bigint NOT NULL,
+    intent_filled_qty bigint NOT NULL,
+    intent_qty bigint NOT NULL,
+    filled_fraction numeric(24,8),
+    venue_time timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, account_id, environment, source_key),
+    FOREIGN KEY (tenant_id, account_id, environment, broker_execution_id) REFERENCES desk.execution
+);
+CREATE INDEX IF NOT EXISTS fill_quality_latest
+    ON desk.fill_quality (tenant_id, account_id, environment, order_type, venue_time DESC);
+
+ALTER TABLE desk.fill_quality ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.fill_quality FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.fill_quality;
+CREATE POLICY tenant_scope ON desk.fill_quality
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.fill_quality FROM PUBLIC;
+REVOKE ALL ON desk.fill_quality FROM desk_api, desk_worker, desk_research;
+-- Both roles book executions (as for desk.execution); neither may change a row.
+GRANT SELECT, INSERT ON desk.fill_quality TO desk_api, desk_worker;
+-- @migration 0042_pooled_calibration.sql
+-- 0042: pooled calibration (docs/superpowers/specs/2026-12-03-finding-edge-design.md 5.3 and 9 row P,
+-- decision D-P, 2026-12-03: paper only at first). One immutable, digested result for one daily
+-- strategy version over a fixed, recorded group of symbols (calibration::pool, method calib-pd@1).
+--
+-- desk.pooled_calibration is apart from desk.calibration on purpose: no existing reader, no
+-- calibration_event (approve_live) and no calibration_use can reach a pooled row, so a pooled
+-- calibration can never score or approve a live run. Making one live-eligible needs a later
+-- migration with its own person-written approval and a person's approval of the version.
+-- `symbols` is the group (strictly ascending, enforced by calibration::pool); `label_group` = the
+-- members joined by '+', which is the body's `symbol` and so part of the digest. `body` is the whole CalibrationBody as digested.
+-- Written by the worker only, read by the API. Append-only: nobody holds UPDATE or DELETE.
+
+CREATE TABLE IF NOT EXISTS desk.pooled_calibration (
+    tenant_id uuid NOT NULL REFERENCES desk.tenant,
+    calibration_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    digest text NOT NULL CHECK (digest LIKE 'sha256:%'),
+    label text NOT NULL,                       -- 'cal-' || first 8 hex of the digest
+    connection_id uuid NOT NULL,
+    symbols text[] NOT NULL
+        CHECK (cardinality(symbols) >= 2
+               AND array_to_string(symbols, ',', '?')
+                   ~ '^[A-Z]{1,5}([.][A-Z]{1,2})?(,[A-Z]{1,5}([.][A-Z]{1,2})?)+$'),
+    label_group text NOT NULL,
+    strategy_version_id text NOT NULL REFERENCES desk.strategy_version,
+    manifest_digest text NOT NULL CHECK (manifest_digest LIKE 'sha256:%'),
+    method_version text NOT NULL CHECK (method_version = 'calib-pd@1'),
+    data_to date NOT NULL,
+    model_support boolean NOT NULL,
+    valid_until timestamptz NOT NULL,
+    body jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, calibration_id),
+    UNIQUE (tenant_id, digest),
+    FOREIGN KEY (tenant_id, connection_id) REFERENCES desk.broker_connection,
+    CHECK (label_group = array_to_string(symbols, '+')),
+    CHECK (body->>'symbol' = label_group AND body->>'method_version' = method_version
+           AND body->>'strategy_version_id' = strategy_version_id)
+);
+CREATE INDEX IF NOT EXISTS pooled_calibration_latest
+    ON desk.pooled_calibration (tenant_id, strategy_version_id, label_group, data_to DESC, created_at DESC);
+
+ALTER TABLE desk.pooled_calibration ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.pooled_calibration FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.pooled_calibration;
+CREATE POLICY tenant_scope ON desk.pooled_calibration
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.pooled_calibration FROM PUBLIC;
+REVOKE ALL ON desk.pooled_calibration FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.pooled_calibration TO desk_worker;
+GRANT SELECT ON desk.pooled_calibration TO desk_api;

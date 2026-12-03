@@ -57,6 +57,7 @@ async fn daily_calibrations_are_stored_once_and_idempotent(owner: PgPool) {
         seed: 42,
         valid_days: 28,
         dry_run: false,
+        fills: None,
     };
     let days = BTreeMap::from([("SPY".to_string(), spy())]);
 
@@ -174,6 +175,7 @@ async fn backfill_then_calibrate_end_to_end_against_a_mock_venue(owner: PgPool) 
         seed: 42,
         valid_days: 7,
         dry_run: true,
+        fills: None,
     };
     let report = run(&worker, &strategies(), args, &days).await.unwrap();
     assert_eq!(report.pairs.len(), 12);

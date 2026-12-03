@@ -270,6 +270,38 @@ async fn the_scan_samples_spreads_and_calibrates_calib2_from_the_stored_samples(
     .unwrap();
     assert!(universe.contains(&"AAPL".to_string()), "{universe:?}");
 
+    // #2 freeze: the scan no longer calibrates 1-minute families, so the manual job (what
+    // `deskctl calibrate` runs) calibrates the scan's universe with the scan's day and inputs.
+    let date = d("2026-11-25");
+    let versions: Vec<String> = strategy::manifest::load_manifests_for(
+        &repo("strategies"),
+        domain::live::RunSource::Market,
+    )
+    .unwrap()
+    .into_iter()
+    .filter(account_worker::discovery::research_frozen)
+    .map(|m| m.strategy_version_id)
+    .collect();
+    account_worker::calibrate::run(
+        &worker,
+        Some(data_client(&server)),
+        &repo("strategies"),
+        account_worker::calibrate::CalibrateArgs {
+            tenant: seed.ids.tenant,
+            connection,
+            symbols: universe.clone(),
+            versions,
+            from: date - chrono::Days::new(270),
+            to: date,
+            seed: 42,
+            valid_days: 7,
+            backfill: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+
     // One sample per (symbol, session, instant): the calibration job reused the scan's samples
     // (10:30, 12:00 and 15:00 are instants of both) instead of asking again.
     assert_eq!(
@@ -282,7 +314,7 @@ async fn the_scan_samples_spreads_and_calibrates_calib2_from_the_stored_samples(
         0
     );
 
-    // Every calibration the scan's job stored is calib@2 with a cost model measured from the
+    // Every calibration the job stored is calib@2 with a cost model measured from the
     // stored history samples of its own window: the sample count is the stored rows', the
     // half spread is the measured 1 bp (above the 0.5 bp half tick at 100.00), not the 3 bp
     // default.

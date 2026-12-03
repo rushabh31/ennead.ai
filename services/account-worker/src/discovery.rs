@@ -96,8 +96,6 @@ const SCREENER_TOP: u32 = 50;
 const RETRY_AFTER_MINUTES: i64 = 5;
 /// The worker's modes are re-recorded at most this often unless they changed.
 const MODES_EVERY_SECONDS: i64 = 60;
-/// Calendar days of history a calibration asks for (as `deskctl calibrate`).
-const LOOKBACK_DAYS: u64 = 270; // calib@2: 180 sessions plus weekends and holidays
 const VALID_DAYS: u32 = 7;
 const SEED: u64 = 42;
 
@@ -520,39 +518,69 @@ async fn has_history(
     Ok(sd::history_sessions(tx, connection, symbol).await? >= need)
 }
 
-/// The intraday Market versions the active mandates of the connection that follow discovery may
-/// run: `MandateState.strategies`, the list a Market run uses (every Market version on paper, the
-/// pinned twins on live). Daily versions are left out: `calibrate_daily` calibrates them, and an
-/// intraday calibration never covers them, so they would keep every symbol due.
+/// Firm review #2 (owner decision 2026-12-03): research on 1-minute bars is frozen. A version
+/// whose manifest `horizon` is "Intraday" gets no new scheduled calibration; its stored ones and
+/// their approvals are untouched and still rank until they expire. The manual `deskctl calibrate`
+/// is not a schedule and is not frozen.
+pub fn research_frozen(m: &strategy::StrategyManifest) -> bool {
+    m.horizon == "Intraday"
+}
+
+/// What the daily retest does with the Market versions the following mandates may run. The
+/// minute-bar job gets none: every family it replays is frozen.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Schedule {
+    /// Ranked from stored calibrations, as before the freeze: every minute-engine version.
+    pub rank: Vec<String>,
+    /// Calibrated by `calibrate_daily` (paper evidence only; never ranked here).
+    pub daily: Vec<String>,
+}
+
+/// The [`Schedule`] of the `followed` version ids among the Market `manifests`. Pure. A daily-horizon
+/// version outside the daily engine (the pooled `gap-drift@1`) is neither: its own job calibrates it.
+pub fn schedule(manifests: &[strategy::StrategyManifest], followed: &BTreeSet<String>) -> Schedule {
+    let mut s = Schedule::default();
+    for m in manifests
+        .iter()
+        .filter(|m| followed.contains(&m.strategy_version_id))
+    {
+        let id = m.strategy_version_id.clone();
+        if crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str()) {
+            if !research_frozen(m) {
+                s.daily.push(id);
+            }
+        } else if research_frozen(m) {
+            s.rank.push(id);
+        }
+    }
+    s
+}
+
+/// The [`schedule`] of the Market versions the active mandates of the connection that follow
+/// discovery may run: `MandateState.strategies`, the list a Market run uses (every Market version
+/// on paper, the pinned twins on live). Also the account and environment of those mandates (the
+/// connection's), whose measured slippage feeds the cost model; `None` when none follows.
 async fn following_versions(
     pool: &PgPool,
     cfg: &IngestConfig,
     strategies_dir: &std::path::Path,
-) -> anyhow::Result<Vec<String>> {
-    let market: BTreeSet<String> =
+) -> anyhow::Result<(Schedule, Option<(domain::ids::AccountId, Environment)>)> {
+    let market =
         strategy::manifest::load_manifests_for(strategies_dir, domain::live::RunSource::Market)
-            .map_err(|e| anyhow::anyhow!("strategy manifests: {e}"))?
-            .into_iter()
-            .filter(|m| {
-                !crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str())
-            })
-            .map(|m| m.strategy_version_id)
-            .collect();
+            .map_err(|e| anyhow::anyhow!("strategy manifests: {e}"))?;
     let mut t = tx::scoped_read(pool, cfg.tenant).await?;
-    let mut out = BTreeSet::new();
+    let mut followed = BTreeSet::new();
+    let mut fills = None;
     for m in storage::scan::scannable_mandates(&mut t, cfg.connection).await? {
         if !sd::follows(&mut t, m).await? {
             continue;
         }
         let state = storage::research::mandate_state(&mut t, m, None, None).await?;
-        for v in state.strategies {
-            if market.contains(&v) {
-                out.insert(v);
-            }
-        }
+        fills = Some((state.account_id, state.environment));
+        followed.extend(state.strategies);
     }
     t.commit().await?;
-    Ok(out.into_iter().collect())
+    Ok((schedule(&market, &followed), fills))
 }
 
 /// Calibrations that may be shown for a pair: not expired, revoked, suspended, superseded or of a
@@ -773,9 +801,10 @@ async fn scan_body(
     )
     .await?;
 
-    // Calibrate: one job for every symbol that needs it, so the family and the Bonferroni level
-    // are computed over the whole batch (5.4).
-    let versions = following_versions(pool, cfg, &strategies_dir).await?;
+    // Calibrate: one daily job for every symbol that needs it, so the family and the Bonferroni
+    // level are computed over the whole batch (5.4). The minute-bar job is never scheduled: its
+    // families are frozen (firm review #2), their stored calibrations still rank below.
+    let (versions, fills) = following_versions(pool, cfg, &strategies_dir).await?;
     let has_hist: BTreeSet<&str> = selected
         .watch
         .iter()
@@ -808,7 +837,7 @@ async fn scan_body(
                     && c.row.valid_until > now + Duration::days(1)
             })
         };
-        if !versions.iter().all(|v| valid(v)) {
+        if !versions.daily.iter().all(|v| valid(v)) {
             need.push(symbol.clone());
         }
     }
@@ -823,31 +852,34 @@ async fn scan_body(
         None,
     )
     .await?;
-    let calibrate = if versions.is_empty() {
+    // Daily versions (paper evidence, never ranked here): a failure is reported, not fatal, as
+    // ranking does not read their calibrations.
+    let calibrate = if versions.rank.is_empty() && versions.daily.is_empty() {
         "skipped: no mandate follows discovery".to_owned()
+    } else if versions.daily.is_empty() || env != Environment::Paper {
+        // Daily calibrations are paper evidence; the peer group is never backfilled for live.
+        "ok: 1-minute research frozen".to_owned()
     } else if need.is_empty() {
         "ok: nothing due".to_owned()
     } else {
-        let backfill = !dry_run && data.is_some();
-        let args = crate::calibrate::CalibrateArgs {
+        let to = date.pred_opt().unwrap_or(date);
+        let args = crate::calibrate_daily::CalibrateDailyArgs {
             tenant: cfg.tenant,
             connection,
-            symbols: need.clone(),
-            versions: versions.clone(),
-            from: date - chrono::Days::new(LOOKBACK_DAYS),
-            to: date,
+            versions: versions.daily.clone(),
             seed: SEED,
             valid_days: VALID_DAYS,
-            backfill,
             dry_run,
+            fills,
         };
-        // A failed calibration fails the scan (retried in five minutes): recording it would
-        // show every symbol as having no edge.
-        match crate::calibrate::run(pool, data.clone(), &strategies_dir, args).await {
+        let data = data.as_deref().filter(|_| !dry_run);
+        let from = to - chrono::Days::new(crate::calibrate_daily::DEFAULT_LOOKBACK_DAYS);
+        match crate::calibrate_daily::job(pool, data, &strategies_dir, args, &need, from, to).await
+        {
             Ok(r) => format!("ok: {} pairs", r.pairs.len()),
             Err(e) => {
-                tracing::warn!(error = %e, "discovery calibration failed");
-                anyhow::bail!("Calibration did not finish.");
+                tracing::warn!(error = %e, "discovery daily calibration failed");
+                "failed: daily calibration did not finish".to_owned()
             }
         }
     };
@@ -879,7 +911,7 @@ async fn scan_body(
             now,
         )
         .await?;
-        for v in &versions {
+        for v in &versions.rank {
             // Newest first: the first shown one is the pair's current calibration.
             let Some(c) = views
                 .iter()
@@ -1030,10 +1062,13 @@ fn origin_strings(f: &SymbolFacts) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// SW2 INT (owner decision 2026-12-03): a following paper mandate calibrates every intraday
-    /// Market version (the list its Market runs use), never a daily one.
+    /// SW2 INT, firm review #2 (owner decisions 2026-12-03): a following paper mandate ranks every
+    /// minute-engine Market version (the list its Market runs use) from stored calibrations, but
+    /// the daily retest schedules no new 1-minute calibration; its daily versions are scheduled.
     #[sqlx::test(migrator = "storage::MIGRATOR")]
-    async fn a_following_paper_mandate_calibrates_every_intraday_market_version(owner: PgPool) {
+    async fn a_following_paper_mandate_schedules_daily_versions_and_no_1_minute_research(
+        owner: PgPool,
+    ) {
         let t = storage::testkit::seeded(&owner).await;
         let conn: uuid::Uuid = sqlx::query_scalar(
             "SELECT c.connection_id FROM desk.broker_connection c JOIN desk.mandate m
@@ -1057,19 +1092,59 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strategies");
         let worker = storage::testkit::role_pool(&owner, "desk_worker").await;
         let cfg = IngestConfig::new(t.ids.tenant, ConnectionId::from_uuid(conn));
-        let got = following_versions(&worker, &cfg, &dir).await.unwrap();
-        let want: Vec<String> =
-            strategy::manifest::load_manifests_for(&dir, domain::live::RunSource::Market)
-                .unwrap()
-                .into_iter()
-                .filter(|m| {
-                    !crate::calibrate_daily::DAILY_IMPLEMENTATIONS
-                        .contains(&m.implementation.as_str())
-                })
-                .map(|m| m.strategy_version_id)
-                .collect();
-        assert_eq!(got, want);
-        assert!(!got.iter().any(|v| v == "daily-reversal@1"));
+        let (got, fills) = following_versions(&worker, &cfg, &dir).await.unwrap();
+        let market =
+            strategy::manifest::load_manifests_for(&dir, domain::live::RunSource::Market).unwrap();
+        let minute: Vec<String> = market
+            .iter()
+            .filter(|m| m.horizon == "Intraday")
+            .map(|m| m.strategy_version_id.clone())
+            .collect();
+        assert_eq!(got.rank, minute);
+        // Overnight versions are the mandate's only with overnight exposure.
+        assert!(got.daily.is_empty(), "{got:?}");
+        assert_eq!(fills.map(|f| f.1), Some(Environment::Paper));
+        sqlx::query(
+            "UPDATE desk.mandate_version
+                SET policy = jsonb_set(policy, '{overnight_exposure}', 'true'::jsonb)
+              WHERE mandate_id = $1",
+        )
+        .bind(t.ids.mandate.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        let (got, _) = following_versions(&worker, &cfg, &dir).await.unwrap();
+        assert_eq!(got.rank, minute);
+        assert_eq!(got.daily, ["daily-reversal@1", "relative-strength@1"]);
+    }
+
+    /// Firm review #2: a 1-minute family is ranked but not scheduled; a daily one is scheduled
+    /// (by the daily job) and not ranked; an unfollowed version is neither.
+    #[test]
+    fn the_freeze_skips_1_minute_families_and_schedules_daily_ones() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strategies");
+        let market =
+            strategy::manifest::load_manifests_for(&dir, domain::live::RunSource::Market).unwrap();
+        let by_id = |id: &str| market.iter().find(|m| m.strategy_version_id == id).unwrap();
+        assert!(research_frozen(by_id("event-continuation@6")));
+        assert!(research_frozen(by_id("range-breakout@3")));
+        assert!(!research_frozen(by_id("daily-reversal@1")));
+        let followed: BTreeSet<String> = ["event-continuation@6", "daily-reversal@1"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            schedule(&market, &followed),
+            Schedule {
+                rank: vec!["event-continuation@6".into()],
+                daily: vec!["daily-reversal@1".into()],
+            }
+        );
+        // A daily-engine version marked intraday would be frozen too.
+        let mut minute = by_id("daily-reversal@1").clone();
+        minute.horizon = "Intraday".into();
+        assert!(schedule(std::slice::from_ref(&minute), &followed)
+            .daily
+            .is_empty());
     }
 
     #[test]

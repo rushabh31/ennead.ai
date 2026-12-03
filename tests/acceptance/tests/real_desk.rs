@@ -12,6 +12,8 @@
 //! holds [`Env`] for its whole length, and the variables are removed on drop.
 #[path = "../src/live_harness.rs"]
 mod harness;
+#[path = "../src/paper_record.rs"]
+mod paper_record;
 
 use account_worker::calibrate::{self, us_eastern_offset, CalibrateArgs};
 use account_worker::discovery::{run_scan, tick, DiscoverySources, ScanReport};
@@ -896,9 +898,9 @@ async fn item1_workspace_real_on_a_demo_database_exits_0_and_changes_nothing(own
 
 /// considered: the 100 base symbols plus the four screener names outside it (AAAA, BBBB, CCCC,
 /// PNNY; AAPL is in both, counted once). passed_filter: the five with full facts (PNNY fails on price, the other
-/// base symbols have no facts). calibrated: each of the five has a calibrated pair (backfilled
-/// from the venue's bars). with_edge: a seeded walk around 100.00 has none.
-const COUNTS: (i32, i32, i32, i32) = (104, 5, 5, 0);
+/// base symbols have no facts). calibrated: none, since 1-minute research is frozen (firm review #2)
+/// and the scan no longer calibrates. with_edge: none.
+const COUNTS: (i32, i32, i32, i32) = (104, 5, 0, 0);
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn item2_first_loop_tick_scans_once_with_the_four_counts(owner: PgPool) {
@@ -1082,7 +1084,7 @@ async fn item3_no_support_is_no_edge_every_symbol_skipped_and_no_run(owner: PgPo
     stop.cancel();
     handle.await.unwrap();
     let (_, passed, calibrated, with_edge, _, _) = r.scan_row().await;
-    assert_eq!((passed, calibrated, with_edge), (5, 5, 0));
+    assert_eq!((passed, calibrated, with_edge), (5, 0, 0)); // #2 freeze: no calibration
 
     // During the session, the feed fresh: the stage is NO_EDGE.
     let at = et(day(), 10, 0);
@@ -1860,6 +1862,8 @@ async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64) {
         .await
         .unwrap();
     }
+    let gross = paper_record::gross(&w.owner, calibration, n, dec!(1893.70), 3).await;
+    paper_record::receipt(&w.owner, tenant, run).await;
     let journal = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO desk.journal_transaction (tenant_id, journal_id, account_id, environment,
@@ -1882,7 +1886,7 @@ async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64) {
     .bind(journal)
     .bind(ledger::REALIZED_PNL)
     .bind(ledger::CASH_TRADE_DATE)
-    .bind(dec!(-24.50))
+    .bind(-gross)
     .execute(&w.owner)
     .await
     .unwrap();
@@ -1956,7 +1960,7 @@ async fn item6_live_scan_universe_exits_only_admitted_run_and_relock(owner: PgPo
         .execute(&d.w.owner)
         .await
         .unwrap();
-    for n in 1..=10 {
+    for n in 1..=paper_record::TRADES {
         lay_closed_paper_trade(&d.w, calibration, n).await;
     }
     let (status, out) = d

@@ -164,16 +164,27 @@ struct Desk {
     calibration: Uuid,
     version: String,
     seq: u128,
+    lane: &'static str,
 }
 
 async fn desk(owner: PgPool) -> Desk {
+    desk_on(
+        owner,
+        "SELECT strategy_version_id FROM desk.strategy_version ORDER BY 1 LIMIT 1",
+    )
+    .await
+}
+
+/// An intraday version: an overnight one is never approved for live.
+const INTRADAY: &str = "SELECT strategy_version_id FROM desk.strategy_version s
+  WHERE NOT (COALESCE(s.manifest#>'{session_rules,hold_overnight}', 'false'::jsonb) <> 'false'::jsonb
+         OR s.manifest#>'{relative_exit,time_stop_after_entry_sessions}' IS NOT NULL)
+  ORDER BY 1 LIMIT 1";
+
+async fn desk_on(owner: PgPool, version_sql: &str) -> Desk {
     let t = seeded(&owner).await;
     let worker = role_pool(&owner, "desk_worker").await;
-    let (version,): (String,) =
-        sqlx::query_as("SELECT strategy_version_id FROM desk.strategy_version ORDER BY 1 LIMIT 1")
-            .fetch_one(&owner)
-            .await
-            .unwrap();
+    let (version,): (String,) = sqlx::query_as(version_sql).fetch_one(&owner).await.unwrap();
     let calibration = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO desk.calibration (tenant_id, calibration_id, digest, label, connection_id,
@@ -182,7 +193,7 @@ async fn desk(owner: PgPool) -> Desk {
            evaluation_to, data_digest, family_size, signals, unfilled, selection_trades,
            sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio,
            model_support, capacity_ok, lambda, reserved_capital, valid_until)
-         VALUES ($1, $2, $3, 'cal-test0001', $4, 'AAPL', $5, 'sha256:m', 'calib@2', '{}',
+         VALUES ($1, $2, $3, 'cal-test0001', $4, 'AAPL', $5, (SELECT content_digest FROM desk.strategy_version WHERE strategy_version_id = $5), 'calib@2', '{}',
            '{\"fee_per_execution\":\"0.50\"}', 42, 'iex', 1, '2026-06-01', '2026-11-28',
            '2026-06-01', '2026-07-10', '2026-07-11', '2026-11-28', 'sha256:d', 1, 90, 5, 30, 60,
            40, 12, 5, 20, 10, 2, true, true, 0.10, 2000, now() + interval '7 days')",
@@ -202,6 +213,7 @@ async fn desk(owner: PgPool) -> Desk {
         calibration,
         version,
         seq: 0,
+        lane: "standard",
     }
 }
 
@@ -228,9 +240,9 @@ impl Desk {
         sqlx::query(
             "INSERT INTO desk.workflow_run (tenant_id, run_id, display_id, account_id, environment,
                mandate_id, mandate_revision, variant, fixture, trigger, status, profile_pins,
-               idempotency_key, request_hash, created_at)
+               idempotency_key, request_hash, created_at, lane)
              VALUES ($1, $2, $3, $4, $5::desk.environment, $6, 1, 'full_team', 'earnings-session',
-               'test', $7, '[]', $8, 'h', now())",
+               'test', $7, '[]', $8, 'h', now(), $9)",
         )
         .bind(tenant)
         .bind(run)
@@ -240,6 +252,7 @@ impl Desk {
         .bind(ids.mandate.as_uuid())
         .bind(status)
         .bind(format!("k-{run}"))
+        .bind(self.lane)
         .execute(&self.owner)
         .await
         .unwrap();
@@ -666,4 +679,224 @@ async fn cs2_a_monitor_failure_alert_is_recorded_best_effort(owner: PgPool) {
     .unwrap();
     assert!(alert(d.calibration).await.unwrap());
     assert_eq!(count(d.calibration).await, 2);
+}
+
+// ---- Review #6: a paper record with statistical power before approval ----------------------
+
+/// Deterministic LCG draws, roughly N(mu, sigma) by Irwin-Hall (twelve uniforms), as Decimal.
+struct Lcg(u64);
+impl Lcg {
+    fn uniform(&mut self) -> i64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % 1_000_000) as i64
+    }
+    fn normal(&mut self, mu: Decimal, sigma: Decimal) -> Decimal {
+        let s: i64 = (0..12).map(|_| self.uniform()).sum::<i64>() - 6_000_000;
+        mu + sigma * Decimal::new(s, 6)
+    }
+}
+
+fn pairs(xs: &[Decimal]) -> Vec<(Decimal, Decimal)> {
+    xs.iter().map(|x| (*x, *x)).collect()
+}
+
+/// mean `mu`, deviation 10: alternating mu-10, mu+10.
+fn alternating(mu: Decimal, n: usize) -> Vec<Decimal> {
+    (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                mu - dec!(10)
+            } else {
+                mu + dec!(10)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn power_zero_edge_records_are_refused_at_least_90_percent_even_when_retried_after_every_trade() {
+    let mut rng = Lcg(42);
+    let (records, len) = (400, 200);
+    let mut approved = 0;
+    for _ in 0..records {
+        // x pinned at ev_net so only the above-zero test decides; net is zero-edge noise
+        let p: Vec<(Decimal, Decimal)> = (0..len)
+            .map(|_| (dec!(0), rng.normal(dec!(0), dec!(10))))
+            .collect();
+        // a person may try again after every new trade: any pass is a false approval
+        if (calibration_monitor::MIN_POWER_TRADES..=len)
+            .any(|n| calibration_monitor::paper_power(&p[..n], dec!(0)).is_ok())
+        {
+            approved += 1;
+        }
+    }
+    assert!(
+        approved * 10 <= records,
+        "{approved} of {records} zero-edge records approved"
+    );
+}
+
+#[test]
+fn power_a_clear_edge_passes_at_forty() {
+    let xs = alternating(dec!(5), 40);
+    assert_eq!(
+        calibration_monitor::paper_power(&pairs(&xs), dec!(5)),
+        Ok(())
+    );
+    let mut rng = Lcg(7);
+    let xs: Vec<Decimal> = (0..40).map(|_| rng.normal(dec!(8), dec!(10))).collect();
+    assert_eq!(
+        calibration_monitor::paper_power(&pairs(&xs), dec!(8)),
+        Ok(())
+    );
+}
+
+#[test]
+fn power_thirty_nine_trades_are_refused_with_the_count() {
+    let xs = alternating(dec!(5), 39);
+    let e = calibration_monitor::paper_power(&pairs(&xs), dec!(5)).unwrap_err();
+    assert!(e.contains("39") && e.contains("40"), "{e}");
+}
+
+#[test]
+fn power_refuses_a_mean_not_above_zero_and_names_the_numbers() {
+    let xs = alternating(dec!(1), 40);
+    let e = calibration_monitor::paper_power(&pairs(&xs), dec!(1)).unwrap_err();
+    assert!(
+        e.contains("n 40") && e.contains("mean 1.00") && e.contains("lower bound"),
+        "{e}"
+    );
+}
+
+#[test]
+fn power_counts_model_and_allocated_cost_in_the_net() {
+    // x clears the bar; after 6.00 of model cost per trade the net mean is -1.00
+    let p: Vec<(Decimal, Decimal)> = alternating(dec!(5), 40)
+        .into_iter()
+        .map(|x| (x, x - dec!(6)))
+        .collect();
+    let e = calibration_monitor::paper_power(&p, dec!(5)).unwrap_err();
+    assert!(e.contains("mean -1.00"), "{e}");
+}
+
+#[test]
+fn power_refuses_a_mean_outside_two_standard_errors_of_ev_net() {
+    // mean 25, standard error ~1.60: ev_net 5 is far outside; ev_net 23 is within
+    let xs = alternating(dec!(25), 40);
+    let e = calibration_monitor::paper_power(&pairs(&xs), dec!(5)).unwrap_err();
+    assert!(e.contains("ev_net 5") && e.contains("mean 25.00"), "{e}");
+    assert_eq!(
+        calibration_monitor::paper_power(&pairs(&xs), dec!(23)),
+        Ok(())
+    );
+}
+
+#[test]
+fn power_uses_the_oldest_trades_of_the_last_checkpoint() {
+    // 40 clear trades then 39 losses: between checkpoints the verdict is the one at 40
+    let mut xs = alternating(dec!(5), 40);
+    xs.extend(std::iter::repeat_n(dec!(-50), 39));
+    assert_eq!(
+        calibration_monitor::paper_power(&pairs(&xs), dec!(5)),
+        Ok(())
+    );
+    xs.push(dec!(-50)); // 80: the next look sees them
+    assert!(calibration_monitor::paper_power(&pairs(&xs), dec!(5)).is_err());
+}
+
+#[test]
+fn receipt_overhead_reads_model_and_allocated_cost() {
+    use serde_json::json;
+    let f = calibration_monitor::receipt_overhead;
+    assert_eq!(
+        f(&json!({"llm_total": "0.40", "other_allocated": "0.10"})),
+        Some(dec!(0.50))
+    );
+    assert_eq!(
+        f(&json!({"llm_total": "0.40", "allocation_note": "x"})),
+        Some(dec!(0.40))
+    );
+    assert_eq!(f(&json!({"net_contribution": "1.00"})), None);
+    assert_eq!(f(&json!({"llm_total": "x"})), None);
+    assert_eq!(f(&json!({"llm_total": "-0.40"})), None);
+}
+
+impl Desk {
+    async fn receipt(&self, run: Uuid, llm_total: &str) {
+        sqlx::query(
+            "INSERT INTO desk.receipt_revision (tenant_id, run_id, revision, trade_id, status,
+               body, journal_watermark, usage_watermark)
+             VALUES ($1, $2, 1, gen_random_uuid(), 'final', $3, 'w', 'w')",
+        )
+        .bind(self.t.ids.tenant.as_uuid())
+        .bind(run)
+        .bind(serde_json::json!({ "llm_total": llm_total, "receipt_kind": "trade" }))
+        .execute(&self.owner)
+        .await
+        .unwrap();
+    }
+
+    /// A closed paper trade with gross `g` (x = 2g - 1 here) and a receipt.
+    async fn paper_trade(&mut self, g: Decimal) -> Uuid {
+        let run = self
+            .run("paper", "Closed", Some((10, dec!(100))), 1, g)
+            .await;
+        self.receipt(run, "0.50").await;
+        run
+    }
+
+    async fn try_approve(&self, min: u32) -> Result<(), String> {
+        let api = role_pool(&self.owner, "desk_api").await;
+        let view = storage::calibration::get(&api, self.t.ids.tenant, self.calibration, Utc::now())
+            .await
+            .unwrap();
+        storage::calibration::approve(
+            &api,
+            self.t.ids.tenant,
+            self.t.ids.user,
+            self.calibration,
+            storage::calibration::ApproveCalibrationInput {
+                confirm: format!("{}{}", storage::calibration::APPROVE_PREFIX, view.row.label),
+                digest: view.row.digest.clone(),
+                note: None,
+            },
+            min,
+            Utc::now(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
+            storage::StorageError::Api(a) => a.message,
+            other => panic!("{other:?}"),
+        })
+    }
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn approval_needs_forty_powered_paper_trades_with_receipts(owner: PgPool) {
+    let mut d = desk_on(owner, INTRADAY).await;
+    // ev_net 12 in the fixture: gross 5 / 8 give x 9 / 15, mean 12
+    for i in 0..39 {
+        d.paper_trade(if i % 2 == 0 { dec!(5) } else { dec!(8) })
+            .await;
+    }
+    let e = d.try_approve(10).await.unwrap_err();
+    assert!(e.contains("39") && e.contains("40"), "{e}");
+    // an exploration-lane trade is never evidence
+    d.lane = "exploration";
+    d.paper_trade(dec!(8)).await;
+    d.lane = "standard";
+    let e = d.try_approve(10).await.unwrap_err();
+    assert!(e.contains("39"), "{e}");
+    // a trade without a receipt has unknown costs: refused
+    let bare = d
+        .run("paper", "Closed", Some((10, dec!(100))), 1, dec!(8))
+        .await;
+    let e = d.try_approve(10).await.unwrap_err();
+    assert!(e.contains("receipt"), "{e}");
+    d.receipt(bare, "0.50").await;
+    d.try_approve(10).await.unwrap();
 }

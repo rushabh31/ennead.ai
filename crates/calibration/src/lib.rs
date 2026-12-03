@@ -8,6 +8,7 @@ pub mod cost;
 pub mod daily;
 pub mod engine;
 pub mod fill;
+pub mod pool;
 pub mod run;
 pub mod stats;
 pub mod types;

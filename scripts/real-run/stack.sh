@@ -12,14 +12,21 @@ sec="$root/deploy/secrets"
 cmd="${1:-}"; shift || true
 case "$cmd" in
 up)
-  db="desk_it_paper_$(date +%H%M%S)"; echo "$db" >"$run/db"
+  # REAL_RUN_DB=<name> or REAL_RUN_EVIDENCE=1 reuses one durable database (scripts/real-run/evidence.py).
+  read -r db steps < <(python3 "$here/evidence.py" plan) || exit 1
+  echo "$db" >"$run/db"
   rm -f "$run/cookies.txt" "$run"/*.pid; : >"$run/worker.log"; : >"$run/research-profile.log"
   openssl rand -hex 32 >"$run/setup_token"; openssl rand -hex 32 >"$run/service_token"
   chmod 600 "$run/setup_token" "$run/service_token"
-  createdb -h localhost "$db"
+  case " $steps " in *" create "*) createdb -h localhost "$db" ;; esac
+  # --seed is a no-op once R-1042 exists (deskctl seeds once), so an interrupted first `up` heals on the next one.
   DESK_FIXTURES_DIR="$root/fixtures" DESK_STRATEGIES_DIR="$root/strategies" \
     "$deskctl" migrate --load-reference --seed --setup-token-file "$run/setup_token" \
     --database-url "postgres://localhost:5432/$db" >"$run/migrate.log" 2>&1 || { tail -30 "$run/migrate.log"; exit 1; }
+  case " $steps " in *" token "*) # a reused database: the seed stored no token, so register this run's one
+    DESK_FIXTURES_DIR="$root/fixtures" "$deskctl" register-setup-token "$run/setup_token" \
+      --database-url "postgres://localhost:5432/$db" >>"$run/migrate.log" 2>&1 || { tail -30 "$run/migrate.log"; exit 1; } ;;
+  esac
   port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
   echo "http://127.0.0.1:$port" >"$run/base_url"
   nohup env -u DESK_LIVE_TRADING DESK_DATABASE_URL="postgres://desk_api:dev@localhost:5432/$db" \

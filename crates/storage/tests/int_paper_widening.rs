@@ -13,7 +13,7 @@ use std::path::Path;
 use storage::testkit::{role_pool, seeded, SeededTenant};
 use storage::{tx, StorageError};
 
-const OVERNIGHT: [&str; 2] = ["daily-reversal@1", "relative-strength@1"];
+const OVERNIGHT: [&str; 3] = ["daily-reversal@1", "gap-drift@1", "relative-strength@1"];
 
 fn now() -> DateTime<Utc> {
     "2026-12-01T15:00:00Z".parse().unwrap()

@@ -162,7 +162,12 @@ class Nodes:
         ranking = self.api.score_run(ctx.tenant_id, ctx.run_id)
         selected = ranking.selected
         if selected is None or not selected.instrument_id or not selected.strategy_version:
-            raise Abstain("NO_ELIGIBLE_SCORE", "no eligible strategy scored above zero")
+            why = ranking.strongest_rejection
+            raise Abstain(
+                "NO_ELIGIBLE_SCORE",
+                "no eligible strategy scored above zero"
+                + (f" ({why.code})" if why and why.code else ""),
+            )
         try:
             sizing = self.api.size_preview(
                 ctx.tenant_id, ctx.run_id, selected.instrument_id, selected.strategy_version
@@ -433,6 +438,10 @@ class Nodes:
         started = self.gateway.clock()
         deadline = started + DEFAULT_DEADLINE_MS / 1000
         try:
+            if self.gateway.settings.provider != "fixture":
+                # firm review #8: a run Rust cannot score, size or gate spends no model turn;
+                # the fixture provider keeps its recorded order (replays depend on it)
+                self.tools(ctx)
             reservations = {
                 role: str(self.gateway.reserve(ctx, role, NODE_OF_ROLE[role]))
                 for role in ROLE_ORDER

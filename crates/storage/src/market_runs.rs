@@ -1176,18 +1176,6 @@ async fn start_in_tx(
         trace::append(tx, tenant, line).await?;
     }
     trace::append(tx, tenant, news).await?;
-    // The research worker is resumed for every Market run: it reads the pinned profiles and the
-    // snapshot's vendor news and appends the News analyst's commentary through /internal/v1. It
-    // never proposes, sizes, gates or abstains a Market run (the server refuses its role events
-    // for any other role), so nothing it does can change what follows.
-    sqlx::query(
-        "INSERT INTO desk.research_job (tenant_id, run_id, kind, dedupe_key)
-         VALUES ($1,$2,'run.start','start')",
-    )
-    .bind(tenant.as_uuid())
-    .bind(run_id.as_uuid())
-    .execute(&mut **tx)
-    .await?;
     if qualified {
         let started = propose(
             tx,
@@ -1211,6 +1199,22 @@ async fn start_in_tx(
             input.trigger.starts_with(REQUOTE_PREFIX),
         )
         .await?;
+        // The research worker is resumed only for a Market run still open after the proposal:
+        // it reads the pinned profiles and the snapshot's vendor news and appends the News
+        // analyst's commentary through /internal/v1. It never proposes, sizes, gates or abstains
+        // a Market run (the server refuses its role events for any other role), so nothing it
+        // does can change what follows. An abstained run is not resumed: it spends no model
+        // turn (firm review #8).
+        if !matches!(started.status.as_str(), "Abstained" | "Declined") {
+            sqlx::query(
+                "INSERT INTO desk.research_job (tenant_id, run_id, kind, dedupe_key)
+                 VALUES ($1,$2,'run.start','start')",
+            )
+            .bind(tenant.as_uuid())
+            .bind(run_id.as_uuid())
+            .execute(&mut **tx)
+            .await?;
+        }
         log_start(tx, tenant, &started, mandate.environment, now).await?;
         return Ok(started);
     }

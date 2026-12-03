@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use domain::enums::Environment;
 use domain::ids::{AccountId, RunId};
 use ledger::REALIZED_PNL;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, MathematicalOps};
 use uuid::Uuid;
 
 /// One closed Market run that used a calibration, normalised as in design 4.4.
@@ -178,6 +178,106 @@ pub fn verdict(
         ));
     }
     None
+}
+
+/// Closed paper trades a calibration needs before live approval (review #6, 2026-12-03).
+pub const MIN_POWER_TRADES: usize = 40;
+
+/// Group-sequential looks of the approval test: (trades, one-sided t critical). Alpha 0.10 is
+/// spent half per look (0.05, 0.025, ...), so a zero-edge record retried after every trade is
+/// approved at most 10% of the time; t is Student's for k-1 df, rounded up to 3 dp.
+const POWER_LOOKS: [(usize, Decimal); 8] = [
+    (40, Decimal::from_parts(1685, 0, 0, false, 3)),
+    (80, Decimal::from_parts(1991, 0, 0, false, 3)),
+    (160, Decimal::from_parts(2263, 0, 0, false, 3)),
+    (320, Decimal::from_parts(2512, 0, 0, false, 3)),
+    (640, Decimal::from_parts(2744, 0, 0, false, 3)),
+    (1280, Decimal::from_parts(2961, 0, 0, false, 3)),
+    (2560, Decimal::from_parts(3167, 0, 0, false, 3)),
+    // shortcut: past 5120 trades the record is judged on its first 5120; add looks if one gets there
+    (5120, Decimal::from_parts(3362, 0, 0, false, 3)),
+];
+
+/// Mean and standard error of the mean (sample stdev / sqrt n); None on overflow or n < 2.
+fn mean_se(xs: impl Iterator<Item = Decimal> + Clone) -> Option<(Decimal, Decimal)> {
+    let n = Decimal::from(xs.clone().count());
+    if n < Decimal::TWO {
+        return None;
+    }
+    let mut sum = Decimal::ZERO;
+    for x in xs.clone() {
+        sum = sum.checked_add(x)?;
+    }
+    let mean = sum.checked_div(n)?;
+    let mut ss = Decimal::ZERO;
+    for x in xs {
+        let d = x.checked_sub(mean)?;
+        ss = ss.checked_add(d.checked_mul(d)?)?;
+    }
+    let se = ss.checked_div(n - Decimal::ONE)?.checked_div(n)?.sqrt()?;
+    Some((mean, se))
+}
+
+fn m2(d: Decimal) -> String {
+    format!("{:.2}", d.round_dp(2))
+}
+
+/// Pure: whether a paper record, oldest first, as `(x, net)` per trade, earns live approval.
+/// `x` is the monitor's normalised trade (comparable with `ev_net`); `net` is `x` less the
+/// receipt's model and allocated cost. Judged on the oldest `k` trades of the last look `k`:
+/// the mean net must be above zero at the look's one-sided t, and the mean x within two standard
+/// errors of `ev_net`. The refusal names the failed condition and its numbers.
+pub fn paper_power(trades: &[(Decimal, Decimal)], ev_net: Decimal) -> Result<(), String> {
+    let n = trades.len();
+    let Some(&(k, t)) = POWER_LOOKS.iter().rev().find(|(k, _)| *k <= n) else {
+        return Err(format!(
+            "This calibration has {n} closed paper trades; {MIN_POWER_TRADES} are required before live approval."
+        ));
+    };
+    let window = &trades[..k];
+    let unreadable =
+        || "The paper record of this calibration cannot be tested (overflow).".to_owned();
+    let (mean, se) = mean_se(window.iter().map(|p| p.1)).ok_or_else(unreadable)?;
+    let bound = mean - t * se;
+    if bound <= Decimal::ZERO {
+        return Err(format!(
+            "The paper record does not show a mean net contribution above zero at 90% one-sided confidence: n {k}, mean {}, lower bound {} (t {t}).",
+            m2(mean),
+            m2(bound)
+        ));
+    }
+    let (mx, sx) = mean_se(window.iter().map(|p| p.0)).ok_or_else(unreadable)?;
+    let (lo, hi) = (ev_net - Decimal::TWO * sx, ev_net + Decimal::TWO * sx);
+    if mx < lo || mx > hi {
+        return Err(format!(
+            "The paper record's mean is not consistent with the calibrated ev_net {ev_net}: n {k}, mean {}, allowed {} to {} (2 standard errors).",
+            m2(mx),
+            m2(lo),
+            m2(hi)
+        ));
+    }
+    Ok(())
+}
+
+/// A receipt's model and allocated cost (`llm_total` + `other_allocated`); None when `llm_total`
+/// is missing or unreadable. Market receipts carry no `other_allocated` (allocation_note).
+pub fn receipt_overhead(receipt: &serde_json::Value) -> Option<Decimal> {
+    let money = |k: &str| {
+        receipt
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::parse::<Decimal>)
+    };
+    let llm = money("llm_total")?.ok()?;
+    let other = match money("other_allocated") {
+        None => Decimal::ZERO,
+        Some(v) => v.ok()?,
+    };
+    // a negative cost would raise the net: refuse rather than trust it
+    if llm < Decimal::ZERO || other < Decimal::ZERO {
+        return None;
+    }
+    llm.checked_add(other)
 }
 
 /// Evaluates the verdict and suspends on a trip; returns the reason code of a new suspension.

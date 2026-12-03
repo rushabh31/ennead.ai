@@ -4,6 +4,7 @@ use chrono::Duration;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 const BP: i64 = 10_000;
+const TICK: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
 fn bp(v: Decimal) -> Decimal {
     v / Decimal::from(BP)
@@ -27,8 +28,8 @@ pub fn entry_limit(close: Decimal, cost: &CostModel) -> Decimal {
 }
 
 /// The entry fill in the bar after the signal (a Market decision lives 60 s): the marketable price
-/// at the open when it is within the limit, else the limit when the bar's low traded at or below
-/// it, else no fill.
+/// at the open when it is within the limit, else the limit when the ask at the bar's low traded
+/// through it by more than a tick (`< limit - 0.01`; a touch is not a fill), else no fill.
 pub fn entry_fill(limit: Decimal, next: &market::Bar, cost: &CostModel) -> Option<Decimal> {
     let h = bp(cost.half_spread_bp);
     let s = bp(cost.slippage_bp);
@@ -36,7 +37,7 @@ pub fn entry_fill(limit: Decimal, next: &market::Bar, cost: &CostModel) -> Optio
     if at_open <= limit {
         return Some(at_open);
     }
-    (ceil_cent(next.low * (Decimal::ONE + h)) <= limit).then_some(limit)
+    (ceil_cent(next.low * (Decimal::ONE + h)) < limit - TICK).then_some(limit)
 }
 
 /// The native stop's fill in `bar`: `None` when the low never reached the stop; otherwise the lower

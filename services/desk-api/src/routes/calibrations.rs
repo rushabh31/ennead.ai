@@ -24,8 +24,9 @@ use uuid::Uuid;
 /// Approving widens what may go live: the same scope as the live-access steps.
 pub const APPROVE_SCOPE: &str = crate::routes::live_access::LIVE_SCOPE;
 
-/// Closed paper trades a calibration needs before approval when the operator sets nothing.
-pub const DEFAULT_PAPER_TRADES: u32 = 10;
+/// Closed paper trades a calibration needs before approval when the operator sets nothing (the
+/// powered minimum of review #6; storage refuses fewer whatever is passed).
+pub const DEFAULT_PAPER_TRADES: u32 = storage::calibration_monitor::MIN_POWER_TRADES as u32;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -41,8 +42,8 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-/// `DESK_CALIBRATION_PAPER_TRADES` (default 10, floor 10). Anything unreadable or below 10 is the
-/// default: the requirement can be raised by the operator but never lowered under 10.
+/// `DESK_CALIBRATION_PAPER_TRADES` (default 40, floor 40). Anything unreadable or below 40 is the
+/// default: the requirement can be raised by the operator but never lowered under 40.
 pub fn paper_trades_required_from(value: Option<&str>) -> u32 {
     match value.map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) => v
@@ -328,17 +329,17 @@ mod platform_calibration_tests {
     use uuid::Uuid;
 
     #[test]
-    fn platform_paper_trades_required_defaults_and_never_drops_below_ten() {
-        assert_eq!(paper_trades_required_from(None), 10);
-        assert_eq!(paper_trades_required_from(Some("")), 10);
-        assert_eq!(paper_trades_required_from(Some("25")), 25);
-        assert_eq!(paper_trades_required_from(Some("10")), 10);
-        assert_eq!(paper_trades_required_from(Some("11")), 11);
-        assert_eq!(paper_trades_required_from(Some("9")), 10);
-        assert_eq!(paper_trades_required_from(Some("1")), 10);
-        assert_eq!(paper_trades_required_from(Some("0")), 10);
-        assert_eq!(paper_trades_required_from(Some("-3")), 10);
-        assert_eq!(paper_trades_required_from(Some("many")), 10);
+    fn platform_paper_trades_required_defaults_and_never_drops_below_forty() {
+        assert_eq!(paper_trades_required_from(None), 40);
+        assert_eq!(paper_trades_required_from(Some("")), 40);
+        assert_eq!(paper_trades_required_from(Some("55")), 55);
+        assert_eq!(paper_trades_required_from(Some("40")), 40);
+        assert_eq!(paper_trades_required_from(Some("41")), 41);
+        assert_eq!(paper_trades_required_from(Some("39")), 40);
+        assert_eq!(paper_trades_required_from(Some("10")), 40);
+        assert_eq!(paper_trades_required_from(Some("0")), 40);
+        assert_eq!(paper_trades_required_from(Some("-3")), 40);
+        assert_eq!(paper_trades_required_from(Some("many")), 40);
     }
 
     #[test]

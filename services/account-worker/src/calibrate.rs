@@ -14,13 +14,13 @@
 //! never relaxes a live condition.
 use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue, DataFeed};
 use brokers::alpaca_quotes::QuoteHistory;
-use calibration::cost::{SampleSource, SpreadSample};
+use calibration::cost::{MeasuredSlippage, SampleSource, SpreadSample};
 use calibration::{CalibrationBody, CostModel, MethodParams, NewsStamp, PairData, SessionBars};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
-use domain::enums::GatewayKind;
-use domain::ids::{ConnectionId, TenantId};
+use domain::enums::{Environment, GatewayKind};
+use domain::ids::{AccountId, ConnectionId, TenantId};
 use market::TradingSession;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -369,12 +369,61 @@ async fn backfill_bars(
     Ok(stored)
 }
 
-/// The job. `data` is `None` only when `args.backfill` is false.
+/// The cost model of a pair raised by `fills`' measured slippage (firm review #4): the latest
+/// [`MEASURED_FILLS`] venue fills per order type of that account and environment; `None` (no
+/// account known) leaves `cost` as it is. The mean is rounded up to 0.01 bp, so the value stored,
+/// and digested, with the calibration is the one the replay used, and rounding only raises.
+pub async fn measured_slippage(
+    pool: &PgPool,
+    tenant: TenantId,
+    fills: Option<(AccountId, Environment)>,
+) -> anyhow::Result<impl Fn(CostModel) -> CostModel> {
+    let mut m = [None; 3];
+    if let Some((account, env)) = fills {
+        let mut t = tx::scoped_read(pool, tenant).await?;
+        for (slot, order_type) in m.iter_mut().zip(["limit", "market", "stop"]) {
+            *slot = storage::fill_quality::measured_slippage(
+                &mut t,
+                account,
+                env,
+                order_type,
+                MEASURED_FILLS,
+            )
+            .await?
+            .map(|s| MeasuredSlippage {
+                mean_bp: s
+                    .mean_bp
+                    .round_dp_with_strategy(2, RoundingStrategy::ToPositiveInfinity),
+                ..s
+            });
+        }
+        t.commit().await?;
+    }
+    Ok(move |cost| calibration::cost::with_measured_slippage(cost, m[0], m[1], m[2]))
+}
+
+/// How many of the latest venue fills per order type the measured slippage reads.
+pub const MEASURED_FILLS: u32 = calibration::cost::MIN_MEASURED_FILLS;
+
+/// The job. `data` is `None` only when `args.backfill` is false. No measured slippage: see
+/// [`run_measured`].
 pub async fn run(
     pool: &PgPool,
     data: Option<Arc<AlpacaDataClient>>,
     strategies_dir: &Path,
     args: CalibrateArgs,
+) -> anyhow::Result<CalibrateReport> {
+    run_measured(pool, data, strategies_dir, args, None).await
+}
+
+/// [`run`] with the cost model raised by the measured slippage of `fills`
+/// ([`measured_slippage`]): the account and environment of the connection.
+pub async fn run_measured(
+    pool: &PgPool,
+    data: Option<Arc<AlpacaDataClient>>,
+    strategies_dir: &Path,
+    args: CalibrateArgs,
+    fills: Option<(AccountId, Environment)>,
 ) -> anyhow::Result<CalibrateReport> {
     validate(&args)?;
     let now = Utc::now();
@@ -400,12 +449,11 @@ pub async fn run(
         }
         picked
     };
-    // Daily-bar versions belong to `calibrate_daily`; replayed on minute bars they are noise.
+    // Only intraday versions replay on minute bars: daily ones belong to `calibrate_daily`, the
+    // pooled daily `gap-drift@1` to its own job; replayed on minute bars they are noise.
     let manifests: Vec<_> = manifests
         .into_iter()
-        .filter(|m| {
-            !crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str())
-        })
+        .filter(|m| m.horizon == "Intraday")
         .collect();
     if manifests.is_empty() {
         anyhow::bail!("no Market strategy version to calibrate");
@@ -552,6 +600,7 @@ pub async fn run(
             stored,
         });
     }
+    let measured = measured_slippage(pool, args.tenant, fills).await?;
     let mut pairs = Vec::new();
     for sd in &per_symbol {
         for m in &manifests {
@@ -559,14 +608,14 @@ pub async fn run(
                 symbol: &sd.symbol,
                 manifest: m,
                 sessions: &sd.sessions,
-                cost: measured_cost(
+                cost: measured(measured_cost(
                     &sd.history,
                     &sd.stored,
                     &sessions,
                     &feed,
                     sd.median_close,
                     m.cost_assumptions.fee_per_execution,
-                ),
+                )),
                 feed: &feed,
                 universe_size,
                 news: &sd.news,
@@ -668,6 +717,8 @@ async fn stored_sessions(
 pub struct Context {
     pub pool: PgPool,
     pub tenant: TenantId,
+    /// The bound account and its environment: whose measured slippage feeds the cost model.
+    pub fills: (AccountId, Environment),
     pub connection: ConnectionId,
     pub data: Option<Arc<AlpacaDataClient>>,
     pub strategies_dir: PathBuf,
@@ -741,6 +792,7 @@ pub async fn context(
     Ok(Context {
         pool,
         tenant,
+        fills: (account, env),
         connection,
         data,
         strategies_dir: cfg.strategies_dir.clone(),

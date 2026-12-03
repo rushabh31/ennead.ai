@@ -19,6 +19,8 @@
 //! service; nothing here contacts it.
 #[path = "../src/live_harness.rs"]
 mod harness;
+#[path = "../src/paper_record.rs"]
+mod paper_record;
 
 use account_worker::calibrate::{self, CalibrateArgs};
 use account_worker::ingest::IngestConfig;
@@ -181,7 +183,7 @@ async fn status_of(w: &World, id: uuid::Uuid) -> cal::CalibrationStatus {
 
 /// Ten closed paper trades of the calibration (constructed rows: this file proves the SCAN; the
 /// worker-driven record is `auto_paper_record.rs`).
-async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64, gross: Decimal) {
+async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64) {
     let (tenant, account) = (w.tenant().as_uuid(), w.account().as_uuid());
     let run = uuid::Uuid::new_v4();
     sqlx::query(
@@ -259,6 +261,8 @@ async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64, gros
         .await
         .unwrap();
     }
+    let gross = paper_record::gross(&w.owner, calibration, n, dec!(1893.70), 3).await;
+    paper_record::receipt(&w.owner, tenant, run).await;
     let journal = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO desk.journal_transaction (tenant_id, journal_id, account_id, environment,
@@ -370,8 +374,8 @@ async fn desk(owner: PgPool, approved: bool) -> Desk {
         .unwrap();
 
     if approved {
-        for n in 1..=10 {
-            lay_closed_paper_trade(&d.w, calibration, n, dec!(24.50)).await;
+        for n in 1..=paper_record::TRADES {
+            lay_closed_paper_trade(&d.w, calibration, n).await;
         }
         let (status, out) = d
             .http(

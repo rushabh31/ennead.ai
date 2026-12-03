@@ -1111,11 +1111,17 @@ pub async fn approve_idem(
                 _ => Some("no_statistics"),
             };
             let have = trades.len() as u64;
-            if have < u64::from(min_paper_trades) {
+            // Review #6: any nonzero requirement is at least the powered minimum; 0 (no record
+            // required) is unchanged and never reachable from the API, whose floor is 40.
+            let required = match min_paper_trades {
+                0 => 0,
+                m => m.max(crate::calibration_monitor::MIN_POWER_TRADES as u32),
+            };
+            if have < u64::from(required) {
                 return Err(conflict(
                     REASON_PAPER_RECORD,
                     format!(
-                        "This calibration has {have} closed paper trades; {min_paper_trades} are required before live approval."
+                        "This calibration has {have} closed paper trades; {required} are required before live approval."
                     ),
                 ));
             }
@@ -1124,6 +1130,43 @@ pub async fn approve_idem(
                     REASON_PAPER_RECORD,
                     format!("The paper record of this calibration fails the monitor ({code})."),
                 ));
+            }
+            if required > 0 {
+                let mut record = Vec::with_capacity(trades.len());
+                for t in &trades {
+                    // the final receipt only: a draft revision may not carry all model cost yet
+                    let receipt: Option<serde_json::Value> = sqlx::query_scalar(
+                        "SELECT body FROM desk.receipt_revision
+                          WHERE tenant_id = desk.current_tenant() AND run_id = $1
+                            AND status = 'final'
+                          ORDER BY revision DESC LIMIT 1",
+                    )
+                    .bind(t.run_id.as_uuid())
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                    let Some(cost) = receipt
+                        .as_ref()
+                        .and_then(crate::calibration_monitor::receipt_overhead)
+                    else {
+                        return Err(conflict(
+                            REASON_PAPER_RECORD,
+                            format!(
+                                "Paper run {} has no readable receipt, so its model and allocated cost is unknown.",
+                                t.run_id
+                            ),
+                        ));
+                    };
+                    // model cost is per run, not per notional: deliberately not rescaled
+                    record.push((t.x, t.x - cost));
+                }
+                let ev_net = r.ev_net.ok_or_else(|| {
+                    conflict(
+                        REASON_PAPER_RECORD,
+                        "This calibration has no ev_net to test its paper record against.",
+                    )
+                })?;
+                crate::calibration_monitor::paper_power(&record, ev_net)
+                    .map_err(|m| conflict(REASON_PAPER_RECORD, m))?;
             }
             let since = now - chrono::Duration::days(SUSPENSION_COOLDOWN_DAYS);
             if crate::calibration_monitor::lineage_suspended_since(

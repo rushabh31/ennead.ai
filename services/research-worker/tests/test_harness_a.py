@@ -91,3 +91,39 @@ def test_teardown_stops_when_flat_and_keep_never_stops(fr, monkeypatch):
     assert code == 0 and calls == [[fr.STACK, "stop"]]
     code, calls = _teardown(fr, monkeypatch, [], keep=True)
     assert calls == []
+
+
+# --- durable evidence database (scripts/real-run/evidence.py) ---
+@pytest.fixture
+def ev():
+    path = PATH.parent / "evidence.py"
+    spec = importlib.util.spec_from_file_location("evidence_under_test", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_db_name_throwaway_by_default(ev):
+    assert ev.db_name({}, "093015") == ("desk_it_paper_093015", False)
+    assert ev.db_name({"REAL_RUN_EVIDENCE": "0"}, "093015") == ("desk_it_paper_093015", False)
+
+
+def test_db_name_durable_when_asked(ev):
+    assert ev.db_name({"REAL_RUN_EVIDENCE": "1"}, "x") == ("desk_paper_evidence", True)
+    assert ev.db_name({"REAL_RUN_DB": "desk_mine"}, "x") == ("desk_mine", True)
+    assert ev.db_name({"REAL_RUN_DB": "desk_mine", "REAL_RUN_EVIDENCE": "1"}, "x") == ("desk_mine", True)
+
+
+@pytest.mark.parametrize("bad", ["Desk", "desk-x", "x;drop", "a" * 64, "1desk", "desk_dev", "postgres"])
+def test_db_name_refuses_unsafe_names(ev, bad):
+    with pytest.raises(ValueError):
+        ev.db_name({"REAL_RUN_DB": bad}, "x")
+
+
+def test_db_steps_create_or_reuse_and_always_migrate(ev):
+    assert ev.db_steps(durable=False, exists=False) == ["create", "migrate"]
+    assert ev.db_steps(durable=True, exists=False) == ["create", "migrate"]
+    assert ev.db_steps(durable=True, exists=True) == ["migrate", "token"]  # deskctl's --seed is a no-op there
+    with pytest.raises(ValueError):  # a throwaway name that exists is never reused
+        ev.db_steps(durable=False, exists=True)

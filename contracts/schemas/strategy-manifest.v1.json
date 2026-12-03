@@ -13,7 +13,7 @@
     "name": { "type": "string", "description": "Prototype display name: 'Event continuation' | 'Range breakout' | 'Trend following'." },
     "semver": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
-    "implementation": { "type": "string", "enum": ["event_continuation", "range_breakout", "trend_following", "ema_crossover", "opening_range_breakout", "macd_adx_trend", "rsi_bollinger_reversion", "vwap_reversion", "zscore_reversion", "squeeze_breakout", "intraday_momentum", "news_reaction", "daily_reversal", "relative_strength"] },
+    "implementation": { "type": "string", "enum": ["event_continuation", "range_breakout", "trend_following", "ema_crossover", "opening_range_breakout", "macd_adx_trend", "rsi_bollinger_reversion", "vwap_reversion", "zscore_reversion", "squeeze_breakout", "intraday_momentum", "news_reaction", "daily_reversal", "relative_strength", "gap_drift"] },
     "source_commit": { "type": "string" },
     "build_toolchain": { "type": "string" },
     "feature_dependencies": { "type": "array", "items": { "type": "string" } },

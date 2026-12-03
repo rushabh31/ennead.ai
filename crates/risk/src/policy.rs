@@ -32,6 +32,9 @@ pub struct PolicyContext {
     pub orders_today: u32,
     /// Open plus pending notional of the mandate before this entry.
     pub gross_exposure: Decimal,
+    /// Open plus pending notional of every mandate of the account before this entry (#10: the
+    /// account's gross stays within the mandate's capital).
+    pub account_exposure: Decimal,
     /// The part of `gross_exposure` in the proposed instrument's issuer.
     pub issuer_exposure: Decimal,
     /// The exit policy can keep the position past the session close.
@@ -118,18 +121,21 @@ pub fn evaluate_policy(c: &PolicyContext) -> Option<(GateCode, String)> {
         .map(|(_, code)| (code, code.message(None, None)))
 }
 
-/// Gross notional, issuer share of capital and leverage after the entry. Overflow refuses.
+/// Gross notional, issuer share of capital, leverage and the account's gross against capital
+/// after the entry. Overflow refuses.
 fn over_exposure(c: &PolicyContext) -> bool {
     let p = &c.policy;
     let within = || -> Option<bool> {
         let notional = c.limit_price.checked_mul(Decimal::from(c.quantity))?;
         let gross = c.gross_exposure.checked_add(notional)?;
         let issuer = c.issuer_exposure.checked_add(notional)?;
+        let account = c.account_exposure.checked_add(notional)?;
         Some(
             gross <= p.max_gross_exposure
                 && issuer.checked_mul(Decimal::ONE_HUNDRED)?
                     <= p.max_issuer_concentration_pct.checked_mul(c.capital)?
-                && gross <= p.leverage_cap.checked_mul(c.capital)?,
+                && gross <= p.leverage_cap.checked_mul(c.capital)?
+                && account <= c.capital,
         )
     };
     !within().unwrap_or(false)

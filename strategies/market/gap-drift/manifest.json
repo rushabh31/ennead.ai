@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000ef",
+  "strategy_version_id": "gap-drift@1",
+  "name": "Gap drift",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "gap_drift",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Swing",
+  "parameters": {
+    "lookback_sessions": {
+      "value": "20",
+      "min": "10",
+      "max": "60",
+      "unit": "sessions"
+    },
+    "min_gap_strength": {
+      "value": "1",
+      "min": "0.5",
+      "max": "5",
+      "unit": "atr"
+    },
+    "min_relative_volume": {
+      "value": "2",
+      "min": "1",
+      "max": "10",
+      "unit": "ratio"
+    },
+    "max_hold_sessions": {
+      "value": "5",
+      "min": "1",
+      "max": "10",
+      "unit": "sessions"
+    },
+    "stop_atr_period": {
+      "value": "14",
+      "min": "2",
+      "max": "100",
+      "unit": "sessions"
+    },
+    "stop_atr_mult": {
+      "value": "2",
+      "min": "1.5",
+      "max": "10",
+      "unit": "atr"
+    }
+  },
+  "warmup_bars": 21,
+  "session_rules": {
+    "regular_session_only": true,
+    "hold_overnight": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "46.03",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "100.06",
+      "quantity": 40
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "49.28"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 389
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-800.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "10000.00",
+      "fraction_of_filled": "1"
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_offset_bp": "-150.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 0,
+    "time_stop_after_entry_sessions": 5
+  },
+  "notes": "Unvalidated research version, calibration only (finding-edge design 5.3, decision D-P, approved for paper only on 2026-12-03): not backtested, not paper tested, no calibration artifact, never live until a person approves the version and its pooled calibration. Daily form of gap-drift@1: calibrated pooled over a fixed, recorded symbol group (calibration::pool, method calib-pd@1), never per symbol; on one-minute bars (a Market run) the signal holds with not_daily_bars. Entry, long only, at the next open after a signal day: the day opened above the prior close by at least min_gap_strength (1) x the 20-session ATR of the prior days (gap_strength, from the bars; no consensus data, not a stand-in for event_surprise), closed at or above its open (the gap held), and traded at least min_relative_volume (2) x its 20-session average volume. The design's overnight news input is not used: the daily engine replays no news. Exits: the initial stop is volatility based (firm review #9): stop_atr_mult (2) x ATR(stop_atr_period 14, Wilder) of the daily bars up to the signal day, as bp from the entry fill; relative_exit.protective_stop.offset_bp -800.00 is the widest stop allowed, and a signal whose ATR stop would be wider does not enter. A path that cannot compute the ATR stop from the bars (the atr_stop_bp feature) abstains. Time stop at the next open after the close of the 5th session counted from the entry day (max_hold_sessions = relative_exit.time_stop_after_entry_sessions). The scale-out sits at +10000.00 bp and the trailing exit waits for it, so neither acts. exit_policy holds reference geometry at an average entry of 50.03 only (stop 46.03 = the -800.00 bp cap, trailing 49.28, scale-out 100.06). Daily bars from Alpaca; daily history depth on the plan is unverified and was never exercised against the real service. Never run against real Alpaca. Leveraged and inverse funds must not be in the group.",
+  "content_digest": "sha256:cb5915ee0f7e56fea3e9b0d7d95ac0bf8afb1972b3682354f57ba88e9cf8329f",
+  "signature": "unsigned-local"
+}

@@ -6,6 +6,7 @@
 pub mod daily_reversal;
 pub mod ensemble;
 pub mod exits;
+pub mod gap_drift;
 pub mod intraday_momentum;
 pub mod news_reaction;
 pub mod regime;

@@ -69,6 +69,20 @@ fn whole_shares(amount: Decimal, per_share: Decimal) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
+/// #10, graded drawdown throttle: from half the drawdown limit on, sizing uses half the planned
+/// loss. Like the drawdown latch, no drawdown is never a breach. Never more than `planned_loss`.
+pub fn throttled_planned_loss(planned_loss: Decimal, drawdown: Decimal, limit: Decimal) -> Decimal {
+    let deep = drawdown > Decimal::ZERO
+        && drawdown
+            .checked_mul(Decimal::TWO)
+            .is_none_or(|twice| twice >= limit);
+    if deep {
+        planned_loss / Decimal::TWO
+    } else {
+        planned_loss
+    }
+}
+
 /// numeric.json#sizing
 pub fn size_long(i: &SizingInput) -> Result<SizingResult, RiskError> {
     size_long_capped(i, None)

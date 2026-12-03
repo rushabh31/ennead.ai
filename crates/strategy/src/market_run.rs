@@ -125,6 +125,11 @@ pub fn market_signal(
             return Err(MarketSignalAbstain::FeatureUnavailable(dependency.clone()));
         }
     }
+    // Firm review #9: a volatility stop is entered only by a path that computed it from the bars.
+    let atr = crate::manifest::ATR_STOP_FEATURE;
+    if manifest.atr_stop().is_some() && !features.values.iter().any(|v| v.name == atr) {
+        return Err(MarketSignalAbstain::FeatureUnavailable(atr.into()));
+    }
     use crate::signals::{regime, reversion, trend, SignalSide};
     let unsupported =
         || MarketSignalAbstain::UnsupportedImplementation(manifest.implementation.clone());
@@ -228,6 +233,7 @@ pub fn market_signal(
         "news_reaction" => crate::signals::news_reaction::signal(manifest, bars, features)?,
         "daily_reversal" => crate::signals::daily_reversal::signal(manifest, bars, features)?,
         "relative_strength" => crate::signals::relative_strength::signal(manifest, bars, features)?,
+        "gap_drift" => crate::signals::gap_drift::signal(manifest, bars, features)?,
         _ => return Err(unsupported()),
     };
     if signal.side == SignalSide::EnterLong {

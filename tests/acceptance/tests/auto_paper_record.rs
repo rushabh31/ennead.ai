@@ -600,7 +600,7 @@ async fn stop_out_in_profit(w: &World, v: &Venue, run: &str, qty: i64) {
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn ten_worker_driven_paper_round_trips_open_approval(owner: PgPool) {
+async fn ten_worker_driven_paper_round_trips_count_toward_approval(owner: PgPool) {
     let w = paper_desk(owner).await;
     let c = w.seed.ids.connections[1];
     live_session(&w, c).await;
@@ -641,7 +641,7 @@ async fn ten_worker_driven_paper_round_trips_open_approval(owner: PgPool) {
                 out["paper_trades"].as_i64(),
                 out["paper_trades_required"].as_i64()
             ),
-            (Some(n), Some(10)),
+            (Some(n), Some(40)),
             "after trade {n}: {out}"
         );
         assert_eq!(
@@ -755,12 +755,13 @@ async fn ten_worker_driven_paper_round_trips_open_approval(owner: PgPool) {
     assert_eq!(record.len(), 10, "{record:?}");
     assert!(record.iter().all(|r| r.x > Decimal::ZERO), "{record:?}");
 
-    // The tenth trade opens the approval.
+    // Firm review #6: ten worker trades count, but approval needs 40 with a powered record
+    // (opening it is proved in calibration.rs on 40 laid trades).
     let (status, out) = http(&router, &token, &approve_path, body.clone(), "auto-rec-ten").await;
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(out["status"], "approved", "{out}");
-    assert_eq!(out["paper_trades"], 10, "{out}");
-    assert_eq!(status_of(&w, id).await, cal::CalibrationStatus::Approved);
+    assert_eq!(status, 409, "{out}");
+    assert_eq!(out["current"]["reason"], "paper_record", "{out}");
+    assert!(out.to_string().contains("10 closed paper trades; 40 are required"), "{out}");
+    assert_eq!(status_of(&w, id).await, cal::CalibrationStatus::Draft);
 
     nothing_open(&v.venue, "ten paper round trips").await;
     v.stop().await;

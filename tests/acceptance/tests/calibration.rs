@@ -12,6 +12,8 @@
 //! in `market_proofs.rs`) and the synthetic history ends a few days before today.
 #[path = "../../../crates/storage/tests/b1/support.rs"]
 mod support;
+#[path = "../src/paper_record.rs"]
+mod paper_record;
 
 use account_worker::calibrate::{self, CalibrateArgs};
 use account_worker::market_scan::{self, ScanMode, StoragePort};
@@ -1142,7 +1144,7 @@ async fn an_expired_calibration_abstains(owner: PgPool) {
 /// booking writes (as the monitor's own tests do). `gross` is the realized P&L before fees of a
 /// 10-share trade entered at 189.37. These ten are constructed rows, not worker output: only the
 /// run of `paper_edge_history_to_booked_fills` went through the worker and the stub.
-async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64, gross: Decimal) {
+async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64) {
     let (tenant, account) = (w.tenant().as_uuid(), w.account().as_uuid());
     let run = uuid::Uuid::new_v4();
     sqlx::query(
@@ -1220,6 +1222,8 @@ async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64, gros
         .await
         .unwrap();
     }
+    let gross = paper_record::gross(&w.owner, calibration, n, dec!(1893.70), 3).await;
+    paper_record::receipt(&w.owner, tenant, run).await;
     let journal = uuid::Uuid::new_v4();
     sqlx::query(
         "INSERT INTO desk.journal_transaction (tenant_id, journal_id, account_id, environment,
@@ -1250,7 +1254,7 @@ async fn lay_closed_paper_trade(w: &World, calibration: uuid::Uuid, n: i64, gros
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn approval_needs_ten_closed_paper_trades_and_stays_with_its_tenant(owner: PgPool) {
+async fn approval_needs_forty_closed_paper_trades_and_stays_with_its_tenant(owner: PgPool) {
     let d = Desk::new(owner, History::Edge, 3, 28).await;
     let (id, digest, label) = stored_calibration(&d.w).await;
     let api = role_pool(&d.w.owner, "desk_api").await;
@@ -1268,11 +1272,11 @@ async fn approval_needs_ten_closed_paper_trades_and_stays_with_its_tenant(owner:
         async move { http_method(&router, "GET", &token, &path, Value::Null, key).await }
     };
 
-    // No paper trade, then nine: 409 with the named reason.
-    for (have, key) in [(0, "cal-ten-0000"), (9, "cal-ten-0009")] {
+    // No paper trade, then 39: 409 with the named reason (firm review #6: 40 are required).
+    for (have, key) in [(0, "cal-ten-0000"), (39, "cal-ten-0039")] {
         while d.w.count("SELECT count(*) FROM desk.calibration_use").await < have {
             let n = d.w.count("SELECT count(*) FROM desk.calibration_use").await;
-            lay_closed_paper_trade(&d.w, id, n + 1, dec!(24.50)).await;
+            lay_closed_paper_trade(&d.w, id, n + 1).await;
         }
         let (status, out) = get("cal-ten-get").await;
         assert_eq!(status, 200, "{out}");
@@ -1281,7 +1285,7 @@ async fn approval_needs_ten_closed_paper_trades_and_stays_with_its_tenant(owner:
                 out["paper_trades"].as_i64(),
                 out["paper_trades_required"].as_i64()
             ),
-            (Some(have), Some(10)),
+            (Some(have), Some(40)),
             "{out}"
         );
         let (status, out) = http(&router, &token, &approve_path, body.clone(), key).await;
@@ -1289,8 +1293,8 @@ async fn approval_needs_ten_closed_paper_trades_and_stays_with_its_tenant(owner:
         assert_eq!(out["current"]["reason"], "paper_record", "{out}");
         assert_eq!(status_of(&d.w, id).await, cal::CalibrationStatus::Draft);
     }
-    // The tenth closed trade: accepted, and the status is approved.
-    lay_closed_paper_trade(&d.w, id, 10, dec!(24.50)).await;
+    // The fortieth closed trade: accepted, and the status is approved.
+    lay_closed_paper_trade(&d.w, id, 40).await;
     // A wrong digest is still refused.
     let (status, out) = http(
         &router,
@@ -1305,7 +1309,7 @@ async fn approval_needs_ten_closed_paper_trades_and_stays_with_its_tenant(owner:
     let (status, out) = http(&router, &token, &approve_path, body.clone(), "cal-ten-0010").await;
     assert_eq!(status, 200, "{out}");
     assert_eq!(out["status"], "approved", "{out}");
-    assert_eq!(out["paper_trades"], 10, "{out}");
+    assert_eq!(out["paper_trades"], 40, "{out}");
     assert_eq!(out["approval"]["note"], "ten trades, reviewed", "{out}");
     assert_eq!(status_of(&d.w, id).await, cal::CalibrationStatus::Approved);
     // The approval is an Activity entry.
@@ -1608,8 +1612,8 @@ async fn live_desk(owner: PgPool, missing: Missing) -> LiveDesk {
     }
     if missing != Missing::CalibrationApproval {
         // Ten closed paper trades of its own, then the person's approval.
-        for n in 1..=10 {
-            lay_closed_paper_trade(&w, calibration, n, dec!(24.50)).await;
+        for n in 1..=paper_record::TRADES {
+            lay_closed_paper_trade(&w, calibration, n).await;
         }
         let (status, out) = http(
             &router,

@@ -1986,7 +1986,9 @@ async fn supervise_tx(
                     rule.name()
                 ),
                 payload: json!({ "rule": rule.name(), "quantity": qty, "intent_id": intent,
-                                 "instrument_id": episode.instrument }),
+                                 "instrument_id": episode.instrument,
+                                 // #4: the price the exit was modelled at (`fill_quality`).
+                                 "trigger_usd": at.to_string() }),
                 display,
             },
         )

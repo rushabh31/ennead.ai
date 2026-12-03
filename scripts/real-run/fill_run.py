@@ -3,6 +3,8 @@
 Usage (market must be open; skip the first minutes after 09:30 ET):
     scripts/real-run/fill_run.py [stream|instant] [minutes]
     scripts/real-run/fill_run.py dry        (market closed: submit, see the order accepted at Alpaca, cancel)
+REAL_RUN_EVIDENCE=1 (or REAL_RUN_DB=<name>) runs on the durable evidence database instead of a throwaway one;
+stack.sh reads it from the environment. Checks on intents are scoped to this run, so earlier runs there never fail it.
 Paper only. DESK_LIVE_TRADING is never set. Alpaca live has never been exercised against the real service.
 """
 import json, os, subprocess, sys, time, traceback
@@ -116,12 +118,6 @@ def main():
     import desk  # noqa: E402  (reads base_url written by `up`)
 
     print("setup", desk.sign_in())
-    if KEEP:  # a second one-use setup link for a person's browser; the script used the first
-        import hashlib, secrets
-        tok = secrets.token_urlsafe(32)
-        sql(f"INSERT INTO desk.setup_token (token_sha256, tenant_id, user_id, expires_at) SELECT '{hashlib.sha256(tok.encode()).hexdigest()}', tenant_id, user_id, now() + interval '2 hours' FROM desk.setup_token LIMIT 1")
-        open(os.path.join(RUN, "ui_link"), "w").write(f"{desk.BASE}/setup?token={tok}\n")
-        print("UI link (one use) in", os.path.join(RUN, "ui_link"), flush=True)
     conns = desk.call("GET", "/v1/connections")[1]["items"]
     al = [i for i in conns if i["broker"] == "alpaca" and i["environment"] == "paper"][0]["connection_id"]
     desk.call("PUT", f"/v1/connections/{al}", {"environment": "Paper", "alias": "Paper account", "ref": "vault:broker/alpaca", "endpoint": "https://paper-api.alpaca.markets"})
@@ -199,6 +195,14 @@ def main():
     check("every earlier run terminal and alpaca flat before the crew's run", ok, why)
     if not ok:
         teardown(why)
+    # Only now (seed runs declined, start gate passed): a person approving the seed run in the UI
+    # traded beside the crew twice (runs 11 and 14).
+    if KEEP:  # a second one-use setup link for a person's browser; the script used the first
+        import hashlib, secrets
+        tok = secrets.token_urlsafe(32)
+        sql(f"INSERT INTO desk.setup_token (token_sha256, tenant_id, user_id, expires_at) SELECT '{hashlib.sha256(tok.encode()).hexdigest()}', tenant_id, user_id, now() + interval '2 hours' FROM desk.setup_token LIMIT 1")
+        open(os.path.join(RUN, "ui_link"), "w").write(f"{desk.BASE}/setup?token={tok}\n")
+        print("UI link (one use) in", os.path.join(RUN, "ui_link"), flush=True)
     s, r = desk.call("POST", f"/v1/mandates/{MANDATE}/runs", {"fixture": "earnings-session", "variant": "full_team", "pace_mode": pace})
     rid = r["run_id"]
     print("run", r.get("display_id"), "pace", pace)
@@ -244,7 +248,7 @@ def main():
                 break
         time.sleep(25)  # one reconcile pass
         check("alpaca flat after", not alpaca.get("positions") and not alpaca.get("orders", status="open"))
-        check("desk entry canceled", sql("select string_agg(kind||':'||state, ' ' order by created_at) from desk.order_intent") == "entry:canceled", sql("select string_agg(kind||':'||state, ' ' order by created_at) from desk.order_intent"))
+        check("desk entry canceled", sql(f"select string_agg(kind||':'||state, ' ' order by created_at) from desk.order_intent where run_id='{rid}'") == "entry:canceled", sql(f"select string_agg(kind||':'||state, ' ' order by created_at) from desk.order_intent where run_id='{rid}'"))
         check("nothing reserved", sql("select reserved_usd from desk.account where environment='paper'") in ("0", "0.00", "0.00000000"), sql("select reserved_usd from desk.account where environment='paper'"))
         check("no open critical break", sql("select count(*) from desk.reconciliation_break where status='open' and severity='critical'") == "0", sql("select string_agg(kind,',') from desk.reconciliation_break where status='open' and severity='critical'"))
         print("open warnings:", sql("select coalesce(string_agg(kind||' '||left(details::text,90),'; '),'none') from desk.reconciliation_break where status='open' and severity<>'critical'"))
@@ -277,7 +281,7 @@ def main():
                     print(f"  fill of {o['side']} {o['filled_qty']} booked by the desk; alpaca filled_at {o['filled_at']}, seen booked at {time.strftime('%H:%M:%S', time.gmtime())}Z")
         if view != seen:
             seen = view
-            print(f"t+{int(time.time() - t0):>4}s alpaca", view, "| desk", sql("select string_agg(kind||':'||state||':'||quantity, ' ' order by created_at) from desk.order_intent"))
+            print(f"t+{int(time.time() - t0):>4}s alpaca", view, "| desk", sql(f"select string_agg(kind||':'||state||':'||quantity, ' ' order by created_at) from desk.order_intent where run_id='{rid}'"))
         x = desk.call("GET", f"/v1/runs/{rid}")[1]
         if x.get("status") in ("Closed", "Abstained", "Declined"):
             break
@@ -306,9 +310,9 @@ def main():
     check("no sell sent while the entry was open", not sell_while_entry_open)
     if pace == "stream":
         check("a stop for every held share rested at Alpaca after the entry ended", stop_rested_full)
-    rej = sql("select count(*) from desk.order_intent where state='rejected'")
-    check("no rejected intent (wash trade or other)", rej == "0", sql("select kind||' '||coalesce(left(reject_reason,80),'') from desk.order_intent where state='rejected' limit 3"))
-    check("no dispatch attempt refused as a wash trade", sql("select count(*) from desk.dispatch_attempt where coalesce(outcome,'')||' '||coalesce(native_status,'') ilike '%wash%'") == "0")
+    rej = sql(f"select count(*) from desk.order_intent where state='rejected' and run_id='{rid}'")
+    check("no rejected intent (wash trade or other)", rej == "0", sql(f"select kind||' '||client_order_id from desk.order_intent where state='rejected' and run_id='{rid}' limit 3"))
+    check("no dispatch attempt refused as a wash trade", sql(f"select count(*) from desk.dispatch_attempt d join desk.order_intent i using (tenant_id, account_id, environment, intent_id) where i.run_id='{rid}' and coalesce(d.outcome,'')||' '||coalesce(d.native_status,'') ilike '%wash%'") == "0")
     check("each fill booked once", sql("select count(*)-count(distinct source_key) from desk.journal_transaction") == "0")
     check("postings balance", sql("select count(*) from (select journal_id from desk.posting group by journal_id,currency having sum(amount)<>0) x") == "0")
     check("no open critical break", sql("select count(*) from desk.reconciliation_break where status='open' and severity='critical'") == "0", sql("select string_agg(kind,',') from desk.reconciliation_break where status='open' and severity='critical'"))

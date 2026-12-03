@@ -451,3 +451,55 @@ async fn an_auto_entry_with_an_unsupported_stop_type_abstains(pool: PgPool) {
     assert_eq!(out.gate_message.as_deref(), Some(NATIVE));
     assert_eq!(d.count(INTENTS).await, 0);
 }
+
+/// #10: an open lot of another mandate of the same account counts against this mandate's
+/// capital (2050): 2002 proposed plus 100 held elsewhere is refused at submission.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn submit_rejects_when_the_account_gross_exceeds_capital(pool: PgPool) {
+    let d = desk(pool).await;
+    d.sql(&format!(
+        "INSERT INTO desk.lot (tenant_id, lot_id, account_id, environment, mandate_id,
+           instrument_id, open_execution_id, opened_at, quantity_initial, quantity_open,
+           unit_cost_usd)
+         VALUES ('{}', gen_random_uuid(), '{}', 'paper', gen_random_uuid(), 'OTHER', 'X-OTHER',
+           now(), 1, 1, 100)",
+        d.t.ids.tenant, d.t.ids.paper_account
+    ))
+    .await;
+    let run = d.run(d.t.ids.mandate, 2001).await;
+    let out = d.submit_as(d.proposal(run).await, None).await.unwrap();
+    assert_eq!(out.status, DecisionStatus::Rejected);
+    assert_eq!(
+        out.gate_message.as_deref(),
+        Some("Proposed exposure exceeds a portfolio limit.")
+    );
+}
+
+/// #10: from half the drawdown limit (200) on, the proposal is sized on half the planned loss
+/// (25); just below it the seeded size stands. The proposal is still admitted.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn half_the_drawdown_limit_halves_the_planned_loss_of_sizing(pool: PgPool) {
+    let d = desk(pool).await;
+    let sized = |hwm: &'static str, number: u32| {
+        let d = &d;
+        async move {
+            d.sql(&format!(
+                "INSERT INTO desk.mandate_risk_state (tenant_id, mandate_id, high_water_mark)
+                 VALUES ('{}', '{}', {hwm}) ON CONFLICT (tenant_id, mandate_id)
+                 DO UPDATE SET high_water_mark = EXCLUDED.high_water_mark",
+                d.t.ids.tenant, d.t.ids.mandate
+            ))
+            .await;
+            let run = d.run(d.t.ids.mandate, number).await;
+            let p = d.proposal(run).await;
+            (run, p)
+        }
+    };
+    let (_, below) = sized("99.99", 2001).await;
+    assert_eq!(below.quantity, 40);
+    let (_, p) = sized("100", 2002).await;
+    assert!(p.quantity < 40, "quantity {}", p.quantity);
+    assert!(p.planned_loss <= rust_decimal::Decimal::new(1250, 2), "{}", p.planned_loss);
+    let out = d.submit_as(p, None).await.unwrap();
+    assert_eq!(out.status, DecisionStatus::PendingApproval, "{:?}", out.gate_message);
+}

@@ -35,9 +35,6 @@ pub struct CalibrateDailyCmd {
     pub dry_run: bool,
 }
 
-/// About five years of calendar days.
-const DEFAULT_LOOKBACK_DAYS: u64 = 5 * 365 + 1;
-
 pub async fn run(cmd: CalibrateDailyCmd) -> anyhow::Result<()> {
     let cfg = account_worker::WorkerConfig::from_env_for(Some(cmd.gateway.as_str()))?;
     let ctx = account_worker::calibrate::context(&cfg, cmd.connection.as_deref(), !cmd.no_backfill)
@@ -65,29 +62,17 @@ async fn job(
     let to = cmd.to.unwrap_or(today - chrono::Days::new(1));
     let from = cmd
         .from
-        .unwrap_or_else(|| to - chrono::Days::new(DEFAULT_LOOKBACK_DAYS));
+        .unwrap_or_else(|| to - chrono::Days::new(daily::DEFAULT_LOOKBACK_DAYS));
     if from > to {
         anyhow::bail!("--from {from} is after --to {to}");
     }
-    let universe = daily::universe_symbols(&ctx.pool, ctx.tenant, ctx.connection).await?;
-    let symbols = daily::job_symbols(&cmd.symbols, &universe);
-    let mut stored = 0;
-    if !cmd.no_backfill {
-        let data = ctx.data.as_deref().ok_or_else(|| {
+    let data = if cmd.no_backfill {
+        None
+    } else {
+        Some(ctx.data.as_deref().ok_or_else(|| {
             anyhow::anyhow!("backfill needs a data client (or pass --no-backfill)")
-        })?;
-        stored = daily::backfill(
-            &ctx.pool,
-            data,
-            ctx.tenant,
-            ctx.connection,
-            &symbols,
-            from,
-            to,
-        )
-        .await?;
-    }
-    let days = daily::load(&ctx.pool, ctx.tenant, ctx.connection, &symbols, from, to).await?;
+        })?)
+    };
     eprintln!(
         "warning: survivorship: the symbols are today's list; delisted symbols are absent and the \
          calibration cannot correct for it"
@@ -99,8 +84,16 @@ async fn job(
         seed: cmd.seed,
         valid_days: cmd.valid_days,
         dry_run: cmd.dry_run,
+        fills: Some(ctx.fills),
     };
-    let mut report = daily::run(&ctx.pool, &ctx.strategies_dir, args, &days).await?;
-    report.bars_stored = stored;
-    Ok(report)
+    daily::job(
+        &ctx.pool,
+        data,
+        &ctx.strategies_dir,
+        args,
+        &cmd.symbols,
+        from,
+        to,
+    )
+    .await
 }

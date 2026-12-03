@@ -210,6 +210,59 @@ pub fn check_relative_final_target(rel: &RelativeExitPolicy) -> Result<(), Final
     Ok(())
 }
 
+/// Volatility stop (firm review #9): the initial stop of a new Market version sits
+/// `stop_atr_mult` x ATR(`stop_atr_period`, Wilder) below the entry, measured on the bars the
+/// signal saw. Held in `parameters` because `relative_exit` mirrors `execution::RelativeExitPolicy`
+/// (unknown fields refused); `relative_exit.protective_stop.offset_bp` stays the widest stop allowed
+/// (the cap the hurdle's stop floor is computed from).
+pub const STOP_ATR_PERIOD: &str = "stop_atr_period";
+pub const STOP_ATR_MULT: &str = "stop_atr_mult";
+/// k: the finding-edge design names no multiple, so the brief's 1.5 x ATR is the minimum.
+pub const MIN_STOP_ATR_MULT: Decimal = Decimal::from_parts(15, 0, 0, false, 1);
+/// The feature a path that computed the ATR stop hands to `market_signal` (negative bp from the
+/// entry, [`atr_stop_offset_bp`]). A path that cannot compute it makes the version abstain.
+pub const ATR_STOP_FEATURE: &str = "atr_stop_bp";
+
+/// Market versions that existed before #9 (2026-12-03): they keep their fixed-bp stop and load
+/// unchanged. Every other Market version needs a volatility stop. Never add an id here.
+pub const FIXED_STOP_GRANDFATHERED: [&str; 15] = [
+    "daily-reversal@1",
+    "ema-crossover@1",
+    "event-continuation@4",
+    "event-continuation@6",
+    "intraday-momentum@1",
+    "macd-adx-trend@1",
+    "news-reaction@1",
+    "opening-range-breakout@1",
+    "range-breakout@3",
+    "relative-strength@1",
+    "rsi-bollinger-reversion@1",
+    "squeeze-breakout@1",
+    "trend-following@5",
+    "vwap-reversion@1",
+    "zscore-reversion@1",
+];
+
+/// The stop offset in bp (negative, two decimals, rounded away from zero so it is never tighter
+/// than k x ATR) for an entry after the last of `bars`: `-k * ATR(period) / last close * 10000`.
+/// Pure: only the bars passed in. `None` without a volatility stop, without enough bars, or when
+/// the distance is beyond the `relative_exit` cap (then the version does not enter).
+pub fn atr_stop_offset_bp(manifest: &StrategyManifest, bars: &[market::Bar]) -> Option<Decimal> {
+    let (period, k) = manifest.atr_stop()?;
+    let atr = features::ta::volatility::atr(bars, period)?;
+    let close = bars.last()?.close;
+    if close <= Decimal::ZERO {
+        return None;
+    }
+    let off = -k
+        .checked_mul(atr)?
+        .checked_mul(Decimal::from(10_000))?
+        .checked_div(close)?
+        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::AwayFromZero);
+    let cap = manifest.relative_exit.as_ref()?.protective_stop.offset_bp;
+    (off < Decimal::ZERO && off >= cap).then_some(off)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyManifest {
@@ -275,6 +328,15 @@ impl StrategyManifest {
             .unwrap_or_default()
     }
 
+    /// `(stop_atr_period, stop_atr_mult)` when both parameters are present and well formed
+    /// (period a whole number in 2..=100, multiple positive).
+    pub fn atr_stop(&self) -> Option<(usize, Decimal)> {
+        let period = crate::market_run::usize_param(self, STOP_ATR_PERIOD)
+            .filter(|p| (2..=100).contains(p))?;
+        let k = self.parameters.get(STOP_ATR_MULT)?.value;
+        (k > Decimal::ZERO).then_some((period, k))
+    }
+
     fn check(&self) -> Result<(), StrategyError> {
         let invalid = |why: &str| {
             Err(StrategyError::Invalid(format!(
@@ -287,6 +349,20 @@ impl StrategyManifest {
         }
         if self.runs_on(RunSource::Market) && self.relative_exit.is_none() {
             return invalid("a market version needs relative_exit (absolute fixture prices)");
+        }
+        if self.runs_on(RunSource::Market)
+            && !FIXED_STOP_GRANDFATHERED.contains(&self.strategy_version_id.as_str())
+        {
+            if self.atr_stop().is_none() {
+                return invalid("a new market version needs a volatility stop: parameters stop_atr_period (2 to 100) and stop_atr_mult");
+            }
+            if self
+                .parameters
+                .get(STOP_ATR_MULT)
+                .is_some_and(|p| p.value < MIN_STOP_ATR_MULT || p.min < MIN_STOP_ATR_MULT)
+            {
+                return invalid("stop_atr_mult (and its min) must be at least 1.5");
+            }
         }
         // The manifest's remainder is checked against the sizing ceiling, the most a proposal
         // can buy; each proposal is checked again at submit with its own quantity.
@@ -541,5 +617,107 @@ mod overnight_tests {
         let mut v = daily_reversal();
         v["session_rules"]["hold_overnight"] = "yes".into();
         assert!(serde_json::from_value::<StrategyManifest>(v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod atr_stop_tests {
+    //! Firm review #9: a new Market version needs a volatility stop; the versions that existed
+    //! before load unchanged. Manifests are built in memory; nothing under `strategies/` is written.
+    use super::*;
+
+    fn repo() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strategies")
+    }
+
+    fn manifest(dir: &str) -> serde_json::Value {
+        let path = repo().join(format!("market/{dir}/manifest.json"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn check(v: serde_json::Value) -> Result<(), StrategyError> {
+        serde_json::from_value::<StrategyManifest>(v)
+            .unwrap()
+            .check()
+    }
+
+    fn param(value: &str, min: &str) -> serde_json::Value {
+        serde_json::json!({ "value": value, "min": min, "max": "10", "unit": "atr" })
+    }
+
+    #[test]
+    fn every_grandfathered_version_loads_with_its_fixed_stop() {
+        let loaded = load_manifests_for(&repo(), RunSource::Market).unwrap();
+        for id in FIXED_STOP_GRANDFATHERED {
+            let m = loaded
+                .iter()
+                .find(|m| m.strategy_version_id == id)
+                .unwrap_or_else(|| panic!("{id} no longer loads"));
+            assert!(m.atr_stop().is_none(), "{id} has a fixed-bp stop");
+        }
+        // every Market version on disk is grandfathered or has a volatility stop
+        for m in &loaded {
+            assert!(
+                FIXED_STOP_GRANDFATHERED.contains(&m.strategy_version_id.as_str())
+                    || m.atr_stop().is_some(),
+                "{}",
+                m.strategy_version_id
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_version_with_a_fixed_bp_stop_is_refused() {
+        let mut v = manifest("ema-crossover");
+        v["strategy_version_id"] = "ema-crossover@2".into();
+        assert!(check(v.clone()).is_err());
+        v["parameters"][STOP_ATR_PERIOD] = param("14", "2");
+        v["parameters"][STOP_ATR_MULT] = param("2", "1.5");
+        check(v).unwrap();
+    }
+
+    #[test]
+    fn a_multiple_under_one_and_a_half_is_refused() {
+        let mut v = manifest("ema-crossover");
+        v["strategy_version_id"] = "ema-crossover@2".into();
+        v["parameters"][STOP_ATR_PERIOD] = param("14", "2");
+        v["parameters"][STOP_ATR_MULT] = param("1.49", "1");
+        assert!(check(v.clone()).is_err());
+        // the bound a person could tune down to counts too
+        v["parameters"][STOP_ATR_MULT] = param("2", "1");
+        assert!(check(v.clone()).is_err());
+        v["parameters"][STOP_ATR_PERIOD] = param("1", "1");
+        v["parameters"][STOP_ATR_MULT] = param("2", "1.5");
+        assert!(check(v).is_err(), "period 1");
+    }
+
+    #[test]
+    fn the_atr_stop_is_k_atr_from_the_bars_and_respects_the_cap() {
+        let mut v = manifest("ema-crossover");
+        v["parameters"][STOP_ATR_PERIOD] = param("2", "2");
+        v["parameters"][STOP_ATR_MULT] = param("2", "1.5");
+        let m: StrategyManifest = serde_json::from_value(v).unwrap();
+        let t0: chrono::DateTime<chrono::Utc> = "2026-01-05T14:30:00Z".parse().unwrap();
+        // ranges 2 and 2 (no gaps): ATR(2) = 2; last close 100 -> 2 x 2 / 100 = 400 bp
+        let bars: Vec<market::Bar> = [(101, 99, 100), (101, 99, 100)]
+            .iter()
+            .enumerate()
+            .map(|(i, (h, l, c))| market::Bar {
+                bar: i as u32,
+                start: t0 + chrono::Duration::days(i as i64),
+                open: Decimal::from(*c),
+                high: Decimal::from(*h),
+                low: Decimal::from(*l),
+                close: Decimal::from(*c),
+                volume: 1000,
+            })
+            .collect();
+        let cap = m.relative_exit.as_ref().unwrap().protective_stop.offset_bp;
+        assert!(cap > Decimal::from(-400), "ema-crossover's -50 bp cap");
+        assert_eq!(atr_stop_offset_bp(&m, &bars), None, "beyond the cap");
+        let mut wide = m.clone();
+        wide.relative_exit.as_mut().unwrap().protective_stop.offset_bp = Decimal::from(-800);
+        assert_eq!(atr_stop_offset_bp(&wide, &bars), Some(Decimal::from(-400)));
+        assert_eq!(atr_stop_offset_bp(&wide, &bars[..1]), None, "too few bars");
     }
 }

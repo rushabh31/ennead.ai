@@ -803,6 +803,7 @@ async fn book_tx(
     )
     .await?;
     save_view(tx, &view).await?;
+    crate::fill_quality::record(tx, account, env, intent.id, &stored_id).await?;
     let gross = Decimal::from(fill.qty) * fill.price;
     match fill.side {
         Side::Buy => {

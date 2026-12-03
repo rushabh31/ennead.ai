@@ -337,7 +337,11 @@ impl Desk {
 async fn a_refused_t1_keeps_the_daily_loss_latch(pool: PgPool) {
     let d = desk(pool).await;
     let (_, input) = d.pending(2001).await;
-    d.fee("150").await;
+    // A 60 loss against a 50 daily limit: under half the 200 drawdown limit, so the #10 throttle
+    // stays off and the refusal below can only be the latch.
+    d.sql("UPDATE desk.mandate_version SET daily_loss_usd = 50")
+        .await;
+    d.fee("60").await;
     refused(d.approve(input.clone()).await);
     assert_eq!(
         d.count("SELECT COUNT(*) FROM desk.mandate_risk_state WHERE latched_at IS NOT NULL")

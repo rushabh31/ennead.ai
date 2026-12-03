@@ -611,6 +611,8 @@ struct PolicyFacts {
     orders_today: u32,
     /// (instrument_id, notional) of the mandate's open lots and working entries.
     book: Vec<(String, Decimal)>,
+    /// #10: open plus pending notional of every mandate of the account (other runs).
+    account_exposure: Decimal,
     /// The account's automatic guards (BE-GUARDS); all on without a row.
     guards: crate::guards::Guards,
     /// Market runs with the stale-data guard on: (symbol, live market data blocks an entry).
@@ -821,6 +823,7 @@ pub(crate) async fn current_mandate_at(
         loss: limits::loss_state(tx, mandate, loss_at).await?,
         orders_today: entry_orders_today(tx, &row).await?,
         book: mandate_book(tx, row.account_id, mandate, run).await?,
+        account_exposure: limits::account_exposure(tx, row.account_id, run).await?,
         guards: crate::guards::current(tx, row.account_id).await?,
         market: Vec::new(),
         quotes: Vec::new(),
@@ -1199,6 +1202,7 @@ fn policy_context(
         adds_position: !positions.contains(&p.instrument_id.as_str()),
         orders_today: facts.orders_today,
         gross_exposure: held(None),
+        account_exposure: facts.account_exposure,
         issuer_exposure: held(Some(&p.instrument_id)),
         can_hold_overnight,
         guards: facts.guards.policy(),
@@ -1321,7 +1325,8 @@ pub(crate) fn gate_context(
             authority,
             strategies: m.strategies.clone(),
             capital: m.capital,
-            planned_loss: m.planned_loss,
+            // #10: the throttled loss, so an amendment cannot widen the stop back past it.
+            planned_loss: m.sizing_planned_loss,
             stress_limit: m.stress_limit,
             daily_loss: m.daily_loss,
             daily_model_budget: m.daily_model_budget,

@@ -143,9 +143,19 @@ fn fills_follow_the_model_rows() {
         entry_fill(dec!(100.54), &bar(dec!(100.40), dec!(100.40)), &c),
         Some(dec!(100.46))
     );
-    // Open too high but the low traded at the limit: fills at the limit.
+    // Open too high and the low only touched the limit: a touch is not a fill.
     assert_eq!(
         entry_fill(dec!(100.54), &bar(dec!(100.50), dec!(100.50)), &c),
+        None
+    );
+    // One tick through is still not enough: the ask at the low must be under limit - tick.
+    assert_eq!(
+        entry_fill(dec!(100.54), &bar(dec!(100.50), dec!(100.49)), &c),
+        None
+    );
+    // The low traded through the limit by more than a tick: fills at the limit.
+    assert_eq!(
+        entry_fill(dec!(100.54), &bar(dec!(100.50), dec!(100.48)), &c),
         Some(dec!(100.54))
     );
     // The bar never trades at the limit: no fill.
@@ -626,6 +636,9 @@ fn news_day() -> SessionBars {
     let mut s = session(0, |n| {
         if n < 63 {
             flat(dec!(100.00))
+        } else if n == 64 {
+            // The entry bar trades through the limit (a touch is not a fill).
+            (dec!(101.00), dec!(101.00), dec!(100.95), dec!(101.00))
         } else {
             flat(dec!(101.00))
         }
@@ -699,8 +712,15 @@ fn news_out_of_order_is_refused() {
 }
 
 /// 100.50 all day: from a prior close of 100.00 the 10:00 return is +50 bp; the afternoon is flat.
+/// The 15:31 entry bar (360) trades through the limit (a touch is not a fill).
 fn momentum_day(day: i64) -> SessionBars {
-    session(day, |_| flat(dec!(100.50)))
+    session(day, |n| {
+        if n == 360 {
+            (dec!(100.50), dec!(100.50), dec!(100.45), dec!(100.50))
+        } else {
+            flat(dec!(100.50))
+        }
+    })
 }
 
 #[test]

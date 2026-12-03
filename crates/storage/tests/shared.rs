@@ -211,6 +211,7 @@ async fn reference_load_is_idempotent(pool: PgPool) {
     // version once its slice (S1, S2, SW1) has written the manifest.
     let pending = [
         "daily-reversal",
+        "gap-drift",
         "intraday-momentum",
         "news-reaction",
         "relative-strength",

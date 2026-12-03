@@ -233,6 +233,9 @@ pub struct MandateState {
     pub paused: bool,
     pub capital: Decimal,
     pub planned_loss: Decimal,
+    /// #10: the planned loss sizing uses, `planned_loss` halved from half
+    /// the drawdown limit on (`limits::sizing_planned_loss`). `planned_loss` stays as configured.
+    pub sizing_planned_loss: Decimal,
     pub stress_limit: Decimal,
     pub daily_loss: Decimal,
     pub daily_model_budget: Decimal,
@@ -388,6 +391,7 @@ async fn mandate_revision_state(
         paused: head.paused,
         capital: v.try_get("capital_usd")?,
         planned_loss: v.try_get("planned_loss_usd")?,
+        sizing_planned_loss: Decimal::ZERO, // set below, once every bound applies
         stress_limit: v.try_get("stress_limit_usd")?,
         daily_loss: v.try_get("daily_loss_usd")?,
         daily_model_budget: v.try_get("daily_model_budget_usd")?,
@@ -412,7 +416,7 @@ async fn mandate_revision_state(
     } else {
         state
     };
-    Ok(match live_limits {
+    let mut state = match live_limits {
         Some(limits) => {
             let mut state = state.bounded_by_live(limits.as_ref());
             if let (Some(limits), Some(committed)) = (limits, live_committed) {
@@ -422,7 +426,10 @@ async fn mandate_revision_state(
             state
         }
         None => state,
-    })
+    };
+    state.sizing_planned_loss =
+        crate::limits::sizing_planned_loss(tx, mandate, exclude_run, state.planned_loss).await?;
+    Ok(state)
 }
 
 /// The limits saved in live-access step 3 for a live account, if any.
@@ -576,7 +583,7 @@ pub fn assess(
         &data.fx,
         &manifest,
         sizing_allocation(m),
-        m.planned_loss,
+        m.sizing_planned_loss,
         m.policy.fee_buffer,
     );
     input.expected_model_cost = data.expected_model_cost(variant);

@@ -305,7 +305,7 @@ pub fn sizing_input(
         entry_limit: limit,
         stop_trigger: stop,
         adverse_execution_per_share: lite.adverse_execution_per_share,
-        planned_loss: m.planned_loss,
+        planned_loss: m.sizing_planned_loss,
         liquidity_cap_qty: liquidity,
         exposure_cap_qty: exposure,
         sizing_ceiling_qty: lite.sizing_ceiling_qty,

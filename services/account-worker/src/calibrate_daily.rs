@@ -12,7 +12,8 @@ use crate::calibrate::{score_bp, CalibrateReport, PairReport};
 use calibration::daily::{self, DailyPair};
 use calibration::MethodParams;
 use chrono::{NaiveDate, Utc};
-use domain::ids::{ConnectionId, TenantId};
+use domain::enums::Environment;
+use domain::ids::{AccountId, ConnectionId, TenantId};
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,6 +125,38 @@ pub struct CalibrateDailyArgs {
     pub seed: u64,
     pub valid_days: u32,
     pub dry_run: bool,
+    /// The account and environment whose measured slippage raises the cost model
+    /// (`calibrate::measured_slippage`); `None`: the cost model as sampled.
+    pub fills: Option<(AccountId, Environment)>,
+}
+
+/// About five years of calendar days: the job's default window.
+pub const DEFAULT_LOOKBACK_DAYS: u64 = 5 * 365 + 1;
+
+/// The whole job: the `named` symbols (else the universe) with the peer group, their daily bars
+/// of `[from, to]` backfilled first when `data` is given, then [`run`]. `deskctl calibrate-daily`
+/// and the discovery scan's daily retest.
+pub async fn job(
+    pool: &PgPool,
+    data: Option<&brokers::alpaca_data::AlpacaDataClient>,
+    strategies_dir: &Path,
+    args: CalibrateDailyArgs,
+    named: &[String],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> anyhow::Result<CalibrateReport> {
+    let universe = universe_symbols(pool, args.tenant, args.connection).await?;
+    let symbols = job_symbols(named, &universe);
+    let stored = match data {
+        Some(data) => {
+            backfill(pool, data, args.tenant, args.connection, &symbols, from, to).await?
+        }
+        None => 0,
+    };
+    let days = load(pool, args.tenant, args.connection, &symbols, from, to).await?;
+    let mut report = run(pool, strategies_dir, args, &days).await?;
+    report.bars_stored = stored;
+    Ok(report)
 }
 
 /// The job. `days`: each symbol's daily bars (split and dividend adjusted, oldest first, one per
@@ -179,6 +212,7 @@ pub async fn run(
     };
     let universe_size = u32::try_from(days.len())?;
 
+    let measured = crate::calibrate::measured_slippage(pool, args.tenant, args.fills).await?;
     // Per symbol, the cost model from its stored spread samples (none: the default).
     let mut t = tx::scoped_read(pool, args.tenant).await?;
     let feed = FEED.to_string();
@@ -205,11 +239,11 @@ pub async fn run(
                 manifest: m,
                 days: bars,
                 peers: &peers,
-                cost: calibration::cost::cost_model(
+                cost: measured(calibration::cost::cost_model(
                     samples,
                     *median_close,
                     m.cost_assumptions.fee_per_execution,
-                ),
+                )),
                 feed: &feed,
                 universe_size,
             });

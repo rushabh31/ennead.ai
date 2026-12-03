@@ -24,6 +24,7 @@ pub mod decisions; // B2
 pub mod desk_status; // real desk P0 (C2)
 pub mod discovery; // real desk P0 (C1)
 pub mod dispatch; // B1
+pub mod fill_quality; // firm review #4
 pub mod guards; // BE-GUARDS
 pub mod identity; // D
 pub mod lease; // B1

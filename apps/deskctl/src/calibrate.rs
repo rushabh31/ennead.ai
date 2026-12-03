@@ -134,9 +134,14 @@ pub async fn run(cmd: CalibrateCmd) -> anyhow::Result<()> {
         "warning: survivorship: the universe is the connection's allowlist, chosen by the owner; \
          delisted symbols are absent and the calibration cannot correct for it"
     );
-    let report =
-        account_worker::calibrate::run(&ctx.pool, ctx.data.clone(), &ctx.strategies_dir, args)
-            .await;
+    let report = account_worker::calibrate::run_measured(
+        &ctx.pool,
+        ctx.data.clone(),
+        &ctx.strategies_dir,
+        args,
+        Some(ctx.fills),
+    )
+    .await;
     ctx.pool.close().await;
     let report = report?;
     println!("bars stored: {}", report.bars_stored);

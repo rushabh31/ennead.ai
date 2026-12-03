@@ -62,7 +62,9 @@ from research_worker.autonomy.turns import (
     TurnModel,
 )
 from research_worker.config import Settings
+from research_worker.gateway.base import Abstain
 from research_worker.gateway.registry import Gateway
+from research_worker.graph.build import Nodes
 from research_worker.models import RunContext
 
 log = logging.getLogger(__name__)
@@ -505,6 +507,15 @@ def start_run(
     # a decision the team did not make belongs to the fixed graph: never touch that run
     if ctx.decision is not None and not owns(checkpointer, ctx):
         return False
+    if settings.provider != "fixture" and not owns(checkpointer, ctx):
+        # firm review #8: Rust scores, sizes and gates first; a run with no eligible pair ends
+        # before any model turn (the scripted fixture desk keeps its own order)
+        nodes = Nodes(api, gateway)
+        try:
+            nodes.tools(ctx)
+        except Abstain as e:
+            nodes.abstain({"tenant_id": str(tenant_id), "run_id": str(run_id)}, e)
+            return True
     backend, model, clock = _setup(api, gateway, settings, ctx, lease_epoch)
     if model is None:
         return False

@@ -489,6 +489,21 @@ mod trading_final_target {
             .await,
             1
         );
+        // #4: a market exit is modelled at its rule's trigger price, so its slippage is measured.
+        let quality: Vec<(String, String, Decimal, Decimal)> = sqlx::query_as(
+            "SELECT broker_execution_id, order_type, modelled_usd, slippage_bp
+               FROM desk.fill_quality WHERE kind = 'exit' ORDER BY venue_time",
+        )
+        .fetch_all(&d.owner)
+        .await
+        .unwrap();
+        assert_eq!(
+            quality,
+            vec![
+                ("X1".to_string(), "market".to_string(), t1, Decimal::ZERO),
+                ("X2".to_string(), "market".to_string(), t2, Decimal::ZERO),
+            ]
+        );
         // The episode closes and the receipt is final.
         assert_eq!(
             d.count("SELECT count(*) FROM desk.position_episode WHERE state = 'closed' AND held_qty = 0")

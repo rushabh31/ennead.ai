@@ -48,6 +48,7 @@ fn market_ids() -> Vec<&'static str> {
         "ema-crossover@1",
         "event-continuation@4",
         "event-continuation@6",
+        "gap-drift@1",
         "macd-adx-trend@1",
         "opening-range-breakout@1",
         "range-breakout@3",

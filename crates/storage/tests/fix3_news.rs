@@ -313,6 +313,17 @@ impl Desk {
         appended.event_id.as_uuid()
     }
 
+    /// The run's research jobs, (kind, status), in order.
+    async fn jobs(&self, run: RunId) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT kind, status FROM desk.research_job WHERE run_id = $1 ORDER BY job_id",
+        )
+        .bind(run.as_uuid())
+        .fetch_all(&self.owner)
+        .await
+        .unwrap()
+    }
+
     /// Everything that decides or carries money for a run, minus ids and model charges.
     async fn economics(&self, run: RunId) -> Value {
         let row: (String, Option<String>, Option<String>, Value) = sqlx::query_as(
@@ -417,7 +428,9 @@ fn news_event(run: RunId, refs: &[String], attempts: Vec<uuid::Uuid>) -> RoleEve
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn a_market_start_pins_profiles_and_resumes_the_research_worker(owner: PgPool) {
+async fn an_abstained_market_start_pins_profiles_and_does_not_resume_the_research_worker(
+    owner: PgPool,
+) {
     let d = desk(owner).await;
     let out = d.start("fix3-news-0001", Arc::new(NoCalibration)).await;
     assert_eq!(out.reason_code.as_deref(), Some("NO_MODEL_SUPPORT"));
@@ -441,15 +454,8 @@ async fn a_market_start_pins_profiles_and_resumes_the_research_worker(owner: PgP
     let ctx = d.context(out.run_id).await;
     assert_eq!(ctx["profiles"].as_array().unwrap().len(), 9);
     assert_eq!(ctx["run_source"], "market");
-    // The research worker is resumed for the run.
-    let jobs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind, status FROM desk.research_job WHERE run_id = $1 ORDER BY job_id",
-    )
-    .bind(out.run_id.as_uuid())
-    .fetch_all(&d.owner)
-    .await
-    .unwrap();
-    assert_eq!(jobs, vec![("run.start".to_string(), "pending".to_string())]);
+    // Firm review #8: an abstained run is not resumed, so it spends no model turn.
+    assert_eq!(d.jobs(out.run_id).await, vec![]);
     // Every role that makes no model call says so in its own lane, with its reason. The seeded
     // profiles use the fixture provider, which has no recording for a Market run.
     for role in RoleKey::ALL {
@@ -548,20 +554,20 @@ async fn a_market_role_event_cites_only_the_snapshots_news_and_only_the_news_ana
 }
 
 /// Hard rule: with the production `NoCalibration` source a Market run abstains, and its outcome
-/// and economics are the same whether the roles run or not. Run A pins profiles and its News
-/// analyst runs (a real charge); run B pins none (no published profiles), so no role can run.
-/// The model charge is journaled once and appears on A's receipt.
+/// and economics are the same whether roles could run or not. Run A pins profiles with a real
+/// News provider; run B pins none (no published profiles). Firm review #8: an abstained run is
+/// never resumed, so A gets no commentary and no model charge: both receipts carry 0.00.
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn role_commentary_never_changes_a_market_abstain_and_its_charge_is_on_the_receipt(
-    owner: PgPool,
-) {
+async fn a_market_abstain_gets_no_commentary_and_no_model_charge(owner: PgPool) {
     let d = desk(owner).await;
     d.real_news_provider().await;
     let a = d.start("fix3-news-0004", Arc::new(NoCalibration)).await;
-    let before = d.economics(a.run_id).await;
-    d.news_analyst_runs(a.run_id, dec!(0.0123)).await;
+    assert_eq!(
+        d.jobs(a.run_id).await,
+        vec![],
+        "an abstained run is not resumed"
+    );
     let after = d.economics(a.run_id).await;
-    assert_eq!(before, after, "role output changed run A's outcome");
     assert_eq!(after["status"], "Abstained");
     assert_eq!(after["code"], "NO_MODEL_SUPPORT");
     assert_eq!(after["decisions"], json!([]));
@@ -584,7 +590,7 @@ async fn role_commentary_never_changes_a_market_abstain_and_its_charge_is_on_the
     let without = d.economics(b.run_id).await;
     assert_eq!(after, without, "roles running changed the abstain outcome");
 
-    // The real charge is journaled once and on A's latest receipt; B's receipt has none.
+    // No model charge is journaled for A, and a second settlement books nothing either.
     let charges = || async {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM desk.journal_transaction WHERE run_id = $1 AND kind = 'model_charge'",
@@ -594,17 +600,13 @@ async fn role_commentary_never_changes_a_market_abstain_and_its_charge_is_on_the
         .await
         .unwrap()
     };
-    assert_eq!(charges().await, 1);
+    assert_eq!(charges().await, 0);
     let mut t = tx::scoped(&d.api, d.t.ids.tenant).await.unwrap();
     storage::settlement::settle_receipt(&mut t, d.t.ids.tenant, a.run_id)
         .await
         .unwrap();
     t.commit().await.unwrap();
-    assert_eq!(
-        charges().await,
-        1,
-        "a second settlement books nothing twice"
-    );
+    assert_eq!(charges().await, 0, "a second settlement books nothing");
     let receipt = |run: RunId| {
         let owner = d.owner.clone();
         async move {
@@ -620,8 +622,23 @@ async fn role_commentary_never_changes_a_market_abstain_and_its_charge_is_on_the
     };
     let ra = receipt(a.run_id).await;
     assert_eq!(ra["receipt_kind"], "abstained");
-    assert_eq!(ra["llm_total"], "0.01", "{ra}");
+    assert_eq!(ra["llm_total"], "0.00", "{ra}");
     assert_eq!(receipt(b.run_id).await["llm_total"], "0.00");
+}
+
+/// A qualifying run (TEST-ONLY calibration) is still open after its proposal, so the research
+/// worker is resumed once for the News analyst's commentary.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_qualifying_market_run_resumes_the_research_worker(owner: PgPool) {
+    let d = desk(owner).await;
+    d.real_news_provider().await;
+    let out = d.start("fix3-news-0010", Arc::new(TestCalibration)).await;
+    assert!(out.decision_id.is_some(), "{out:?}");
+    assert_ne!(out.status, "Abstained", "{out:?}");
+    assert_eq!(
+        d.jobs(out.run_id).await,
+        vec![("run.start".to_string(), "pending".to_string())]
+    );
 }
 
 /// A qualifying run (TEST-ONLY calibration): the server's proposal and decision are the same

@@ -115,3 +115,33 @@ pub fn discovery_spread_bp(samples: &[SpreadSample]) -> Option<Decimal> {
     };
     Some(median * Decimal::TWO)
 }
+
+/// Fewest fills of one order type before their measured slippage may move the cost model.
+pub const MIN_MEASURED_FILLS: u32 = 50;
+
+/// Realized slippage of one order type over the account's latest fills (`storage::fill_quality`):
+/// the mean signed slippage in bp (positive = worse than modelled) and how many fills it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeasuredSlippage {
+    pub fills: u32,
+    pub mean_bp: Decimal,
+}
+
+/// The cost model with measured slippage fed back (firm review #4). It may only raise the
+/// constants, never lower them, and only from at least `MIN_MEASURED_FILLS` fills. Entries and
+/// close-rule (market) exits share `slippage_bp` in the fill model, so the larger of the two wins;
+/// stops feed `stop_slippage_bp`.
+pub fn with_measured_slippage(
+    mut model: CostModel,
+    limit: Option<MeasuredSlippage>,
+    market: Option<MeasuredSlippage>,
+    stop: Option<MeasuredSlippage>,
+) -> CostModel {
+    let raise = |current: Decimal, m: Option<MeasuredSlippage>| match m {
+        Some(m) if m.fills >= MIN_MEASURED_FILLS => current.max(m.mean_bp),
+        _ => current,
+    };
+    model.slippage_bp = raise(raise(model.slippage_bp, limit), market);
+    model.stop_slippage_bp = raise(model.stop_slippage_bp, stop);
+    model
+}

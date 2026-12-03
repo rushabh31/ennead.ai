@@ -1,8 +1,8 @@
 //! Market calibration package D: the backfill and the calibrate job against a local mock of the
 //! Alpaca data host (no real service is ever called) and a fresh database as the worker role.
 use account_worker::calibrate::{
-    measured_cost, median_close, news_stamps, own_sessions, prev_closes, run, sample_instant,
-    sampled_sessions, score_bp, us_eastern_offset, CalibrateArgs, CalibrateReport,
+    measured_cost, median_close, news_stamps, own_sessions, prev_closes, run, run_measured,
+    sample_instant, sampled_sessions, score_bp, us_eastern_offset, CalibrateArgs, CalibrateReport,
 };
 use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue};
 use chrono::NaiveDate;
@@ -845,6 +845,92 @@ async fn served_quotes_measure_the_cost_and_a_calib1_row_is_superseded_not_updat
     assert_eq!(cost_models(&s.owner).await, rows);
 }
 
+/// Seeds `n` venue fills of `order_type` with `slippage_bp` each for the connection's account,
+/// as the superuser and without the executions behind them (test only).
+async fn seed_fills(owner: &PgPool, s: &Setup, order_type: &str, slippage_bp: &str, n: i32) {
+    let mut c = owner.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO desk.fill_quality (tenant_id, account_id, environment, source_key,
+            broker_execution_id, intent_id, kind, order_type, side, gateway, modelled_usd,
+            realized_usd, slippage_bp, fill_qty, intent_filled_qty, intent_qty, filled_fraction,
+            venue_time)
+         SELECT bc.tenant_id, bc.account_id, bc.environment, 'exec:' || $2 || g, $2 || g,
+                gen_random_uuid(), 'exit', $2, 'sell', 'alpaca_paper', 100, 100, $3::numeric,
+                1, 1, 1, 1, now() - g * interval '1 minute'
+           FROM desk.broker_connection bc, generate_series(1, $4) g
+          WHERE bc.connection_id = $1",
+    )
+    .bind(s.args.connection.as_uuid())
+    .bind(order_type)
+    .bind(slippage_bp)
+    .bind(n)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    c.commit().await.unwrap();
+}
+
+/// Firm review #4: at least 50 measured venue fills raise the stored cost model (never lower it),
+/// fewer leave it; the values stored are the ones used, so the digest carries them.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn measured_slippage_raises_the_stored_cost_model(owner: PgPool) {
+    let s = setup(owner).await;
+    seed_fills(&s.owner, &s, "stop", "7.123", 50).await;
+    seed_fills(&s.owner, &s, "limit", "9", 49).await;
+    let (account, env): (uuid::Uuid, String) = sqlx::query_as(
+        "SELECT account_id, environment::text FROM desk.broker_connection WHERE connection_id = $1",
+    )
+    .bind(s.args.connection.as_uuid())
+    .fetch_one(&s.owner)
+    .await
+    .unwrap();
+    assert_eq!(env, "paper");
+    let fills = Some((
+        domain::ids::AccountId::from_uuid(account),
+        domain::enums::Environment::Paper,
+    ));
+    let server = MockServer::start().await;
+    mock_venue(&server, LONG).await;
+    let data = client(&server);
+    let first = run_measured(
+        &s.worker,
+        Some(data.clone()),
+        &strategies(),
+        s.args.clone(),
+        fills,
+    )
+    .await
+    .unwrap();
+    assert!(first.pairs.iter().all(|p| p.created));
+    let rows = cost_models(&s.owner).await;
+    assert_eq!(rows.len(), 2);
+    for (_, cost, _) in &rows {
+        // 7.123 rounded up to 0.01; 49 limit fills are too few to move the 2 bp constant.
+        assert_eq!(cost["stop_slippage_bp"], "7.13");
+        assert_eq!(cost["slippage_bp"], "2");
+    }
+    // The same inputs: the same digests, nothing new stored.
+    let again = run_measured(
+        &s.worker,
+        Some(data.clone()),
+        &strategies(),
+        s.args.clone(),
+        fills,
+    )
+    .await
+    .unwrap();
+    assert!(again.pairs.iter().all(|p| !p.created));
+    // Without the account (the plain job), the constants: a new digest, so new rows.
+    let plain = run(&s.worker, Some(data), &strategies(), s.args.clone())
+        .await
+        .unwrap();
+    assert!(plain.pairs.iter().all(|p| p.created));
+}
+
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn a_refused_sampler_leaves_the_default_cost(owner: PgPool) {
     let s = setup(owner).await;
@@ -885,7 +971,8 @@ async fn daily_bar_versions_are_left_to_the_daily_job(owner: PgPool) {
     let server = MockServer::start().await;
     mock_venue(&server, LONG).await;
     let data = client(&server);
-    // every Market version: none of the daily ones is replayed on minute bars
+    // every Market version: none of the daily-horizon ones (daily engine, pooled gap-drift) is
+    // replayed on minute bars
     let all = CalibrateArgs {
         versions: vec![],
         dry_run: true,
@@ -895,11 +982,12 @@ async fn daily_bar_versions_are_left_to_the_daily_job(owner: PgPool) {
         .await
         .unwrap();
     assert!(!report.pairs.is_empty());
-    assert!(report
-        .pairs
-        .iter()
-        .all(|p| !["daily-reversal@1", "relative-strength@1"]
-            .contains(&p.strategy_version_id.as_str())));
+    assert!(report.pairs.iter().all(|p| ![
+        "daily-reversal@1",
+        "relative-strength@1",
+        "gap-drift@1"
+    ]
+    .contains(&p.strategy_version_id.as_str())));
     // named alongside an intraday version: skipped, the intraday one still runs
     let named = CalibrateArgs {
         versions: vec!["daily-reversal@1".into(), "ema-crossover@1".into()],

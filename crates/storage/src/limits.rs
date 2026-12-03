@@ -535,6 +535,66 @@ async fn reset_clock(
     as_of(tx, mandate, clock).await
 }
 
+/// #10, graded drawdown throttle: the planned loss sizing and the entry gates use
+/// (`decisions::gate_context`), so an amendment cannot widen the stop back past it. The drawdown is read (never
+/// recorded) at the run's clock, or without a run as a reset reads it; from half the drawdown limit
+/// on, or while an open Market lot has no fresh mark (fails closed), it is half `planned_loss`.
+pub(crate) async fn sizing_planned_loss(
+    tx: &mut Tx<'_>,
+    mandate: MandateId,
+    run: Option<domain::ids::RunId>,
+    planned_loss: Decimal,
+) -> Result<Decimal, StorageError> {
+    // A run that is not stored (yet) reads as a reset does.
+    let clock = match run {
+        Some(run) => match crate::decisions::load_run(tx, run).await {
+            Ok(row) => Some(row.now()),
+            Err(StorageError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    let at = match clock {
+        Some(clock) => as_of(tx, mandate, clock).await?,
+        // Wall clock only without a stored run: a simulated run must pass `Some(run)` to replay.
+        None => reset_clock(tx, mandate, Utc::now()).await?,
+    };
+    let stored = load(tx, mandate).await?;
+    let (state, _) = evaluate(tx, mandate, at, &stored).await?;
+    Ok(if state.unmarked {
+        planned_loss / Decimal::TWO
+    } else {
+        risk::sizing::throttled_planned_loss(planned_loss, state.drawdown, state.drawdown_limit)
+    })
+}
+
+/// #10: open lots at cost and the unfilled part of every working entry of other runs, across
+/// every mandate of the account (`decisions::mandate_book` without the mandate filter).
+pub(crate) async fn account_exposure(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    run: domain::ids::RunId,
+) -> Result<Decimal, StorageError> {
+    let sum: Option<Decimal> = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT sum(quantity_open * unit_cost_usd) FROM desk.lot
+                           WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                             AND quantity_open > 0), 0)
+              + COALESCE((SELECT sum((quantity - filled_qty) * COALESCE(limit_usd, stop_usd, 0))
+                            FROM desk.order_intent
+                           WHERE tenant_id = desk.current_tenant() AND account_id = $1
+                             AND kind = 'entry' AND run_id IS DISTINCT FROM $2
+                             AND quantity > filled_qty
+                             AND state IN ('risk_accepted','ready','submitting','acknowledged',
+                                           'partially_filled','cancel_pending','replace_pending',
+                                           'submission_unknown')), 0)",
+    )
+    .bind(account.as_uuid())
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(sum.unwrap_or_default())
+}
+
 /// Clears the named latches and evaluates again (module documentation), recording `now` and `by`.
 /// Returns the breakers latched afterwards. The caller authorises, locks the account and mandate,
 /// and commits.

@@ -542,8 +542,10 @@ async fn an_excluded_symbol_never_reaches_the_universe(owner: PgPool) {
     assert_eq!(row.reason_code.as_deref(), Some("EXCLUDED_BY_OWNER"));
 }
 
+/// Firm review #2: the daily retest schedules no calibration of a 1-minute family (the paper
+/// mandate follows only those without overnight exposure); stored ones are left as they are.
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn one_calibration_job_per_scan(owner: PgPool) {
+async fn the_scan_schedules_no_1_minute_calibration(owner: PgPool) {
     let s = setup(owner, 1, true).await;
     run_scan(
         &s.worker,
@@ -555,19 +557,13 @@ async fn one_calibration_job_per_scan(owner: PgPool) {
     )
     .await
     .unwrap();
-    // The three new symbols were calibrated in one job: one family over the batch.
-    let sizes: Vec<i32> = sqlx::query_scalar(
-        "SELECT DISTINCT family_size FROM desk.calibration WHERE symbol = ANY($1)",
-    )
-    .bind(NEW.map(str::to_owned).to_vec())
-    .fetch_all(&s.owner)
-    .await
-    .unwrap();
-    let n = s
-        .count("SELECT count(DISTINCT symbol) FROM desk.calibration")
-        .await;
-    assert!(n >= 3, "calibrated symbols: {n}");
-    assert_eq!(sizes.len(), 1, "family sizes: {sizes:?}");
+    assert_eq!(s.count("SELECT count(*) FROM desk.calibration").await, 0);
+    let status: serde_json::Value =
+        sqlx::query_scalar("SELECT source_status FROM desk.discovery_scan")
+            .fetch_one(&s.owner)
+            .await
+            .unwrap();
+    assert_eq!(status["calibrate"], "ok: 1-minute research frozen");
 }
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
@@ -590,7 +586,28 @@ async fn max_new_per_day_holds_across_two_days(owner: PgPool) {
     .unwrap();
     // Day one: every candidate is new, and only one (the most liquid) is taken.
     assert_eq!(s.universe().await, ["AAAA"]);
-    // Day two: AAAA now has history (backfilled by the scan's calibration), so one more joins.
+    // The scan no longer calibrates 1-minute families (firm review #2): an operator's manual job
+    // backfills AAAA's history.
+    account_worker::calibrate::run(
+        &s.worker,
+        s.data(),
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../strategies"),
+        account_worker::calibrate::CalibrateArgs {
+            tenant: s.cfg.tenant,
+            connection: s.cfg.connection,
+            symbols: vec!["AAAA".into()],
+            versions: vec!["range-breakout@3".into()],
+            from: d(DAY) - chrono::Days::new(270),
+            to: d(DAY),
+            seed: 42,
+            valid_days: 7,
+            backfill: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    // Day two: AAAA now has history, so one more joins.
     run_scan(
         &s.worker,
         &s.cfg,
@@ -839,20 +856,28 @@ async fn the_worker_ingests_for_an_empty_universe_while_discovery_is_on(owner: P
     assert!(read().await.unwrap().is_empty());
 }
 
-/// Coordinator M1: a calibration that errors fails the scan instead of recording every symbol as
-/// having no edge.
+/// Firm review #2: a mandate with overnight exposure follows the daily versions, so the scan
+/// schedules their daily job; it is paper evidence that ranking never reads, so a failure is
+/// reported, not fatal (Coordinator M1 kept a failed minute-bar job fatal: it fed the ranking).
 #[sqlx::test(migrator = "storage::MIGRATOR")]
-async fn a_failed_calibration_fails_the_scan(owner: PgPool) {
+async fn a_failed_daily_calibration_is_reported_not_fatal(owner: PgPool) {
     let _g = ENV.lock().await;
     set_env("off");
     let s = setup(owner, 1, true).await;
+    sqlx::query(
+        "UPDATE desk.mandate_version
+            SET policy = jsonb_set(policy, '{overnight_exposure}', 'true'::jsonb)",
+    )
+    .execute(&s.owner)
+    .await
+    .unwrap();
     // A data server that answers nothing: the backfill cannot read bars.
     let empty = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(500))
         .mount(&empty)
         .await;
-    let e = run_scan(
+    run_scan(
         &s.worker,
         &s.cfg,
         Fake::new(true),
@@ -861,16 +886,18 @@ async fn a_failed_calibration_fails_the_scan(owner: PgPool) {
         false,
     )
     .await
-    .unwrap_err();
-    assert!(e.to_string().contains("Calibration did not finish"), "{e}");
-    assert_eq!(s.scans().await, 0);
-    let phase: String =
-        sqlx::query_scalar("SELECT phase FROM desk.discovery_state WHERE connection_id = $1")
-            .bind(s.cfg.connection.as_uuid())
+    .unwrap();
+    assert_eq!(s.scans().await, 1);
+    let status: serde_json::Value =
+        sqlx::query_scalar("SELECT source_status FROM desk.discovery_scan")
             .fetch_one(&s.owner)
             .await
             .unwrap();
-    assert_eq!(phase, "failed");
+    assert_eq!(
+        status["calibrate"],
+        "failed: daily calibration did not finish"
+    );
+    assert_eq!(s.count("SELECT count(*) FROM desk.calibration").await, 0);
 }
 
 // ---------------------------------------------------------------------------------------------
