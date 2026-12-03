@@ -106,16 +106,30 @@ mod cost {
     fn measured_slippage_only_raises_and_needs_fifty_fills() {
         use calibration::cost::{with_measured_slippage, MeasuredSlippage};
         let base = cost_model(&[], Decimal::from(100), Decimal::ONE);
-        let m = |fills: u32, mean: i64| Some(MeasuredSlippage { fills, mean_bp: Decimal::from(mean) });
+        let m = |fills: u32, mean: i64| {
+            Some(MeasuredSlippage {
+                fills,
+                mean_bp: Decimal::from(mean),
+            })
+        };
         // Under 50 fills: no change.
         let r = with_measured_slippage(base.clone(), m(49, 9), None, m(49, 9));
-        assert_eq!((r.slippage_bp, r.stop_slippage_bp), (Decimal::TWO, Decimal::from(5)));
+        assert_eq!(
+            (r.slippage_bp, r.stop_slippage_bp),
+            (Decimal::TWO, Decimal::from(5))
+        );
         // Lower than the constants: never lowers.
         let r = with_measured_slippage(base.clone(), m(50, -4), m(80, 1), m(50, 3));
-        assert_eq!((r.slippage_bp, r.stop_slippage_bp), (Decimal::TWO, Decimal::from(5)));
+        assert_eq!(
+            (r.slippage_bp, r.stop_slippage_bp),
+            (Decimal::TWO, Decimal::from(5))
+        );
         // Higher: raises; entries and market exits share slippage_bp, so the larger mean wins.
         let r = with_measured_slippage(base.clone(), m(50, 3), m(60, 4), m(50, 7));
-        assert_eq!((r.slippage_bp, r.stop_slippage_bp), (Decimal::from(4), Decimal::from(7)));
+        assert_eq!(
+            (r.slippage_bp, r.stop_slippage_bp),
+            (Decimal::from(4), Decimal::from(7))
+        );
         // Nothing else moves.
         assert_eq!(r.half_spread_bp, base.half_spread_bp);
         assert_eq!(r.fee_per_execution, base.fee_per_execution);

@@ -113,6 +113,10 @@ const FEED: &str = brokers::alpaca_daily::FEED;
 /// The implementations the daily engine replays; every other Market version is intraday.
 pub const DAILY_IMPLEMENTATIONS: [&str; 2] = ["daily_reversal", "relative_strength"];
 
+/// Rare-event daily implementations calibrated once over the job's symbol group
+/// (`calibration::pool`, decision D-P, paper only), never per symbol.
+pub const POOLED_IMPLEMENTATIONS: [&str; 1] = ["gap_drift"];
+
 /// `valid_days` is capped at four weeks, as for the intraday job.
 const MAX_VALID_DAYS: u32 = 28;
 
@@ -183,7 +187,10 @@ pub async fn run(
             .map_err(|e| anyhow::anyhow!("strategy manifests: {e}"))?;
     let daily_versions: Vec<_> = all
         .into_iter()
-        .filter(|m| DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str()))
+        .filter(|m| {
+            DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str())
+                || POOLED_IMPLEMENTATIONS.contains(&m.implementation.as_str())
+        })
         .collect();
     let manifests: Vec<_> = if args.versions.is_empty() {
         daily_versions
@@ -201,6 +208,9 @@ pub async fn run(
     if manifests.is_empty() {
         anyhow::bail!("no daily Market strategy version to calibrate");
     }
+    let (pooled, manifests): (Vec<_>, Vec<_>) = manifests
+        .into_iter()
+        .partition(|m| POOLED_IMPLEMENTATIONS.contains(&m.implementation.as_str()));
     let calendar: Vec<NaiveDate> = days
         .values()
         .flat_map(|v| v.iter().map(|b| b.start.date_naive()))
@@ -277,8 +287,17 @@ pub async fn run(
     let prior_family = {
         let mut t = tx::scoped_read(pool, args.tenant).await?;
         let n = cal::family_for(&mut t, eval_from, eval_to, &excluding, now).await?;
+        // Unexpired pooled lineages count too: more lineages only raise the bar.
+        let pooled_lineages: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT (strategy_version_id, label_group))
+               FROM desk.pooled_calibration
+              WHERE tenant_id = desk.current_tenant() AND valid_until > $1",
+        )
+        .bind(now)
+        .fetch_one(&mut *t)
+        .await?;
         t.commit().await?;
-        n
+        n + u32::try_from(pooled_lineages)?
     };
 
     let mut report = CalibrateReport::default();
@@ -289,8 +308,83 @@ pub async fn run(
         }
         return Ok(report);
     }
-    let bodies = daily::calibrate(&pairs, &params, args.seed, prior_family, &calendar)
-        .map_err(|e| anyhow::anyhow!("calibrate daily: {e}"))?;
+    let bodies = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        daily::calibrate(&pairs, &params, args.seed, prior_family, &calendar)
+            .map_err(|e| anyhow::anyhow!("calibrate daily: {e}"))?
+    };
+    // D-P: each pooled version once over every symbol with bars (the recorded group, ascending),
+    // with the widest member cost model. Stored apart, paper only, never approved.
+    let members: Vec<(&str, &[market::Bar])> = days
+        .iter()
+        .map(|(s, b)| (s.as_str(), b.as_slice()))
+        .collect();
+    if !pooled.is_empty() && members.len() < 2 && manifests.is_empty() {
+        anyhow::bail!("a pooled calibration needs at least two symbols with daily bars");
+    }
+    if !pooled.is_empty() && members.len() >= 2 {
+        let symbols: Vec<String> = days.keys().cloned().collect();
+        let mut pools = Vec::new();
+        for m in &pooled {
+            let Some(cost) = days
+                .keys()
+                .map(|s| {
+                    let (samples, median_close) = &costs[s];
+                    measured(calibration::cost::cost_model(
+                        samples,
+                        *median_close,
+                        m.cost_assumptions.fee_per_execution,
+                    ))
+                })
+                .max_by_key(|c| c.half_spread_bp + c.slippage_bp)
+            else {
+                continue;
+            };
+            pools.push(calibration::pool::Pool {
+                manifest: m,
+                members: &members,
+                cost,
+                feed: &feed,
+                universe_size,
+            });
+        }
+        let pooled_bodies =
+            // this job's single-symbol passes join the pooled family
+            calibration::pool::calibrate(
+                &pools,
+                &params,
+                args.seed,
+                prior_family + bodies.iter().filter(|b| b.model_support).count() as u32,
+                &calendar,
+            )
+                .map_err(|e| anyhow::anyhow!("calibrate pooled: {e}"))?;
+        for body in &pooled_bodies {
+            let created = if args.dry_run {
+                false
+            } else {
+                let mut t = tx::scoped(pool, args.tenant).await?;
+                let (_, created) =
+                    storage::pooled_calibration::insert(&mut t, args.connection, &symbols, body)
+                        .await?;
+                t.commit().await?;
+                created
+            };
+            report.pairs.push(PairReport {
+                label: body.label(),
+                symbol: body.symbol.clone(),
+                strategy_version_id: body.strategy_version_id.clone(),
+                trades: body.sample_size,
+                ev_net: body.ev_net,
+                lower_bound: body.lower_bound,
+                es95: body.es95,
+                score_bp: score_bp(body),
+                model_support: body.model_support,
+                support_reasons: body.support_reasons.clone(),
+                created,
+            });
+        }
+    }
     for body in &bodies {
         let created = if args.dry_run {
             false

@@ -99,6 +99,78 @@ async fn daily_calibrations_are_stored_once_and_idempotent(owner: PgPool) {
     assert!(run(&worker, &strategies(), bad, &days).await.is_err());
 }
 
+/// D-P: gap-drift@1 is calibrated once over the job's symbol group, stored apart in
+/// `desk.pooled_calibration` (never in `desk.calibration`), and idempotent per digest.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn gap_drift_is_calibrated_once_over_the_group_and_stored_apart(owner: PgPool) {
+    let seed = seeded(&owner).await;
+    let worker = role_pool(&owner, "desk_worker").await;
+    let args = CalibrateDailyArgs {
+        tenant: seed.ids.tenant,
+        connection: seed.ids.connections[1],
+        versions: vec!["gap-drift@1".into()],
+        seed: 42,
+        valid_days: 28,
+        dry_run: false,
+        fills: None,
+    };
+    let days = BTreeMap::from([("QQQ".to_string(), spy()), ("SPY".to_string(), spy())]);
+    let first = run(&worker, &strategies(), args.clone(), &days)
+        .await
+        .unwrap();
+    assert_eq!(first.pairs.len(), 1, "{:?}", first.pairs);
+    let p = &first.pairs[0];
+    assert_eq!(
+        (p.symbol.as_str(), p.strategy_version_id.as_str(), p.created),
+        ("QQQ+SPY", "gap-drift@1", true)
+    );
+    let again = run(&worker, &strategies(), args.clone(), &days)
+        .await
+        .unwrap();
+    assert!(!again.pairs[0].created, "same inputs, same digest");
+    let rows: Vec<(Vec<String>, String)> =
+        sqlx::query_as("SELECT symbols, method_version FROM desk.pooled_calibration")
+            .fetch_all(&owner)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            vec!["QQQ".to_string(), "SPY".to_string()],
+            "calib-pd@1".to_string()
+        )]
+    );
+    let single: i64 = sqlx::query_scalar("SELECT count(*) FROM desk.calibration")
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        single, 0,
+        "a pooled calibration never lands where live approval reads"
+    );
+    // Fresh, so the discovery scan does not recalibrate it until it nears expiry.
+    let until: DateTime<Utc> =
+        sqlx::query_scalar("SELECT valid_until FROM desk.pooled_calibration")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    let mut t = tx::scoped_read(&worker, seed.ids.tenant).await.unwrap();
+    assert!(
+        storage::pooled_calibration::fresh(&mut t, "gap-drift@1", until - Duration::days(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage::pooled_calibration::fresh(&mut t, "gap-drift@1", until)
+            .await
+            .unwrap()
+    );
+    t.commit().await.unwrap();
+    // One symbol cannot be pooled: refused, not silently empty.
+    let one = BTreeMap::from([("SPY".to_string(), spy())]);
+    assert!(run(&worker, &strategies(), args, &one).await.is_err());
+}
+
 /// Alpaca's bars response for `symbols`: weekday daily bars stamped at New York midnight, each
 /// symbol trending by its own step so the peer group has a strict ranking.
 fn venue_body(symbols: &[&str]) -> serde_json::Value {

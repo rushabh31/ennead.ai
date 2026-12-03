@@ -499,7 +499,16 @@ async fn half_the_drawdown_limit_halves_the_planned_loss_of_sizing(pool: PgPool)
     assert_eq!(below.quantity, 40);
     let (_, p) = sized("100", 2002).await;
     assert!(p.quantity < 40, "quantity {}", p.quantity);
-    assert!(p.planned_loss <= rust_decimal::Decimal::new(1250, 2), "{}", p.planned_loss);
+    assert!(
+        p.planned_loss <= rust_decimal::Decimal::new(1250, 2),
+        "{}",
+        p.planned_loss
+    );
     let out = d.submit_as(p, None).await.unwrap();
-    assert_eq!(out.status, DecisionStatus::PendingApproval, "{:?}", out.gate_message);
+    assert_eq!(
+        out.status,
+        DecisionStatus::PendingApproval,
+        "{:?}",
+        out.gate_message
+    );
 }

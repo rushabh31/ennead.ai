@@ -143,7 +143,9 @@ fn bonferroni_counts_the_pooled_family() {
     let dates = calendar(90);
     let (a, b, c) = (member(&dates, 0), member(&dates, 7), member(&dates, 3));
     let alone = run(&[("AAA", &a), ("BBB", &b)], 0, &dates);
-    assert!(!alone.support_reasons.contains(&"selection_failed".to_string()));
+    assert!(!alone
+        .support_reasons
+        .contains(&"selection_failed".to_string()));
     assert_eq!(alone.family_size, 1);
     // prior lineages on the same window count
     assert_eq!(run(&[("AAA", &a), ("BBB", &b)], 3, &dates).family_size, 4);

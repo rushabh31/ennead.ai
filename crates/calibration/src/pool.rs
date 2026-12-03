@@ -10,21 +10,15 @@
 //! thin data, price range, capacity) must hold for the worst member. A pooled body is never
 //! usable live: it is stored apart from `desk.calibration` (0042) and nothing approves it.
 //!
-//! The initial stop is the manifest's volatility stop (firm review #9,
-//! [`strategy::manifest::atr_stop_offset_bp`]) computed from the bars up to the signal day, or the
-//! fixed `relative_exit` offset for a version without one. Otherwise the replay is the daily
-//! engine's ([`crate::daily`]): entry at the next open, time stop in sessions at the open, stop on
-//! the day's low with a gap filled at the open. Pure: no IO, no clock.
-use crate::daily::{week_of, weekly_sessions, MAX_HOLD};
-use crate::fill::{ceil_cent, close_rule_fill, stop_fill};
+//! Each member is replayed by the daily engine ([`crate::daily::backtest`]), whose initial stop is the
+//! manifest's volatility stop (firm review #9) where it has one. Pure: no IO, no clock.
+use crate::daily::{week_of, weekly_sessions};
 use crate::run;
 use crate::types::{
-    Backtest, CalibrationBody, CalibrationError, CostModel, ExitLeg, MethodParams, PairData,
-    SessionBars, Trade,
+    Backtest, CalibrationBody, CalibrationError, CostModel, MethodParams, PairData, SessionBars,
+    Trade,
 };
-use chrono::{Duration, NaiveDate};
-use execution::exit_resolve::resolve_exit_policy;
-use execution::EntryFill;
+use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::collections::BTreeMap;
 
@@ -62,11 +56,8 @@ pub fn group_label(symbols: &[&str]) -> String {
     symbols.join("+")
 }
 
-fn day(b: &market::Bar) -> NaiveDate {
-    b.start.date_naive()
-}
-
-/// Replays one member. Same rules as [`crate::daily::backtest`], with the volatility stop.
+/// Replays one member: the daily engine ([`crate::daily::backtest`], which applies the volatility
+/// stop) with no peers and the pool's one cost model.
 pub fn backtest_member(
     manifest: &strategy::StrategyManifest,
     symbol: &str,
@@ -74,165 +65,18 @@ pub fn backtest_member(
     cost: &CostModel,
     params: &MethodParams,
 ) -> Result<Backtest, CalibrationError> {
-    let id = &manifest.strategy_version_id;
-    let rel: execution::RelativeExitPolicy = manifest
-        .relative_exit
-        .as_ref()
-        .and_then(|r| serde_json::to_value(r).ok())
-        .and_then(|v| serde_json::from_value(v).ok())
-        .ok_or_else(|| CalibrationError::NoRelativeExit(id.clone()))?;
-    if days.windows(2).any(|w| day(&w[0]) >= day(&w[1])) {
-        return Err(CalibrationError::Unordered);
-    }
-    let hold = manifest
-        .parameters
-        .get(MAX_HOLD)
-        .map(|p| p.value)
-        .filter(|v| v.fract().is_zero() && *v >= Decimal::ONE && *v <= Decimal::TEN)
-        .and_then(|v| rust_decimal::prelude::ToPrimitive::to_usize(&v));
-    let quantity = manifest.sizing.sizing_ceiling_qty;
-    let entry_cost =
-        Decimal::ONE + (cost.half_spread_bp + cost.slippage_bp) / Decimal::from(10_000);
-    let (mut signals, mut unfilled, mut unresolved) = (0u32, 0u32, 0u32);
-    let mut trades = Vec::new();
-    // (entry day, entry price, stop, exit leg once closed)
-    let mut open: Option<(u32, Decimal, Decimal)> = None;
-    for (i, bar) in days.iter().enumerate() {
-        let idx = u32::try_from(i).map_err(|_| CalibrationError::Overflow)?;
-        if let Some((entry_day, entry_price, stop)) = open {
-            let held = i - entry_day as usize;
-            let exit = if held >= hold.unwrap_or(usize::MAX) {
-                Some((
-                    "time_stop",
-                    close_rule_fill(Some(bar.open), bar.close, cost),
-                ))
-            } else if let Some(px) = stop_fill(stop, bar, cost) {
-                Some(("stop", px))
-            } else if i + 1 == days.len() {
-                Some(("data_end", close_rule_fill(None, bar.close, cost)))
-            } else {
-                None
-            };
-            if let Some((rule, price)) = exit {
-                let leg = ExitLeg {
-                    rule: rule.into(),
-                    bar: idx,
-                    quantity,
-                    price,
-                };
-                trades.push(finish(
-                    entry_day,
-                    entry_price,
-                    quantity,
-                    leg,
-                    days,
-                    params,
-                    cost,
-                )?);
-                open = None;
-            }
-        }
-        if open.is_some() || (i + 1) < manifest.warmup_bars as usize {
-            continue;
-        }
-        let atr_stop = strategy::manifest::atr_stop_offset_bp(manifest, &days[..=i]);
-        let fs = features::FeatureSet {
-            snapshot_id: "calibration-pool".into(),
-            instrument_id: symbol.to_string(),
-            window_end: bar.start + Duration::days(1),
-            lookback_bars: idx + 1,
-            warmup_ok: true,
-            quality_flags: Vec::new(),
-            values: atr_stop
-                .map(|v| features::FeatureValue {
-                    computation_id: "calibration-pool".into(),
-                    name: strategy::manifest::ATR_STOP_FEATURE.into(),
-                    value: v,
-                    unit: "bp".into(),
-                })
-                .into_iter()
-                .collect(),
-        };
-        if strategy::market_signal(manifest, &days[..=i], &fs).is_err() {
-            continue;
-        }
-        signals += 1;
-        let Some(next) = days.get(i + 1) else {
-            unfilled += 1;
-            continue;
-        };
-        if hold.is_none() {
-            unresolved += 1;
-            continue;
-        }
-        let fill = ceil_cent(next.open * entry_cost);
-        let mut rel = rel.clone();
-        if let Some(off) = atr_stop {
-            rel.protective_stop.offset_bp = off;
-        }
-        let fills = [EntryFill {
-            quantity,
-            price: fill,
-        }];
-        let tick = Decimal::new(1, 2);
-        match resolve_exit_policy(&rel, &fills, tick, manifest.sizing.lot_size, 0, u32::MAX) {
-            Ok(p) => open = Some((idx + 1, fill, p.protective_stop.trigger)),
-            Err(_) => unresolved += 1,
-        }
-    }
-    let mut volumes: Vec<i64> = days.iter().map(|b| b.volume).collect();
-    volumes.sort_unstable();
-    let p10 = volumes
-        .get(volumes.len().div_ceil(10).max(1) - 1)
-        .copied()
-        .unwrap_or(0);
-    Ok(Backtest {
-        trades,
-        signals,
-        unfilled,
-        unresolved,
-        late: 0,
-        median_coverage_pct: Decimal::ZERO, // set against the job calendar by `calibrate`
-        p10_bar_volume: p10,
-        median_close: median(days.iter().map(|b| b.close).collect()),
-    })
-}
-
-/// A closed position as a trade normalised to the reserved capital (the daily engine's rule).
-fn finish(
-    entry_day: u32,
-    entry_price: Decimal,
-    quantity: i64,
-    leg: ExitLeg,
-    days: &[market::Bar],
-    params: &MethodParams,
-    cost: &CostModel,
-) -> Result<Trade, CalibrationError> {
-    let q = Decimal::from(quantity);
-    let basis = q
-        .checked_mul(entry_price)
-        .ok_or(CalibrationError::Overflow)?;
-    let gross = q
-        .checked_mul(leg.price)
-        .and_then(|p| p.checked_sub(basis))
-        .ok_or(CalibrationError::Overflow)?;
-    let scaled = gross
-        .checked_mul(params.reserved_capital)
-        .and_then(|v| v.checked_div(basis))
-        .ok_or(CalibrationError::Overflow)?;
-    let fees = cost.fee_per_execution * Decimal::TWO;
-    Ok(Trade {
-        session: week_of(day(&days[entry_day as usize])),
-        signal_bar: entry_day - 1,
-        entry_bar: entry_day,
-        exit_bar: leg.bar,
-        quantity,
-        entry_price,
-        gross_usd: gross,
-        executions: 2,
-        net_per_reserved: scaled - fees,
-        exits: vec![leg],
-    })
+    crate::daily::backtest(
+        &crate::daily::DailyPair {
+            symbol,
+            manifest,
+            days,
+            peers: &[],
+            cost: cost.clone(),
+            feed: "",
+            universe_size: 0,
+        },
+        params,
+    )
 }
 
 fn median(mut v: Vec<Decimal>) -> Decimal {

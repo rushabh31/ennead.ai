@@ -94,6 +94,14 @@ pub struct MarketTerms {
         with = "rust_decimal::serde::str_option"
     )]
     pub gap: Option<Decimal>,
+    /// Firm review #9: the selected version's volatility stop offset (bp, negative) from the
+    /// stored daily bars at start. Absent, and not serialised, for a version with a fixed stop.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub atr_stop_bp: Option<Decimal>,
 }
 
 impl MarketTerms {
@@ -182,6 +190,7 @@ pub fn resolved_exit(
     quantity: i64,
     entry_bar: u32,
     session_close_bar: u32,
+    atr_stop_bp: Option<Decimal>,
 ) -> Result<ExitPolicy, Unpriced> {
     let rel = manifest.relative_exit.as_ref().ok_or_else(|| {
         unpriced(
@@ -190,9 +199,18 @@ pub fn resolved_exit(
         )
     })?;
     // Same JSON shape in both crates (they do not depend on each other).
-    let rel: execution::RelativeExitPolicy = serde_json::to_value(rel)
+    let mut rel: execution::RelativeExitPolicy = serde_json::to_value(rel)
         .and_then(serde_json::from_value)
         .map_err(|e| unpriced("NO_RELATIVE_EXIT", format!("relative exit: {e}")))?;
+    // #9: a volatility-stop version sizes from its ATR stop, never from the fixed cap.
+    if manifest.atr_stop().is_some() {
+        rel.protective_stop.offset_bp = atr_stop_bp.ok_or_else(|| {
+            unpriced(
+                "ATR_STOP_UNAVAILABLE",
+                "The volatility stop cannot be measured from the stored daily bars.",
+            )
+        })?;
+    }
     resolve_exit_policy(
         &rel,
         &[EntryFill {
@@ -279,6 +297,7 @@ pub fn sizing_input(
         lite.sizing_ceiling_qty.max(1),
         terms.entry_bar,
         terms.session_close_bar,
+        terms.atr_stop_bp,
     )?
     .protective_stop
     .trigger;
@@ -367,6 +386,7 @@ pub fn recompute(
             sizing.quantity,
             terms.entry_bar,
             terms.session_close_bar,
+            terms.atr_stop_bp,
         ) {
             Ok(policy) => Some(policy),
             Err(u) => return none(&u.code, u.message),

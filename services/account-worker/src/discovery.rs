@@ -534,10 +534,13 @@ pub struct Schedule {
     pub rank: Vec<String>,
     /// Calibrated by `calibrate_daily` (paper evidence only; never ranked here).
     pub daily: Vec<String>,
+    /// The pooled ones among `daily` (D-P): due on their own `desk.pooled_calibration` rows,
+    /// never per symbol.
+    pub pooled: Vec<String>,
 }
 
-/// The [`Schedule`] of the `followed` version ids among the Market `manifests`. Pure. A daily-horizon
-/// version outside the daily engine (the pooled `gap-drift@1`) is neither: its own job calibrates it.
+/// The [`Schedule`] of the `followed` version ids among the Market `manifests`. Pure. The pooled
+/// `gap-drift@1` is scheduled with the daily versions: `calibrate_daily` calibrates it over the group.
 pub fn schedule(manifests: &[strategy::StrategyManifest], followed: &BTreeSet<String>) -> Schedule {
     let mut s = Schedule::default();
     for m in manifests
@@ -545,8 +548,14 @@ pub fn schedule(manifests: &[strategy::StrategyManifest], followed: &BTreeSet<St
         .filter(|m| followed.contains(&m.strategy_version_id))
     {
         let id = m.strategy_version_id.clone();
-        if crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str()) {
+        let imp = m.implementation.as_str();
+        if crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&imp)
+            || crate::calibrate_daily::POOLED_IMPLEMENTATIONS.contains(&imp)
+        {
             if !research_frozen(m) {
+                if crate::calibrate_daily::POOLED_IMPLEMENTATIONS.contains(&imp) {
+                    s.pooled.push(id.clone());
+                }
                 s.daily.push(id);
             }
         } else if research_frozen(m) {
@@ -812,6 +821,7 @@ async fn scan_body(
         .map(|f| f.symbol.as_str())
         .collect();
     let mut need = Vec::new();
+    let mut watched = Vec::new();
     for symbol in &watch {
         // Live: never backfill a symbol the live ingest does not already list.
         if env == Environment::Live
@@ -820,6 +830,7 @@ async fn scan_body(
         {
             continue;
         }
+        watched.push(symbol.clone());
         let views = storage::calibration::list(
             pool,
             cfg.tenant,
@@ -837,9 +848,27 @@ async fn scan_body(
                     && c.row.valid_until > now + Duration::days(1)
             })
         };
-        if !versions.daily.iter().all(|v| valid(v)) {
+        if !versions
+            .daily
+            .iter()
+            .filter(|v| !versions.pooled.contains(v))
+            .all(|v| valid(v))
+        {
             need.push(symbol.clone());
         }
+    }
+    // A pooled version is due on its own rows; then the whole watched group is recalibrated.
+    let mut pooled_due = false;
+    if !versions.pooled.is_empty() {
+        let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+        for v in &versions.pooled {
+            let after = now + Duration::days(1);
+            pooled_due |= !storage::pooled_calibration::fresh(&mut t, v, after).await?;
+        }
+        t.commit().await?;
+    }
+    if pooled_due && need.is_empty() {
+        need = watched;
     }
     set_state(
         pool,
@@ -1115,7 +1144,11 @@ mod tests {
         .unwrap();
         let (got, _) = following_versions(&worker, &cfg, &dir).await.unwrap();
         assert_eq!(got.rank, minute);
-        assert_eq!(got.daily, ["daily-reversal@1", "relative-strength@1"]);
+        // gap-drift@1 is calibrated by the daily job too, pooled over the group (D-P).
+        assert_eq!(
+            got.daily,
+            ["daily-reversal@1", "gap-drift@1", "relative-strength@1"]
+        );
     }
 
     /// Firm review #2: a 1-minute family is ranked but not scheduled; a daily one is scheduled
@@ -1137,7 +1170,15 @@ mod tests {
             Schedule {
                 rank: vec!["event-continuation@6".into()],
                 daily: vec!["daily-reversal@1".into()],
+                pooled: vec![],
             }
+        );
+        // D-P: gap-drift@1 is daily and pooled, so it is due on its own rows.
+        let pooled: BTreeSet<String> = ["gap-drift@1".to_string()].into();
+        let s = schedule(&market, &pooled);
+        assert_eq!(
+            (s.daily.clone(), s.pooled),
+            (vec!["gap-drift@1".to_string()], s.daily)
         );
         // A daily-engine version marked intraday would be frozen too.
         let mut minute = by_id("daily-reversal@1").clone();

@@ -344,6 +344,15 @@ fn daily_features(
 ) -> features::FeatureSet {
     use strategy::signals::relative_strength::{peer_rank_feature, PEER_RANK};
     let mut values = Vec::new();
+    // #9: the volatility stop, as `calibration::daily::backtest` builds it.
+    if let Some(v) = strategy::manifest::atr_stop_offset_bp(m, days) {
+        values.push(features::FeatureValue {
+            computation_id: "market-daily".into(),
+            name: strategy::manifest::ATR_STOP_FEATURE.into(),
+            value: v,
+            unit: "bp".into(),
+        });
+    }
     if let Some(last) = days.last() {
         if m.feature_dependencies.iter().any(|f| f == PEER_RANK) {
             let peers: Vec<(&str, &[market::Bar])> = peers
@@ -941,6 +950,13 @@ async fn start_in_tx(
             .map(|m| overnight_sessions(m).unwrap_or(0))
     });
     let gap = hold_sessions.and_then(|_| daily_gap(&daily));
+    // #9: the selected version's volatility stop from the same stored daily bars.
+    let atr_stop_bp = selected.as_ref().and_then(|sel| {
+        manifests
+            .iter()
+            .find(|m| m.strategy_version_id == sel.strategy_version)
+            .and_then(|m| strategy::manifest::atr_stop_offset_bp(m, &daily))
+    });
     // What the proposal is priced from (`market_proposal`), fixed by the server at start.
     let terms = MarketTerms {
         symbol: symbol.to_string(),
@@ -954,6 +970,7 @@ async fn start_in_tx(
         selected: selected.clone(),
         hold_sessions,
         gap,
+        atr_stop_bp,
     };
     // A Market snapshot holds tenant-private facts (the connection, its quote and news), so it is
     // never written to the global `desk.snapshot` table: it lives in the run's own (RLS-scoped)

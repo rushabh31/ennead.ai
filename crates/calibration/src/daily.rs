@@ -143,6 +143,16 @@ pub fn backtest(pair: &DailyPair<'_>, params: &MethodParams) -> Result<Backtest,
                 });
             }
         }
+        // #9: a volatility stop is computed from the bars so far (the market run does the same).
+        let atr_stop = strategy::manifest::atr_stop_offset_bp(manifest, &days[..=i]);
+        if let Some(v) = atr_stop {
+            values.push(features::FeatureValue {
+                computation_id: "calibration-daily".into(),
+                name: strategy::manifest::ATR_STOP_FEATURE.into(),
+                value: v,
+                unit: "bp".into(),
+            });
+        }
         let fs = features::FeatureSet {
             snapshot_id: "calibration-daily".into(),
             instrument_id: pair.symbol.to_string(),
@@ -165,6 +175,10 @@ pub fn backtest(pair: &DailyPair<'_>, params: &MethodParams) -> Result<Backtest,
             continue;
         }
         let fill = ceil_cent(next.open * (Decimal::ONE + h + s));
+        let mut rel = rel.clone();
+        if let Some(off) = atr_stop {
+            rel.protective_stop.offset_bp = off;
+        }
         let Ok(policy) = resolve_exit_policy(
             &rel,
             &[EntryFill {

@@ -42,6 +42,7 @@ pub mod orders; // B2
 pub mod orders_bulk; // BE-GUARDS
 pub mod orders_read; // BE-ROOM
 pub mod plan_options; // Ennead_8 A3
+pub mod pooled_calibration; // firm review #2, D-P (paper only)
 pub mod positions; // B1
 pub mod profiles; // D
 pub mod providers; // D
