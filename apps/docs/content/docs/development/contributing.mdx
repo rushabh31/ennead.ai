@@ -3,6 +3,70 @@ title: "Contributing"
 description: "The workflow, locked-build rules, protected files and reporting format every change to the desk follows."
 ---
 
+`CONTRIBUTING.md` at the repo root is the short version for outside contributors; this page adds the rules for agents working on the shared machine. The project is MIT licensed (`LICENSE`).
+
+## Pull requests and CI
+
+<Steps>
+
+<Step>
+
+Fork the repo and branch from `main`. `main` is the only long-lived branch; there are no release or develop branches, and releases are tags on `main`.
+
+</Step>
+
+<Step>
+
+Make one focused change with tests, and run the checks for the areas you touched (see [testing](/docs/development/testing)).
+
+</Step>
+
+<Step>
+
+Open a pull request against `main` and fill in `.github/pull_request_template.md`: what and why, how it was checked (commands and counts), and a checklist (tests, Decimal money, no unannounced change to `contracts/`, frozen migrations or `docs/requirements/`, no loosened live gate, no secrets).
+
+</Step>
+
+<Step>
+
+GitHub Actions (`.github/workflows/ci.yml`) must pass the single required check **CI ok**, and a maintainer must approve. Maintainers merge. `.github/CODEOWNERS` assigns every path to the maintainer.
+
+</Step>
+
+</Steps>
+
+### What CI runs
+
+`ci.yml` runs on every pull request, on pushes to `main`, in the merge queue, and when called by the release workflow. **CI ok** passes only if none of these jobs failed or was cancelled:
+
+| Job | Checks |
+|---|---|
+| Rust format, clippy, release features | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, the same clippy for `brokers --features testkit`, and `scripts/check-release-features.sh` (no `testkit` or `wiremock` in the `deskctl`, `desk-api` or `account-worker` dependency trees) |
+| Rust tests (unit, DB, acceptance) | `cargo test --workspace --locked --no-fail-fast` and `cargo test -p brokers --features testkit --locked` against a Postgres 16 service, with the `desk_api`, `desk_worker` and `desk_research` roles and `desk_dev` created as `scripts/dev-db.sh` does. The research worker is installed with `uv sync --frozen` because acceptance tests start it |
+| Research worker | `ruff check`, `ruff format --check`, `mypy src`, `pytest -q` |
+| Contracts | `python tests/contract/validate_contracts.py` |
+| Web | `pnpm gen:api` must leave `src/api/schema.d.ts` unchanged, then `pnpm typecheck`, `pnpm test`, `pnpm build` and Playwright `--project=normalizer --project=structure` |
+| Docs site build | `pnpm build` in `apps/docs` |
+
+### The git hook
+
+Turn it on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+`.githooks/pre-commit` checks only staged files. It refuses `.env` files, anything under `deploy/secrets/`, and `.pem` or `.key` files; runs `rustfmt --edition 2021 --check` on staged `.rs` files; and runs `ruff format --check` and `ruff check` on staged research-worker `.py` files. CI still runs everything.
+
+### Commits, labels and releases
+
+- Subject as `Area: what changed`, for example `Desk: market times in New York time`. One logical change per commit.
+- Label the pull request (`feature`, `bug`, `docs`, `breaking`, `live-trading`, `security`). `.github/release.yml` groups release notes by label; `skip-changelog` and Dependabot pull requests are left out. Pull requests that touch live routing get `live-trading` and extra review.
+- Dependency updates come from Dependabot (`.github/dependabot.yml`: weekly, grouped, for GitHub Actions, cargo, uv in `services/research-worker`, and npm in `apps/desk-web` and `apps/docs`) or a dedicated pull request. Each still has to pass CI and review.
+- Releases follow semantic versioning. A maintainer pushes a tag such as `v0.4.0` on `main`; `.github/workflows/release.yml` reruns the full CI, checks that the tag is on `main`, and publishes a GitHub Release with generated notes. A tag with a suffix (`v0.4.0-rc.1`) becomes a pre-release.
+- `.github/workflows/docs-pages.yml` builds `apps/docs` as a static export and publishes it to GitHub Pages when `apps/docs/**` changes on `main`.
+- Report vulnerabilities privately (`SECURITY.md`), never in a public issue.
+
 ## Environment
 
 ```bash

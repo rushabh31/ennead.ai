@@ -68,4 +68,6 @@ If `selected` is empty the run abstains with the strongest rejection (for exampl
 
 ## Market runs
 
-A Market run has no fixture pairs. The scoring source is `storage::scoring`: `NoCalibration` is the default, so with no calibration the run abstains with `NO_MODEL_SUPPORT`. A qualifying calibration builds the proposal from the run's own snapshot in `storage::market_proposal`: the entry limit is the latest ask and exits resolve from `relative_exit` at that limit.
+A Market run has no fixture pairs. The scoring source is `storage::scoring`. The production default is `StoredOrNone`: the run loads the tenant's usable stored calibrations inside its own transaction (`calibration::load_for_run`). With none usable it behaves exactly like `NoCalibration`: every pair is skipped with `NO_MODEL_SUPPORT` (no calibrated model for this pair) and the run abstains. No score is invented, and fixture numbers are never copied onto real symbols. A usable calibration builds the proposal from the run's own snapshot in `storage::market_proposal`: the entry limit is the latest ask and exits resolve from `relative_exit` at that limit.
+
+Which real symbols reach a Market run at all is decided earlier, by the daily [candidate discovery](/docs/trading/candidate-discovery) scan.

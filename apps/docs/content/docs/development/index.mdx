@@ -11,6 +11,7 @@ This section is for engineers who change the desk. It covers the rules every cha
 - Builds are locked: `--locked` for cargo, `--frozen` for uv, `--frozen-lockfile` for pnpm. Dependency manifests and lock files change only when asked.
 - Run the smallest correct set of checks for the files you touched (the `verify` skill maps paths to commands). Do not run `cargo test --workspace` or `make ci` on the shared machine unless you are the sole builder.
 - Write the failing test first for any reducer, gate, scorer or ledger change, and assert against golden values in `contracts/test-vectors/*.json`.
+- Changes reach `main` through a pull request. GitHub Actions must report the single required check "CI ok", and a maintainer merges. See [contributing](/docs/development/contributing).
 - Live trading stays off by default and gated. Nothing you write may weaken the gates. Alpaca live has never been exercised against the real service.
 
 ## Pages
@@ -18,7 +19,7 @@ This section is for engineers who change the desk. It covers the rules every cha
 <Cards>
 
 <Card title="Contributing" href="/docs/development/contributing">
-Workflow, locked builds, files you must not edit, and the report format.
+Pull requests, CI, the git hook, releases, locked builds, files you must not edit, and the report format.
 </Card>
 
 <Card title="Testing" href="/docs/development/testing">
@@ -55,7 +56,7 @@ When you need a fact, look it up in this order and do not guess:
 
 <Callout type="info" title="Where the docs and the code disagree">
 
-The code and `contracts/` are the ground truth. Some wording in `CLAUDE.md` is older than the tree: it says migrations `0001`-`0006` are frozen and, elsewhere, `0001`-`0008`. The repository now has migrations through `0024`. See [new migration](/docs/development/new-migration).
+The code and `contracts/` are the ground truth. Some wording in `CLAUDE.md` is older than the tree: it says migrations `0001`-`0006` are frozen and, elsewhere, `0001`-`0008`. The repository now has migrations through `0035`, and every existing migration is treated as immutable. See [new migration](/docs/development/new-migration).
 
 </Callout>
 

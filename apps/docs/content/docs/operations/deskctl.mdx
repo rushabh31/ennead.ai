@@ -3,14 +3,16 @@ title: "deskctl"
 description: "Complete reference for the deskctl command line, with every subcommand and flag as defined in apps/deskctl/src/main.rs."
 ---
 
-`deskctl` is one binary (crate `apps/deskctl`) that plays two roles. Inside the containers it is the entry point: `serve` runs the API and the embedded UI, `worker` runs the account worker, `migrate` prepares the database, `health` is the container health check. On the host it is the operator's control tool: `init`, `doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market`, `backup` and `restore`.
+`deskctl` is one binary (crate `apps/deskctl`) that plays two roles. Inside the containers it is the entry point: `serve` runs the API and the embedded UI, `worker` runs the account worker, `migrate` prepares the database, `health` is the container health check. On the host it is the operator's control tool: `init`, `doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market`, `calibrate`, `live-check`, `live revoke`, `worker-health`, `backup` and `restore`.
 
 ```bash
 deskctl --help
 deskctl <command> --help
 ```
 
-Source files: `apps/deskctl/src/main.rs` (clap definitions), `api.rs` (host commands that call the API), `compose.rs` (Compose access, backup, restore), `init.rs`, `migrate.rs`.
+Source files: `apps/deskctl/src/main.rs` (clap definitions), `api.rs` (host commands that call the API), `compose.rs` (Compose access, backup, restore), `init.rs`, `migrate.rs`, `calibrate.rs`, `discover.rs`, `live.rs` (live pre-flight and live health rows).
+
+No `deskctl` command unlocks live, sends an entry or enables live broker egress. Only a person types GO LIVE in the app.
 
 ## Global option
 
@@ -26,14 +28,16 @@ Source files: `apps/deskctl/src/main.rs` (clap definitions), `api.rs` (host comm
 | `migrate`, `register-setup-token` | in a container, or on a dev machine | PostgreSQL directly, as the owner role |
 | `health --local` | in the API container | `http://127.0.0.1:8080/v1/health` |
 | `init` | host | the filesystem only |
-| `doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market universe`, `market status` | host | the public API (`/v1`) |
-| `market poll-once` | host or worker environment | PostgreSQL and the Alpaca data API, with the worker's own configuration (no API call) |
+| `doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market universe`, `market status`, `live revoke`, `worker-health` | host | the public API (`/v1`) |
+| `market poll-once`, `market discover`, `calibrate` | worker environment (for example `docker compose ... exec -T account-worker deskctl ...`) | PostgreSQL and the Alpaca data API, with the worker's own configuration (no API call) |
+| `live-check` | host | Alpaca live, read only (GET), with the live key files |
+| `worker-health --local` | in the live worker container | PostgreSQL (the live writer lease) |
 | `backup`, `restore` | host | `docker compose` (Postgres container and the account-worker volumes) |
 | `session-token` (hidden) | in the API container | PostgreSQL (role `desk_api`) |
 
 ### Authentication of the API commands
 
-Host commands that call the API (`doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market universe|status`) get a bearer token like this (`Api::connect` in `api.rs`):
+Host commands that call the API (`doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market universe|status`, `live revoke`, `worker-health`) get a bearer token like this (`Api::connect` in `api.rs`):
 
 1. If `DESK_API_TOKEN` is set and non-empty, it is used as is.
 2. Otherwise `deskctl` runs `docker compose exec -T api deskctl session-token`, which prints a one-hour owner session minted inside the running API container. When the command ends, the session is logged out (`POST /v1/auth/logout`, best effort).
@@ -78,7 +82,7 @@ deskctl worker --gateway simulator
 
 <Callout type="warn" title="The alpaca-live gateway">
 
-`--gateway` does not list `alpaca-live` in clap, but `deploy/compose.live.yaml` starts a worker with `--gateway alpaca-live`, and without `DESK_LIVE_TRADING=enabled` the worker runs exits-only (stops, exits, cancels and flatten for existing live exposure; it idles when there is none). Starting that gateway never authorises an order by itself: every live command still passes the live gate at send time. Alpaca live has never been exercised against the real service. See [Enabling live trading](/docs/live-trading/enabling).
+`deploy/compose.live.yaml` starts a worker with `--gateway alpaca-live`. Without `DESK_LIVE_TRADING=enabled` that worker runs exits-only (stops, exits, cancels and flatten for existing live exposure; it idles when there is none). Starting that gateway never authorises an order by itself: every live command still passes the live gate at send time. Alpaca live has never been exercised against the real service. See [Enabling live trading](/docs/live-trading/enabling).
 
 </Callout>
 
@@ -89,8 +93,8 @@ deskctl worker --gateway simulator
 Applies migrations and optionally loads data. Needs an owner connection.
 
 ```bash
-deskctl migrate --bootstrap-roles --load-reference --seed \
-  --setup-token-file /run/secrets/setup_token
+deskctl migrate --bootstrap-roles --workspace demo --setup-token-file /run/secrets/setup_token
+deskctl migrate --bootstrap-roles --workspace real --setup-token-file /run/secrets/setup_token
 ```
 
 | Flag | Meaning |
@@ -99,10 +103,13 @@ deskctl migrate --bootstrap-roles --load-reference --seed \
 | `--roles-only` | Stop after the roles. Requires `--bootstrap-roles`. Used by restore, because the schema then comes from the dump. |
 | `--load-reference` | Load strategy versions, evidence and marks from `DESK_FIXTURES_DIR` and `DESK_STRATEGIES_DIR` (defaults `fixtures`, `strategies`). Idempotent. |
 | `--seed` | Seed the demo workspace and start seeded run `R-1042` (idempotency key `seed-R-1042`, fixture `earnings-session`, variant `full_team`, seed 42). Does nothing once that run exists. |
-| `--setup-token-file <PATH>` | With `--seed`: store the file's content as the one-use setup token. |
+| `--workspace <KIND>` | `demo` or `real`. `demo` is the same as `--load-reference --seed`. `real` loads the strategy versions and creates a workspace (`desk.tenant.workspace_kind = 'real'`) with no fixture evidence, marks or run, and one paper mandate "Crew shortlist" (review authority, following the discovery shortlist). A real workspace refuses fixture runs. Excludes `--seed` and conflicts with `--load-reference`. |
+| `--setup-token-file <PATH>` | With `--seed` or `--workspace`: store the file's content as the one-use setup token. |
 | `--database-url <URL>` | Owner connection. Env `DATABASE_URL`. If absent, built from `DESK_DB_*` and the `/run/secrets/db_admin` password for user `postgres`. |
 
 Concurrent migrators are serialised with the session advisory lock `727274`. The migrator refuses a database that holds migrations this binary does not know.
+
+The workspace kind is set once, on a fresh database. When the database already holds the other kind (`--workspace real`, `--workspace demo`, `--seed` or `--load-reference` against a workspace of the other kind), `migrate` prints a `WARNING`, changes no data and exits 0, so the API and the worker that wait on it still start. Compose passes `--workspace ${DESK_WORKSPACE:-demo}` (`compose.yaml`) or `--workspace ${DESK_WORKSPACE:-real}` (`compose.paper-broker.yaml`, `compose.live.yaml`).
 
 ### health
 
@@ -138,26 +145,31 @@ Prints the health report and exits non-zero on any unhealthy item.
 deskctl doctor
 ```
 
-It polls `GET /v1/admin/health-report` every 2 seconds for up to 45 seconds (workers report in shortly after start), then prints one row per check. The checks (`checks()` in `api.rs`):
+It polls `GET /v1/admin/health-report` (and `GET /v1/live-access` for the baseline row) every 2 seconds for up to 45 seconds (workers report in shortly after start), then prints one row per check. The checks (`checks()` in `api.rs`, and `worker_rows()` and `baseline_row()` in `live.rs`):
 
 | Row | Healthy when |
 |---|---|
 | `database schema` | `migrations_applied` is true |
 | `fixture <id>` (one per fixture) | the fixture's `ok` is true; detail is the first 19 characters of its digest |
-| `mode` | `mode` equals `paper` |
+| `mode` | `mode` is `paper`, or `live` with the operator flag on |
 | `gateway` | `gateway.capabilities_ok`; detail shows kind and writer epoch |
 | `time skew` | absolute skew is at most 5000 ms |
 | `market feed` | `feed.healthy` |
 | `stream lag` | `stream_lag_ms` is a number |
 | `model route <provider>` | route `healthy`; at least one route must exist |
 | `research worker`, `account worker` | worker `healthy`; detail shows last heartbeat |
-| `live egress` | `egress.live` equals `disabled` |
+| `live mode` | The report is consistent: the live block repeats the operator flag, says `full` exactly when the flag is on (`off` or `exits_only` when it is off) and reports live readiness. Detail: mode, flag, live access ready or not |
+| `live egress` | `enabled` exactly when the flag is on and live access is ready, otherwise `disabled` |
+| `live worker` | The live worker holds an unexpired writer lease, or it is not needed (no live exposure and live access not ready) |
+| `live venue break` | No live venue break is open |
+| `live build` | `release`. A `testkit` build may route the live arm to a loopback stub and is unhealthy |
+| `live baseline` | No GO LIVE yet, or GO LIVE recorded what the live venue account held (cash and positions) |
 
-Anything missing counts as unhealthy. See [Troubleshooting](/docs/operations/troubleshooting).
+Live rows are judged for consistency, not against fixed paper values, so an unlocked live installation can be healthy. Anything missing counts as unhealthy. See [Troubleshooting](/docs/operations/troubleshooting).
 
 ### replay
 
-Replays a fixture session unattended and prints its economic event digest. It refuses unless the account routes to the simulator (the health report's gateway must be `simulator`). Details, flags and determinism rules are on [Fixtures and replay](/docs/operations/fixtures-and-replay).
+Replays a fixture session unattended and prints its economic event digest. It refuses unless the account routes to the simulator (the health report's gateway must be `simulator`). A real workspace refuses every fixture run (409 `CONFLICT`, "This workspace trades real market data only. Recorded sessions are not available."), so replay needs a demo workspace. Details, flags and determinism rules are on [Fixtures and replay](/docs/operations/fixtures-and-replay).
 
 ```bash
 deskctl replay fixtures/earnings-session
@@ -202,6 +214,8 @@ deskctl reconcile --confirm  # sweep, then enable egress
 ```
 
 For each account it calls `POST /v1/admin/accounts/{accountId}/reconcile` and prints the report. With `--confirm` it then calls `POST /v1/admin/accounts/{accountId}/egress` with `{"enable": true, "disposition": "Operator confirmed with deskctl reconcile --confirm."}`. Exit code is non-zero unless every report has `balanced: true`. Without `--confirm` it prints "egress unchanged; pass --confirm to enable it". This is the step after a [restore](/docs/operations/backup-and-restore).
+
+`reconcile` never touches a live account. For each live account it prints that the account was skipped and that its egress stays disabled (stops and exits included) until you compare the books with the broker and enable egress yourself through `POST /v1/admin/accounts/{accountId}/reconcile` and `.../egress` (scope `admin:operate`). If the live accounts cannot be listed it says so; it never stays silent.
 
 ### resume
 
@@ -248,7 +262,7 @@ deskctl breaks dispose <break-id> --disposition venue_confirmed --reason "Venue 
 
 | Flag | Scope | Meaning |
 |---|---|---|
-| `--account <ID>` | global (also applies to `dispose`) | Limit to this account. Default: every enabled paper account. |
+| `--account <ID>` | global (also applies to `dispose`) | Limit to this account. Default: every enabled paper account and the live account. If the live accounts cannot be read, it warns that the list does not include them. |
 | `--all` | list only | Include resolved breaks (default is open only). |
 
 `breaks dispose` takes a break UUID and:
@@ -262,13 +276,14 @@ It calls `GET /v1/accounts/{accountId}/breaks?status=open|all` and `POST /v1/acc
 
 ### market
 
-Real market data (task BE-MARKET). Nothing under `market` places an order.
+Real market data (task BE-MARKET) and candidate discovery. Nothing under `market` places an order, starts a run or approves anything.
 
 ```bash
 deskctl market universe set AAPL MSFT --max-quote-age-ms 2000
 deskctl market universe show
 deskctl market status
 deskctl market poll-once --gateway alpaca-paper
+deskctl market discover --dry-run
 ```
 
 | Subcommand | Arguments | Meaning |
@@ -276,9 +291,69 @@ deskctl market poll-once --gateway alpaca-paper
 | `universe set <SYMBOLS>...` | at least one symbol; `--connection <ID>`; `--max-quote-age-ms <N>` (`i32`) | Replace the connection's allowlist of venue symbols (`PUT /v1/connections/{id}/market-universe`). `--max-quote-age-ms` is the quote age beyond which data counts as stale. |
 | `universe show` | `--connection <ID>` | Show the allowlist. |
 | `status` | `--connection <ID>` | Per-feed poll status from `GET /v1/connections/{id}/market-feed` (diagnostics; entries check freshness themselves). |
+| `discover` | `--connection <ID>`; `--dry-run` | One discovery scan in process, printed as a ranked table (counts considered, passed filter, calibrated, with edge; then rank, symbol, state, reason, last price, previous dollar volume, spread, strategy version, score). `--dry-run` writes nothing. Without it the scan is recorded, and it refuses while another scan of the same connection runs; a second scan on the same session date stores nothing. Uses the worker's configuration (`DESK_GATEWAY`, default `alpaca-paper`) and needs the venue's data client. |
 | `poll-once` | `--gateway <G>` | One ingest poll of the worker's market connections. `G` is `alpaca-paper` (default) or `alpaca-live`. Uses the worker's configuration (`DESK_MARKET_DATA`, the venue's data credential files, `DESK_LIVE_TRADING` for live). Does not call the API. |
 
-When `--connection` is omitted, the paper account's Alpaca connection is used. Fixture instrument ids such as `SYN:KITE` can never be listed. The `alpaca-live` poll needs `DESK_LIVE_TRADING=enabled` and has never been exercised against the real service. See [Market data](/docs/trading/market-data).
+When `--connection` is omitted, the paper account's Alpaca connection is used. Fixture instrument ids such as `SYN:KITE` can never be listed. The `alpaca-live` poll reads live data only with `DESK_LIVE_TRADING=enabled` and has never been exercised against the real service. The Alpaca screener, snapshot and asset endpoints that `discover` reads have never been exercised against the real service either. See [Market data](/docs/trading/market-data).
+
+### calibrate
+
+Replays the Market strategies over stored minute bars and stores one calibration per (symbol, strategy version). It writes calibrations only: it never starts a run, approves anything or sends an order. Like `poll-once` it runs with the worker's configuration, so run it where the worker's environment is.
+
+```bash
+deskctl calibrate --dry-run
+deskctl calibrate --symbols AAPL,MSFT --versions event-continuation@6 --from 2026-07-01 --to 2026-11-30
+deskctl calibrate list --symbol AAPL
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--symbols <A,B>` | the connection's universe | Symbols to calibrate (comma list) |
+| `--versions <V,W>` | every Market manifest | Strategy versions (comma list) |
+| `--from <DATE>`, `--to <DATE>` | `--to` today (UTC), `--from` 150 calendar days earlier | Data window |
+| `--connection <ID>` | the bound account's first ingest connection | Which connection's bars |
+| `--gateway <G>` | `alpaca-paper` | `alpaca-paper` or `alpaca-live` |
+| `--seed <N>` | `42` | Replay seed (at most `i64::MAX`) |
+| `--valid-days <N>` | `7` | How long the result stays usable |
+| `--no-backfill` | off | Use only bars already stored |
+| `--dry-run` | off | Compute and print; store nothing |
+
+It prints a warning about survivorship (the universe is chosen, delisted symbols are absent), the number of bars stored and one row per pair: label, symbol, version, trades, `ev_net`, lower bound, `es95`, `score_bp` and model support (with reasons when there is none). "No pair has support" is a normal result; only a data or storage error exits non-zero. `calibrate list [--symbol S]` prints the stored calibrations with their status and `valid_until`.
+
+A calibration is used for live entries only after a person approves it in the app (`POST /v1/calibrations/{calibrationId}/approve`, scope `live:unlock`), which needs its paper record. See [Failure modes](/docs/live-trading/failure-modes#the-calibration-gate).
+
+### live-check
+
+A read-only pre-flight of the Alpaca live account. It sends nothing and unlocks nothing.
+
+```bash
+deskctl live-check
+deskctl live-check --key-id-file deploy/secrets/alpaca_live_key_id --secret-file deploy/secrets/alpaca_live_secret
+```
+
+| Flag | Env | Default |
+|---|---|---|
+| `--key-id-file <PATH>` | `DESK_ALPACA_LIVE_KEY_ID_FILE` | `secrets/alpaca_live_key_id` in the deploy directory |
+| `--secret-file <PATH>` | `DESK_ALPACA_LIVE_SECRET_FILE` | `secrets/alpaca_live_secret` in the deploy directory |
+
+It makes four GETs (account, account configuration, positions, clock) and prints the last four characters of the account id, status, currency, cash (2 dp), `no_shorting`, the position count and the market clock; never a key. It exits 1 (`NOT READY`) when the account is not `ACTIVE`, not USD, `no_shorting` is off, a position is short, or any read fails. A release build can only reach the fixed live host. Alpaca live has never been exercised against the real service.
+
+### live revoke
+
+```bash
+deskctl live revoke --reason "Stopping live entries for the night."
+```
+
+Revokes live authority now, the same as Revoke in the app (`POST /v1/live-access/revoke`). `--reason` is 10 to 500 characters. Entries stop, unfilled entry orders are cancelled, stops and exits keep routing, positions are not sold. There is no `live unlock`: only a person types GO LIVE in the app. See [Revocation and expiry](/docs/live-trading/revocation-and-expiry).
+
+### worker-health
+
+```bash
+deskctl worker-health            # host: from the health report
+deskctl worker-health --local    # inside the live worker container (its healthcheck)
+```
+
+Without `--local` it prints the live mode and operator flag, then the `live worker`, `live venue break` and `live build` rows that `doctor` also shows, and exits 1 if any is unhealthy. With `--local` it reads the live writer lease from the database as the worker role (tenant from `DESK_TENANT_ID`, default the seed tenant) and fails only when a live lease has lapsed while the live account still holds a position. A worker that idles with nothing live is healthy. It sends nothing to any venue. `deploy/compose.live.yaml` uses it as the `account-worker-live` healthcheck.
 
 ### backup and restore
 
@@ -298,4 +373,4 @@ Both take one directory argument. Full behaviour is on [Backup and restore](/doc
 
 ## Exit codes and output
 
-Success is 0. `doctor` and `reconcile` return 1 when a check is unhealthy or an account is not balanced. Any error prints `error: <chain>` to stderr and exits 1. Logging goes to stderr (filter with `RUST_LOG`, default `info,sqlx=warn`), so stdout stays clean for JSON output you want to pipe.
+Success is 0. `doctor`, `worker-health` and `live-check` return 1 when a check is unhealthy; `reconcile` returns 1 when an account is not balanced. Any error prints `error: <chain>` to stderr and exits 1. Logging goes to stderr (filter with `RUST_LOG`, default `info,sqlx=warn`), so stdout stays clean for JSON output you want to pipe.

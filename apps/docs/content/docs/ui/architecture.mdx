@@ -139,7 +139,7 @@ The contract is `contracts/openapi/desk-api.v1.yaml`. The code conforms to the c
 
 ## State and data fetching
 
-The store caches server data under keys (`StoreKey`: `me`, `prefs`, `summary`, `mandates`, `runs`, `activity`, `providers`, `profiles`, `connections`, `liveConnections`, `evaluations`, `candidates`, `orders`, `receipts`, `performance`, `equity`, `guards`, `strategies`, `liveAccess`, `catalog`, `presets`, `routingSummary`). Results are partitioned: tenant-wide keys by tenant, account keys by tenant, account and environment, so a late response can never appear under the other account or book.
+The store caches server data under keys (`StoreKey`: `me`, `prefs`, `summary`, `mandates`, `runs`, `activity`, `providers`, `profiles`, `connections`, `liveConnections`, `evaluations`, `candidates`, `orders`, `receipts`, `performance`, `equity`, `guards`, `strategies`, `liveAccess`, `catalog`, `presets`, `routingSummary`, `deskStatus`). `deskStatus` (`GET /v1/accounts/{accountId}/desk-status`) is read and polled only while the Desk or Agent Room shows it. Results are partitioned: tenant-wide keys by tenant, account keys by tenant, account and environment, so a late response can never appear under the other account or book.
 
 | Mechanism | Role |
 |---|---|
@@ -186,7 +186,7 @@ With `VITE_MOCK=1`, `main.tsx` imports `src/mocks` and installs an in-browser mo
 
 | Suite | Command | What it checks |
 |---|---|---|
-| Unit and component | `cd apps/desk-web && pnpm test` (Vitest, jsdom, `src/**/*.test.{ts,tsx}`, about 100 files) | Screens against the mock, the Room, the shell, admin and live-access flows, formatting, the Ask router, the request budget, and the CSS and reference sha256 guards |
+| Unit and component | `cd apps/desk-web && pnpm test` (Vitest, jsdom, `src/**/*.test.{ts,tsx}`, about 110 files) | Screens against the mock, the Room, the shell, admin and live-access flows, formatting, the Ask router, the request budget, and the CSS and reference sha256 guards |
 | Typecheck | `cd apps/desk-web && pnpm typecheck` | `tsc -b --noEmit` |
 | Build | `pnpm build` | `tsc -b && vite build` |
 | Parity | `pnpm exec playwright test` with `playwright.config.ts` | The reference vs the app on the Vite mock server |
@@ -199,14 +199,14 @@ With `VITE_MOCK=1`, `main.tsx` imports `src/mocks` and installs an in-browser mo
 - `normalizer`: the pure helpers that mask volatile values (clock, ids, timestamps, money).
 - `structure`: reference vs app across 17 routes, 2 themes, 2 books and 6 widths, comparing a DOM skeleton, boxes and a screenshot. Cells are named `[route][theme][env][width]`, so `--grep '\[room\]\[dark\]\[live\]'` selects some.
 - `flows-ref` and `flows-app`: the same behaviour specs run against the reference (to validate selectors) and then the app.
-- `desk-layout`, `plan`, `room`: the Desk, plan negotiation and Agent Room specs.
+- `desk-layout`, `plan`, `room`, `features`: the Desk, plan negotiation, Agent Room and feature specs.
 - `a11y-ref` and `a11y-app`: accessibility checks; known contrast exceptions are in `tests/ui-parity/a11y-known-contrast.json`.
 
 Results land in `tests/ui-parity/results/`. The only masks are the rows of `apps/desk-web/e2e/deviations.ts`; `tests/ui-parity/DEVIATIONS.md` is generated from that file by `node tests/ui-parity/gen-deviations.mjs`, and the normalizer project fails if the two disagree. A deviation row that matches nothing in the reference is a stale row and fails its cell. Retired Vector-era baselines are under `tests/ui-parity/retired-vector/`.
 
 ### Real-stack specs
 
-`playwright.stack.config.ts` runs `apps/desk-web/e2e/stack/*.spec.ts` in two phases through `tests/ui-parity/stack.sh`: phase `off` with the operator flag unset and phase `live` with `DESK_LIVE_TRADING=enabled`. Each phase starts a fresh database named `desk_ui_<pid>_<n>` (never `desk_dev`), migrates and seeds it with `deskctl migrate --load-reference --seed`, and removes everything on exit. It binds `127.0.0.1` on ephemeral ports. Specs cover boot, a paper run, safety controls, mandates, strategies, brokers and market data, models, the v8 features, live off, live on and revocation. The live phase cannot reach an Alpaca host, so the unlock is expected to fail closed. Alpaca live has never been exercised against the real service.
+`playwright.stack.config.ts` runs `apps/desk-web/e2e/stack/*.spec.ts` in two phases through `tests/ui-parity/stack.sh`: phase `off` with the operator flag unset and phase `live` with `DESK_LIVE_TRADING=enabled`. Each phase starts a fresh database named `desk_ui_<pid>_<n>` (never `desk_dev`), migrates and seeds it with `deskctl migrate --load-reference --seed`, and removes everything on exit. It binds `127.0.0.1` on ephemeral ports. Specs cover boot, a paper run, the Desk and Agent Room, live gating and reject paths, safety controls, mandates, strategies, brokers and market data, models, the v8 features, live off, live on and revocation. CI runs only the `normalizer` and `structure` projects; the other projects and the stack run are local. The live phase cannot reach an Alpaca host, so the unlock is expected to fail closed. Alpaca live has never been exercised against the real service.
 
 <Callout type="warn" title="Shared machine">
 

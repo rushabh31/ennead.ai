@@ -79,9 +79,21 @@ REVOKE UPDATE ON desk.activity, desk.trace_event, desk.pause_event,
   FROM desk_api, desk_worker;
 ```
 
+Migration `0028_append_only_books.sql` closes the rest of the books the same way:
+
+```sql
+REVOKE UPDATE ON desk.receipt_revision, desk.execution, desk.approval, desk.inbox
+    FROM desk_api, desk_worker;
+REVOKE UPDATE ON desk.dispatch_attempt FROM desk_api, desk_worker;
+GRANT UPDATE (outcome, native_order_id, native_status, response_digest, completed_at)
+    ON desk.dispatch_attempt TO desk_worker;
+```
+
+A dispatch attempt is inserted `in_flight` and only its outcome columns may change afterwards.
+
 `DELETE` is granted to the app roles only on `desk.session` and `desk.idempotency_record` (API), so these tables cannot be changed or removed by `desk_api` or `desk_worker`. Corrections are new rows: a `reversal` journal, an `adjustment` journal or a new receipt revision.
 
-Not every table is append-only. `desk.lot.quantity_open` is decremented when a sale matches it, `desk.account` and `desk.mandate_allocation` cash columns move, and `desk.usage_attempt` is updated when an attempt settles. `desk.receipt_revision` is only ever inserted by the code, although migration `0006` does not revoke `UPDATE` on it.
+Not every table is append-only. `desk.lot.quantity_open` is decremented when a sale matches it, `desk.account` and `desk.mandate_allocation` cash columns move, and `desk.usage_attempt` is updated when an attempt settles.
 
 ## Lots and FIFO
 

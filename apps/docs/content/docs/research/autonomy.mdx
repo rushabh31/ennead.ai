@@ -19,6 +19,12 @@ Covered by `services/research-worker/tests/test_autonomy*.py` and the cross-proc
 
 </Callout>
 
+<Callout type="info" title="Not the same as autonomous live">
+
+Because the team takes only fixture runs, it never runs in a real workspace, which refuses fixture runs (see [Research desk](/docs/research#real-and-demo-workspaces)). The desk's autonomous trading on real data is a different mechanism with no model in it: the account worker's per-bar market scan (`services/account-worker/src/market_scan.rs`, `DESK_MARKET_SCAN=paper` or `paper+live`) starts Market runs for mandates with the Automatic execution authority. A live mandate is scanned only with `paper+live` and `DESK_LIVE_TRADING=enabled`, and every started run still passes the live gate, a person-approved strategy version and a person-approved calibration. See [trade lifecycle](/docs/concepts/trade-lifecycle#where-a-run-starts) and [Live trading](/docs/live-trading).
+
+</Callout>
+
 ## The loop
 
 `autonomy/team.py` builds a two-node graph, `think` and `act`.
@@ -118,7 +124,7 @@ At the time of writing `ApiBackend.revise_plan`, `request_exit` and `record_less
 
 `MeteredTurns` (`autonomy/metered.py`) wraps a `TurnModel` so each turn reserves worst-case spend, records an attempt, and settles it through the same usage endpoints as the fixed graph (`final`, `failed_unbilled` or `pending`). Its docstring is explicit about what is not enforced: the provider is never told a hard spend limit, and the token estimate is a heuristic, so a real call can cost more than its reservation. The overrun is visible, not prevented.
 
-`AnthropicTurns` is the only live turn model. It needs a tariff and a positive per-call cap, refuses a call whose worst case exceeds the cap or remaining budget, and refuses to run unless the worker's provider mode is `live` **and** `DESK_ALLOW_MODEL_EGRESS=1` (`EgressDisabled`). `ScriptedTurns` replays scripted turns for tests.
+There are two live turn models: `AnthropicTurns` (`autonomy/turns.py`) and `OpenAITurns` (`autonomy/openai_turns.py`, for the OpenAI-compatible providers); `autonomy/live.py` picks one and wraps it in `MeteredTurns`. Each needs a tariff (Ollama is treated as free) and a positive per-call cap, refuses a call whose worst case exceeds the cap or remaining budget, and refuses to run unless the worker's provider mode is `live` **and** `DESK_ALLOW_MODEL_EGRESS=1` (`EgressDisabled`). Any missing condition falls back to the fixed graph. `ScriptedTurns` replays scripted turns for tests.
 
 ## Outcomes
 

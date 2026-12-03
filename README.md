@@ -79,9 +79,15 @@ Every step appends to an ordered trace, so any decision can be reconstructed aft
 
 ## Strategy library
 
-Besides the original range-breakout, trend-following and event-continuation strategies, `strategies/market/` holds seven well-known technical-analysis versions for Market runs: `ema-crossover@1`, `opening-range-breakout@1`, `macd-adx-trend@1`, `rsi-bollinger-reversion@1`, `vwap-reversion@1`, `zscore-reversion@1` and `squeeze-breakout@1`. Each exits on a chandelier trail (highest close since entry minus a multiple of ATR) that is raised at every bar close and never lowered, besides a native stop, a scale-out, Target 2 and a time stop.
+Besides the original range-breakout, trend-following and event-continuation strategies, `strategies/market/` holds seven well-known technical-analysis versions for Market runs: `ema-crossover@1`, `opening-range-breakout@1`, `macd-adx-trend@1`, `rsi-bollinger-reversion@1`, `vwap-reversion@1`, `zscore-reversion@1` and `squeeze-breakout@1`, plus `event-continuation@6` with the Target 2 final-target exit (it abstains on Market runs with `feature_unavailable:event_surprise` until a real earnings-surprise source exists). Each exits on a chandelier trail (highest close since entry minus a multiple of ATR) that is raised at every bar close and never lowered, besides a native stop, a scale-out, Target 2 and a time stop.
 
-All seven are unvalidated drafts: not backtested, not paper tested and untuned. Market runs abstain with `NO_MODEL_SUPPORT` until a calibrated scoring model exists, so none of them trades today. A mandate must pin a version by id to use it, and live use needs a person's approval. None has run against real Alpaca. See [`docs/superpowers/specs/2026-12-01-ta-strategy-library-design.md`](docs/superpowers/specs/2026-12-01-ta-strategy-library-design.md).
+**The crew picks the symbols and calibration decides what may trade.** You don't type a watchlist. Each session the account worker scans liquid US stocks and ETFs (a base list plus Alpaca's most-actives), filters them on price, liquidity, spread and tradability, and calibrates every Market strategy on each survivor's own history. A calibration replays out-of-sample sessions with costs and stores the expected net result, its lower bound and the tail loss. Only a pair with model support and a positive calibrated score counts as an edge, and only those pairs are watched and traded.
+
+- **No calibration, no trade.** A pair without a usable calibration is skipped with `NO_MODEL_SUPPORT` and the run abstains, visibly. No score is ever invented.
+- **Paper earns the record.** A draft calibration may trade on paper.
+- **Live needs a person.** A live entry needs a calibration that a person approved by typing `APPROVE CALIBRATION <label>`, after at least 10 closed paper trades (`DESK_CALIBRATION_PAPER_TRADES`, never fewer than 10). Calibrations whose realized trades drift from their prediction are suspended automatically.
+
+On most days nothing shows an edge, and then the desk does not trade; the Desk page says so and why. Calibration describes past sessions, not future ones, and none of these strategies has run against real Alpaca. See the [strategies](apps/docs/content/docs/trading/strategies.mdx) docs and [`docs/superpowers/specs/2026-12-01-market-calibration-design.md`](docs/superpowers/specs/2026-12-01-market-calibration-design.md).
 
 ## Safety posture
 

@@ -1,6 +1,6 @@
 ---
 title: "account-worker"
-description: "The single writer of an account, module by module: writer lease, session driver, dispatch, booking, supervisor, reconciler, feed and ingest."
+description: "The single writer of an account, module by module: writer lease, session driver, dispatch, booking, supervisor, reconciler, feed, ingest, discovery, calibration and the market scan."
 ---
 
 `services/account-worker` is the only process that moves an account forward after approval. It connects as the `desk_worker` role, holds a writer lease per account, drives run clocks, sends commands to the venue, books what the venue reports, supervises open positions and reconciles with the venue. `deskctl worker` starts it (`account_worker::run(cfg, shutdown)`); the crate is also linked into `desk-api` for the operator reconcile and egress calls.
@@ -15,6 +15,8 @@ description: "The single writer of an account, module by module: writer lease, s
                                         -> driver::step()  per run
                                         -> dispatch::drain()
        poll_feed()      shared broker trade-update stream (Alpaca)
+     ingest loop        per market connection: discovery scan when due,
+                        poll, then the market scan after a new closed bar
      renew_leases()     every 10 s
      mark_in_flight_unknown()   on shutdown
 ```
@@ -26,7 +28,7 @@ description: "The single writer of an account, module by module: writer lease, s
 | Variable | Default | Meaning |
 |---|---|---|
 | `DESK_GATEWAY` | `simulator` | `simulator`, `alpaca-paper`, `robinhood-mcp` (only with `DESK_READ_ONLY=1`), or `alpaca-live` |
-| `DESK_LIVE_TRADING` | off | exactly `enabled` allows the `alpaca-live` gateway to start |
+| `DESK_LIVE_TRADING` | off | exactly `enabled` gives the `alpaca-live` gateway full live mode. Without it an `alpaca-live` worker runs exits-only while the live account has exposure (`LiveMode::ExitsOnly`: working live entries are cancelled, stops, targets, time stops, cancels and flatten still route) and idles otherwise |
 | `DESK_READ_ONLY` | off | `1` marks a read-only worker; `alpaca-live` refuses it |
 | `DESK_WORKER_ID` | `worker-<random uuid>` | the lease owner id. A restart under the same id takes over at once; a random id waits for the predecessor's lease to lapse (up to 30 s) |
 | `DESK_DATABASE_URL` or `DESK_DB_HOST` / `DESK_DB_NAME` / `DESK_DB_USER` | | connection; password from the `db_worker` secret |
@@ -35,6 +37,9 @@ description: "The single writer of an account, module by module: writer lease, s
 | `DESK_RECONCILE_SECS` | 30 | periodic venue sweep interval |
 | `DESK_DECISION_DEADLINE_SECS` | 345 | how long a run may wait at the decision barrier (45 s research envelope plus 300 s start grace) |
 | `DESK_SIM_FAULTS` | none | comma list of simulator fault flags (for example `drop_ack_once`, `reject_stop_after_partial`), plus `late_fee_after_close=<usd>` and `disconnect_at_bar=<bar>` |
+| `DESK_DISCOVERY` | off | exactly `on` runs the daily discovery scan per connection (see `discovery.rs` below) |
+| `DESK_DISCOVERY_AT` | `09:00` | scan time as `HH:MM`, US Eastern; unreadable falls back to 09:00 |
+| `DESK_MARKET_SCAN` | off | exactly `paper` or `paper+live` turns on the per-bar market scan; anything else is off. `paper+live` scans live mandates only when `DESK_LIVE_TRADING=enabled` too |
 | `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE`, `DESK_ALPACA_SYMBOL_MAP` | secret files, empty map | Alpaca paper credentials and desk-to-venue symbol map |
 | `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE`, `DESK_ALPACA_LIVE_SYMBOL_MAP` | | Alpaca live credentials; the live key id must differ from the paper key id |
 
@@ -42,7 +47,7 @@ The Alpaca hosts are constants in `lib.rs` (`PAPER_API`, `PAPER_STREAM`, `LIVE_A
 
 <Callout type="warn" title="Live trading is gated and unproven">
 
-The `alpaca-live` gateway starts only with `DESK_LIVE_TRADING=enabled`, the live key files and without `DESK_READ_ONLY=1`. Starting it says nothing about whether an order may go out: every live command passes the live gate again at send time (see Dispatch below). Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service.
+The `alpaca-live` gateway needs the live key files and refuses `DESK_READ_ONLY=1`. With `DESK_LIVE_TRADING=enabled` it runs in full live mode; without it, it supervises existing live exposure exits-only (no entries, no unlock) or idles when nothing is exposed, so turning the flag off is not a full kill switch: stopping the live worker is, and that leaves a position on its resting stop. Starting it says nothing about whether an order may go out: every live command passes the live gate again at send time (see Dispatch below). Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service.
 
 </Callout>
 
@@ -136,7 +141,19 @@ For a shared broker account (Alpaca paper or live) the worker subscribes to the 
 
 ## `ingest.rs`: market-data ingest
 
-`poll_once` reads one connection's universe, fetches latest quotes and trades, recent one-minute bars (only closed ones are stored), the venue calendar (when due) and news since the last stored item, and writes them idempotently. A feed that fails is recorded in `market_feed_status` and retried on the next poll while the others carry on. Entries never trust that status: staleness is computed from venue timestamps when read, so a stopped loop blocks entries by itself. Only `RunSource::Market` sources are accepted: fixture data never enters these tables. See [Market data](/docs/trading/market-data).
+`poll_once` reads one connection's universe, fetches latest quotes and trades, recent one-minute bars (only closed ones are stored), the venue calendar (when due) and news since the last stored item, and writes them idempotently. A feed that fails is recorded in `market_feed_status` and retried on the next poll while the others carry on. Entries never trust that status: staleness is computed from venue timestamps when read, so a stopped loop blocks entries by itself. Only `RunSource::Market` sources are accepted: fixture data never enters these tables. The worker ingests for every connection with a universe and, while `DESK_DISCOVERY=on`, for every connection whose discovery policy is on even with an empty universe (a fresh real workspace). See [Market data](/docs/trading/market-data).
+
+## `discovery.rs`: daily candidate discovery
+
+Inert unless `DESK_DISCOVERY=on`. Once per ingest loop iteration it checks whether the connection has a scan for the session date and, when it is due (`DESK_DISCOVERY_AT`, US Eastern), spawns `run_scan` under a per-connection advisory try-lock. One scan per connection and session date: sources (a fixed liquid base list, the Alpaca most-actives screener, snapshots, assets, the scout's `discovery_proposal` rows, the owner's pins and excludes), the pure filter `market::discovery::select` (price, liquidity, spread, tradability), the universe sync (`storage::discovery::sync_discovery_universe` writes `origin = 'discovery'` rows), calibration of the survivors across the Market strategies (`calibrate::run`), ranking by calibrated score, and the record (`discovery_scan`, `discovery_candidate`). A source that fails fails the scan, which is retried. Progress is kept in `discovery_state`. On a live connection the shortlist adds a symbol without re-locking only when it has a person-approved calibration and the live limits are unchanged. `deskctl market discover [--connection C] [--dry-run]` runs one scan by hand. The Alpaca screener, snapshot and asset endpoints have never been exercised against the real service.
+
+## `calibrate.rs` and `calibration_monitor.rs`: calibration
+
+`calibrate::run` backfills one-minute bars for the window into `desk.calibration_bar`, replays every (symbol, Market strategy version) pair through the pure `calibration` crate and stores one digested `desk.calibration` per pair. It reads the venue with GET only and never touches `desk.market_observation`. `deskctl calibrate` runs it by hand. The monitor runs after booking and on the reconcile interval and can only suspend a calibration; a suspension never touches an open position's stops, targets, time stop or flatten. A calibration is evidence from past data; it supplies a score and never relaxes a live condition.
+
+## `market_scan.rs`: per-bar market scan
+
+Inert unless `DESK_MARKET_SCAN` is `paper` or `paper+live`. After an ingest poll that stored a new closed bar, it evaluates every active, unpaused Automatic-execution (`auto_paper`) mandate, and every `review` mandate that follows the shortlist, that has no working order or position, symbol by symbol. No model and no text are involved. A dry `would_qualify` check runs first, so an idle minute writes nothing; a qualifying pair starts a Market run with `trigger = "scan"` and idempotency key `scan:{mandate_id}:{symbol}:{session_date}:{bar}`. A `review` mandate that follows the shortlist gets at most one scan-started proposal per symbol and day, and it waits for a person's approval; `research_only` mandates are never scanned. A live mandate is scanned only with `paper+live` and the worker's operator flag on, and a started run still passes the live gate at submission, T1 and send.
 
 ## `settle.rs`: runs that can no longer trade
 

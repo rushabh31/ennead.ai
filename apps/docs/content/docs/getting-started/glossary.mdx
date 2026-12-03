@@ -23,7 +23,7 @@ Terms are listed alphabetically within groups. Money fields are always Decimal v
 | Term | Meaning | Read more |
 |---|---|---|
 | **Mandate** | The standing authority under which the desk may act: limits, allowed order types, trading window, strategy list, and an `Authority` | [Risk and mandates](/docs/trading/risk-and-mandates) |
-| **Authority** | `review` (every proposal needs approval), `auto_paper` (automatic paper execution) or `research_only`. Maps to decision authority `approval_required`, `mandate_authorized` or `research_only` | [Risk and mandates](/docs/trading/risk-and-mandates) |
+| **Authority** | `review` (Review every proposal), `auto_paper` (shown as Automatic execution) or `research_only`. Maps to decision authority `approval_required`, `mandate_authorized` or `research_only` | [Risk and mandates](/docs/trading/risk-and-mandates) |
 | **Gate** | A deterministic check with a stable code such as `LIVE_DISABLED`, `QUOTE_STALE` or `EXPOSURE_LIMIT`. Failing a gate rejects the decision | [Risk and mandates](/docs/trading/risk-and-mandates) |
 | **Strategy** | A versioned manifest such as `event-continuation@6`; scored and ranked deterministically | [Strategies](/docs/trading/strategies) |
 | **Intent** | The reserved, expiring order instruction created by T1. Cash is reserved with it | [Execution](/docs/trading/execution) |
@@ -31,6 +31,10 @@ Terms are listed alphabetically within groups. Money fields are always Decimal v
 | **Broker adapter / gateway** | The `BrokerAdapter` implementations: Simulator, Alpaca paper, Robinhood MCP (read-only), Alpaca live (gated) | [Brokers](/docs/trading/brokers) |
 | **Supervisor** | Account-worker loop that manages open positions: stops, targets, flatten | [Supervisor](/docs/trading/supervisor) |
 | **Reconciler / break** | Compares the desk's books with the venue; a mismatch opens a break that can pause entries | [Reconciliation](/docs/trading/reconciliation) |
+| **Discovery scan / shortlist** | The daily scan of one connection (`DESK_DISCOVERY=on`): base list, Alpaca most-actives and owner pins, a deterministic filter (price, liquidity, spread, tradability), calibration of the survivors across the Market strategies, then a ranking. Mandates with `follow_discovery` trade the shortlist | [Candidate ranking](/docs/trading/candidate-ranking) |
+| **Calibration** | A replay of one Market strategy over one symbol's past sessions. "With edge" means model support and a positive score. Live use needs a person-approved calibration with at least 10 closed paper trades (`DESK_CALIBRATION_PAPER_TRADES`). `NO_MODEL_SUPPORT` means no calibrated model for that pair | [Strategies](/docs/trading/strategies) |
+| **Market scan** | The per-bar scan (`DESK_MARKET_SCAN`) that watches pairs with an edge, starts runs for Automatic execution mandates and makes one proposal per mandate, symbol and day for Review mandates | [Market data](/docs/trading/market-data) |
+| **Exits-only** | A live worker without `DESK_LIVE_TRADING=enabled`: it still routes stops, targets, time stops and flatten for existing live exposure, never entries | [Enabling](/docs/live-trading/enabling) |
 | **Target 2** | The final-target exit of a strategy such as `event-continuation@6`. Live Target 2 has never run against real Alpaca | [Execution](/docs/trading/execution) |
 
 ## Transactions and concurrency
@@ -59,6 +63,8 @@ Terms are listed alphabetically within groups. Money fields are always Decimal v
 | Term | Meaning | Read more |
 |---|---|---|
 | **Tenant** | The isolation unit. Every private table is under RLS via `storage::tx::scoped(pool, tenant)` | [Tenancy](/docs/concepts/tenancy) |
+| **Workspace kind** | `demo` or `real` (`desk.tenant.workspace_kind`, set by `deskctl migrate --workspace`). Demo replays recorded fixture sessions; real starts empty and refuses fixture runs. A database keeps its kind | [Run it locally](/docs/getting-started/run-locally) |
+| **Desk status** | `GET /v1/accounts/{id}/desk-status`: the stage, reason codes and scan counts (considered, passed filter, calibrated, with edge) the Desk status card shows | [Alpaca paper trading](/docs/getting-started/paper-trading) |
 | **Service token** | Bearer token for `/internal/v1`, held by the research worker | [Authentication](/docs/api/authentication) |
 | **Setup token** | One-use token behind `/setup?token=...` for the first sign-in | [Authentication](/docs/api/authentication) |
 | **Determinism** | Pure crates take time as a parameter; two seed-42 replays give identical economic events | [Determinism](/docs/concepts/determinism) |
@@ -71,7 +77,7 @@ Terms are listed alphabetically within groups. Money fields are always Decimal v
 |---|---|---|
 | **Operator flag** | `DESK_LIVE_TRADING=enabled`, required on the API and the worker; default off | [Enabling](/docs/live-trading/enabling) |
 | **Live-access steps** | Five steps completed by the user, ending with typing GO LIVE | [Live-access steps](/docs/live-trading/live-access-steps) |
-| **Live authority** | The time-limited grant that live orders require; it can expire or be revoked | [Revocation and expiry](/docs/live-trading/revocation-and-expiry) |
+| **Live authority** | The time-limited grant that live orders require; it can expire or be revoked. With Automatic execution the crew's scan may start live runs itself, behind every gate; with Review every proposal it only proposes | [Revocation and expiry](/docs/live-trading/revocation-and-expiry) |
 | **`LIVE_DISABLED`** | The failing-closed gate and API 403. Any missing or unreadable condition produces it | [Failure modes](/docs/live-trading/failure-modes) |
 
 Alpaca live has never been exercised against the real service, and Robinhood live is refused.

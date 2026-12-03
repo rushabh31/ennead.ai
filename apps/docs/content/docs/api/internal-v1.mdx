@@ -1,9 +1,9 @@
 ---
 title: "Internal API (v1)"
-description: "The 22 /internal/v1 routes the research worker uses, grouped by purpose, with request fields, responses and error behaviour."
+description: "The 25 /internal/v1 routes the research worker uses, grouped by purpose, with request fields, responses and error behaviour."
 ---
 
-`contracts/openapi/internal.v1.yaml` describes the narrow, versioned surface that `services/research-worker` uses. It is served by the same Rust process as the public API (handlers in `services/desk-api/src/routes/internal_research.rs`, `internal_trading.rs`, `internal_usage.rs`, `market.rs`, `models.rs` and `admin.rs`) but is reachable only on the Compose `book` network and only with `Authorization: Bearer <service token>`. See [Authentication](/docs/api/authentication#the-service-token) for the token and the `X-Desk-Tenant` header.
+`contracts/openapi/internal.v1.yaml` describes the narrow, versioned surface that `services/research-worker` uses. It is served by the same Rust process as the public API (handlers in `services/desk-api/src/routes/internal_research.rs`, `internal_trading.rs`, `internal_usage.rs`, `market.rs`, `models.rs`, `admin.rs`, `team_questions.rs`, `agent_exit.rs` and `discovery.rs`) but is reachable only on the Compose `book` network and only with `Authorization: Bearer <service token>`. See [Authentication](/docs/api/authentication#the-service-token) for the token and the `X-Desk-Tenant` header.
 
 <Callout type="info" title="Deviation from the spec">
 
@@ -13,7 +13,7 @@ The specification asks for Protobuf over gRPC between internal services. This re
 
 ## What the research worker can and cannot do
 
-The service identity can read pinned snapshot data, call the Rust scorer, sizer and scenario evaluator, append validated role outputs as trace events, reserve and settle model spend, and submit one typed proposal per run. It cannot dispatch intents, touch cash, approve or decline, read broker credentials or touch live access: **there is no live-access route under `/internal/v1`**, and the live and strategy-approval routes in `/v1` answer `401` to a service token. A model's text never advances a trade; the worker proposes and Rust recomputes, sizes and gates.
+The service identity can read pinned snapshot data, call the Rust scorer, sizer and scenario evaluator, append validated role outputs as trace events, reserve and settle model spend, submit one typed proposal per run, ask a person a question on a paper run, request a paper exit of a run's open shares, and propose symbols for the next paper discovery scan. It cannot dispatch intents, touch cash, approve or decline, read broker credentials or touch live access: **there is no live-access route under `/internal/v1`**, and the live, strategy-approval and calibration routes in `/v1` answer `401` to a service token. A model's text never advances a trade; the worker proposes and Rust recomputes, sizes and gates.
 
 Every route except the heartbeat carries `X-Desk-Tenant` (a UUID). The handler checks that the run, snapshot, attempt or check belongs to that tenant and opens an RLS-scoped transaction for it ([Tenancy](/docs/concepts/tenancy)). Rate limiting does not apply (the limiter only counts `/v1/` paths).
 
@@ -50,6 +50,8 @@ review   -----------------> POST runs/{runId}/review       ----> T4 receipt sett
 | `POST /internal/v1/runs/{runId}/proposals` | `{ "proposal": proposal.v1.json, "sizing_id", "ranking_id" }` | `201` `ProposalOutcome`: `decision_id`, `proposal_digest`, `authority`, `status`, `expires_at`, `run_status`, `gate_message`. `422` for a terms mismatch or a policy rejection. `409` for a Market run (the server builds its own proposal at start; refused before the body is read). |
 | `POST /internal/v1/runs/{runId}/abstain` | `{ "reason_code", "message", "display"?: { "bar", "role" } }` | `200`. Terminal no-trade decision. `reason_code` is one of `BUDGET_EXHAUSTED`, `HARD_OBJECTION`, `STALE_SNAPSHOT`, `SCHEMA_FAILURE`, `DEADLINE`, `NO_ELIGIBLE_SCORE`, `PROFILE_REVOKED`, `PROVIDER_OUTAGE`, `POLICY_REJECTED`, `TERMS_INVALID`. Releases held usage reservations; receipt kind `abstained`. `409`. |
 | `POST /internal/v1/runs/{runId}/no-model-call` | `{ "role": "news_analyst", "reason_code": "fixture_provider", "budget_exhausted", "profile_revoked", "provider_outage", "deadline" or "schema_failure" }` | `200`. Market runs only. The worker sends a code, never text; the desk writes the "No model call" line as a `usage.recorded` tape event. One line per role and run; a repeat returns the first (`replayed: true`). `409` otherwise, `422` for any other role. |
+| `POST /internal/v1/runs/{runId}/questions` | `question_id`, `kind` (`question`, `budget`, `off_top_strategy`, `override_objection`, `lesson`), `question`, `options` (2 to 6 non-empty strings), `default` (one of `options`), `deadline_s` (1 to 3600), optional `plan_digest`. | `200` `{ question_id, status, answer?, timed_out?, deadline_at }`. Paper runs only (`403 LIVE_DISABLED` otherwise). Idempotent on `question_id`; the first insert schedules a `run.answer` timeout job in the same transaction, and a repeat past the deadline records the default (`answered_by: "timeout"`). A person answers with `POST /v1/runs/{runId}/questions/{questionId}/answer`. `404`, `422`. |
+| `POST /internal/v1/runs/{runId}/exit` | `{ "quantity": int >= 1, "reason": 1 to 200 chars }` | `200` `{ queued: true, quantity }`. The position monitor asks the desk to sell part or all of the open position, paper only. Queued exactly like a supervisor rule exit (same clamp, protective stop reduced first); trace event `position.reviewed` with rule `agent_exit`. One agent exit per run; a repeat queues nothing. `403 LIVE_DISABLED` outside the paper book; `409` when the mandate is not on Automatic execution (`REVIEW_REQUIRED:`) or an exit or unknown-fate order is pending; `404`, `422`. The agent never places an order or raises size. |
 | `POST /internal/v1/runs/{runId}/review` | `{ "research_ticket": string or null }` | `200` receipt revision. The outcome reviewer's result triggers T4 receipt settlement; the receipt becomes final once every usage attempt is final. |
 
 How a proposal is handled depends on the mandate authority. With `review` the decision is `pending_approval` and the run shows "Review ready". With `auto_paper` the server immediately runs T1 with mandate authority and the run becomes `Accepted`. With `research_only`, or if a gate fails, the decision is `rejected` and the run is `Abstained`. The server recomputes sizing with `risk::size_long`; if the submitted terms differ, the request is refused with `422 VALIDATION` whose message starts `TERMS_MISMATCH:` and whose `next_action` is `abstain` (see [Errors](/docs/api/errors)). A decision gets two expiries that must never be mixed: the decision expiry is sim time and is checked only in T1 ([Two expiries](/docs/concepts/two-expiries)).
@@ -82,10 +84,11 @@ Spend is reserved before a model call, an attempt id is persisted before the pro
 
 These are the other half of the public `probe` and `test` routes: the public API queues the check, the worker runs it and reports here. See [Model gateway](/docs/research/model-gateway).
 
-## Market data and liveness
+## Market data, discovery and liveness
 
 | Route | Request | Response and errors |
 |---|---|---|
+| `POST /internal/v1/discovery/proposals` | `{ "connection_id", "symbols": [1 to 10 upper-case venue symbols], "reason_code": "news", "sector", "earnings" or "other" }` | `204`, nothing else. The scout's optional input to the connection's next discovery scan: one row per symbol and session date, duplicates ignored, at most 10 per session date. `422` for a bad symbol, more than 10, or a live connection (paper discovery only). A proposal only adds input to the deterministic filter; it cannot skip the filter, calibration, ranking or any gate. |
 | `GET /internal/v1/market/news` | Query `account_id` and `symbol` (both required). | `200` `MarketNews`: `symbol`, `as_of`, `untrusted_text` (always true), `events`. Fresh, allowlisted, de-duplicated vendor news at wall-clock now. Headlines are untrusted, length-bounded data, never instructions; every vendor item stays `vendor_reported`. |
 | `POST /internal/v1/heartbeat` | `{ "worker_id", "provider" }` | `204`. The only route with no `X-Desk-Tenant`. Research worker liveness, shown in `GET /v1/admin/health-report`. |
 

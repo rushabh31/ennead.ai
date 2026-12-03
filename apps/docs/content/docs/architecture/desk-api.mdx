@@ -33,7 +33,7 @@ services/desk-api/src/
 | `sse` | the `SseHub` |
 | `session_keys` | `SessionKeyStore`: provider API keys entered for this session, held in memory only, never logged or stored |
 | `platform` | `PlatformState`: the research-worker heartbeat, rate-limit buckets and the session-to-tenant cache |
-| `scoring` | `Arc<dyn ScoringSource>`; always `NoCalibration` in production (no calibrated model exists for real symbols and none is read from files or configuration) |
+| `scoring` | `Arc<dyn ScoringSource>`; `StoredOrNone` in production: a Market run loads the tenant's stored, usable calibrations (`calibration::load_for_run`). With none usable it falls back to `NoCalibration`, so every pair is skipped with `NO_MODEL_SUPPORT` and the run abstains. No score is invented and fixture numbers are never copied onto real symbols |
 
 `router(state)` builds the application in this order:
 
@@ -58,6 +58,9 @@ services/desk-api/src/
 | `DESK_SERVICE_TOKEN_FILE` | unset | file holding the `/internal/v1` bearer token; empty means every service call is rejected |
 | `DESK_COOKIE_SECURE` | off | `1` or `true` marks the session cookie `Secure` |
 | `DESK_LIVE_TRADING` | off | only the exact value `enabled` turns the operator flag on |
+| `DESK_ALLOWED_ORIGIN` | unset | an extra origin accepted on cookie-authenticated writes (read by the same-origin check) |
+| `DESK_ALPACA_CHECK` | unset | `worker` delegates Alpaca key checks to the worker (read in `routes/connections.rs`) |
+| `DESK_CALIBRATION_PAPER_TRADES` | `10` | closed paper trades a calibration needs before approval; can be raised, never below 10 (read in `routes/calibrations.rs`) |
 
 `ApiConfig`'s `Debug` output never prints the database URL or the service token. See [Configuration](/docs/getting-started/configuration) for the full variable list.
 
@@ -83,7 +86,7 @@ services/desk-api/src/
 
 - **Human sessions.** `Principal` takes the token from the `Authorization: Bearer` header first, then from the `desk_session` cookie, hashes it with SHA-256 and calls the `desk.resolve_session` function (a narrow `SECURITY DEFINER` lookup, see [Data model](/docs/architecture/data-model)). The tenant, user and scopes come from the session row, never from the request. `Principal::require(scope)` answers `FORBIDDEN` when a scope is missing.
 - **Service calls.** `ServiceAuth` compares the bearer token with `DESK_SERVICE_TOKEN_FILE` over SHA-256 digests (constant time). `ServicePrincipal` additionally requires an `X-Desk-Tenant` UUID header: the research worker acts for the tenant of the job it holds, and RLS applies to everything it touches.
-- **Scopes in use**: `research:read`, `research:run`, `trace:read`, `trade:approve`, `risk:pause`, `risk:cancel`, `risk:flatten`, `mandate:write`, `mandate:activate`, `models:write`, `models:test`, `connection:read`, `connection:write`, `strategy:evaluate`, `workspace:write`, `admin:operate`, `dev:clock`.
+- **Scopes in use**: `research:read`, `research:run`, `trace:read`, `trade:approve`, `risk:pause`, `risk:cancel`, `risk:flatten`, `mandate:write`, `mandate:activate`, `models:write`, `models:test`, `connection:read`, `connection:write`, `strategy:evaluate`, `workspace:write`, `admin:operate`, `dev:clock`, plus `performance:read` (`economics.rs`) and `live:unlock` (`live_access::LIVE_SCOPE`, also used by strategy and calibration approval and live discovery and universe changes).
 - **Protocol headers.** `Idempotency-Key` (8 to 200 characters; `required()` for commands that need it), `If-Match` (a revision as `3`, `"3"` or `W/"3"`), and `ApiJson`, whose rejection is the contract's `VALIDATION` error (422).
 
 See [Authentication](/docs/api/authentication).
@@ -129,12 +132,16 @@ Reads and writes are separate lanes so background polling can never starve a per
 | `market.rs` | per-connection symbol universe, feed diagnostics, requote | `/v1/connections/{connectionId}/market-feed`, `/v1/runs/{runId}/requote` |
 | `live_access.rs` | live access: five steps, GO LIVE, revoke | `/v1/live-access`, `.../broker`, `.../limits`, `.../authority`, `.../unlock`, `.../revoke` |
 | `strategy_approval.rs` | approve or withdraw a strategy version for live entries | `/v1/strategy-approvals` |
+| `calibrations.rs` | list, read, approve and revoke market calibrations (user session only) | `/v1/calibrations`, `.../{calibrationId}/approve`, `.../revoke` |
+| `discovery.rs` | discovery policy, mandate follow flag, desk status, scout proposals | `/v1/connections/{connectionId}/discovery`, `/v1/mandates/{mandateId}/discovery`, `/v1/accounts/{accountId}/desk-status`, `/internal/v1/discovery/proposals` |
+| `team_questions.rs` | the autonomous team's questions to a person (paper only) | `/v1/runs/{runId}/questions`, `.../answer`, `/internal/v1/runs/{runId}/questions` |
+| `agent_exit.rs` | the position monitor's exit request (paper only) | `/internal/v1/runs/{runId}/exit` |
 | `admin.rs` | health, reconcile, egress, breaks, research heartbeat | `/v1/health`, `/v1/admin/health-report`, `/v1/accounts/{accountId}/breaks`, `/internal/v1/heartbeat` |
 | `internal_research.rs` | research worker reads and role events | `/internal/v1/runs/{runId}/context`, `.../score`, `.../size-preview`, `/internal/v1/scenarios/evaluate`, `/internal/v1/runs/{runId}/events` |
 | `internal_trading.rs` | proposals and abstentions | `/internal/v1/runs/{runId}/proposals`, `.../abstain` |
 | `internal_usage.rs` | model spend control and outcome review | `/internal/v1/usage/reservations` and the attempt routes |
 
-`live_access.rs` and `strategy_approval.rs` take only a `Principal` (a signed-in person): none of their routes is under `/internal`, the service token is refused, and the storage functions refuse an actor who is not a user of the tenant. The research worker can never unlock live, change live limits or widen authority. Live trading is off by default; every live request is refused unless `DESK_LIVE_TRADING=enabled` is set and the rest of the live gate passes. Alpaca live has never been exercised against the real service.
+`live_access.rs`, `strategy_approval.rs` and `calibrations.rs` take only a `Principal` (a signed-in person): none of their routes is under `/internal`, the service token is refused, and the storage functions refuse an actor who is not a user of the tenant. The research worker can never unlock live, change live limits or widen authority. Live trading is off by default; every live request is refused unless `DESK_LIVE_TRADING=enabled` is set and the rest of the live gate passes. Alpaca live has never been exercised against the real service.
 
 The helper modules `research/`, `trading/`, `economics/` and `platform/` hold shared validation (`optional_body`, `check_clock_request`, `path_id`, `revision`, `page_limit`), the mandate preview text builder (`platform::add_previews`, which sizes a sample entry with `risk::size_long`), and the area tests. The area word in each module path (`research`, `trading`, `economics`, `platform`) is what the filtered test commands in [Testing](/docs/development/testing) match.
 

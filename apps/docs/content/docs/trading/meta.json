@@ -4,6 +4,7 @@
   "pages": [
     "index",
     "strategies",
+    "candidate-discovery",
     "candidate-ranking",
     "risk-and-mandates",
     "execution",

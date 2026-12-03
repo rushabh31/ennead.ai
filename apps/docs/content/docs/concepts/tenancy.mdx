@@ -101,6 +101,12 @@ Further guards:
 - `REVOKE INSERT, UPDATE` on registry and market reference tables (`strategy_version`, `evidence_item`, `mark`), seeded by the migrator.
 - `desk.live_access` and `desk.live_access_event` have all privileges revoked from all three roles (`0009_live_access.sql`).
 - `desk.reserve_entry` is `SECURITY INVOKER`, so it runs under the caller's RLS context.
+- The discovery tables (`discovery_policy`, `discovery_state`, `discovery_scan`, `discovery_candidate`, `discovery_proposal`, `mandate_discovery`) use the same `tenant_scope` policy with `FORCE ROW LEVEL SECURITY` (`0035_real_desk.sql`). Scans, candidates and proposals are append-only: no role holds `UPDATE` or `DELETE`. Only `desk_api` writes the policy and `follow_discovery`.
+- On `desk.market_universe` the worker holds `INSERT` and `DELETE` but never `UPDATE`, and restrictive policies confine both to `origin = 'discovery'` rows, so it can never touch or re-enable an owner's row.
+
+## Workspace kind
+
+Each tenant is a `demo` or a `real` workspace (`desk.tenant.workspace_kind`, default `demo`; `deskctl migrate --workspace real|demo` chooses it for a new database). A real workspace has no fixture evidence, marks or runs, and refuses every fixture run start with 409, failing closed if the kind cannot be read. Tests and the mock UI use demo; `deskctl replay` starts a fixture run, so it needs a demo workspace.
 
 The `desk_research` role is why the research worker "has no cash access": it cannot read or write the tables that hold money, regardless of what its code tries.
 

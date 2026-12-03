@@ -52,6 +52,8 @@ A run is either a **fixture** run or a **Market** run, fixed at start and frozen
 | Strategy versions | `strategies/*/manifest.json` | `strategies/market/*/manifest.json` |
 | Exits | Absolute prices in the manifest | `relative_exit` resolved from the actual fills |
 
+A tenant is a `demo` or a `real` workspace (`desk.tenant.workspace_kind`, set by `deskctl migrate --workspace real|demo`, default `demo`). A demo workspace holds the fixture seed. A real workspace starts empty, trades venue data only and refuses a fixture run with 409 (`This workspace trades real market data only. Recorded sessions are not available.`). Its symbols come from [candidate discovery](/docs/trading/candidate-discovery).
+
 ## Money
 
 Every money, price and quantity field in this section is a `Decimal` (Rust `rust_decimal`, Python `Decimal`) and a string in JSON and TypeScript. Receipt and proposal money is exactly 2 dp, half-even.
@@ -64,6 +66,7 @@ Alpaca live routing exists but needs all of: operator flag `DESK_LIVE_TRADING=en
 
 <Cards>
   <Card title="Strategies" href="/docs/trading/strategies">Manifests, versions, the technical-analysis library, approval and the Target 2 versions.</Card>
+  <Card title="Candidate discovery" href="/docs/trading/candidate-discovery">The daily scan that finds, filters, calibrates and ranks the symbols a real desk watches.</Card>
   <Card title="Candidate ranking" href="/docs/trading/candidate-ranking">The two-stage screen and the scorer.</Card>
   <Card title="Risk and mandates" href="/docs/trading/risk-and-mandates">Mandate fields and every gate with its code.</Card>
   <Card title="Execution" href="/docs/trading/execution">Sizing, the order state machine and the dispatch loop.</Card>

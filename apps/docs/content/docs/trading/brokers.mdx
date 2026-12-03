@@ -124,7 +124,13 @@ The same adapter type with `AlpacaVenue::Live` (`AlpacaPaperAdapter::new_live`, 
 3. The live authority has not expired and has not been revoked.
 4. The account's active connection is Alpaca live.
 
-Plus for entries: a strategy version approved for live ([strategies](/docs/trading/strategies#approval-for-live-entries)), and a binding that still names the venue account the live keys were verified to reach. Any missing or unreadable condition means `LIVE_DISABLED`. Agents and the research worker can never unlock live, change live limits or widen authority. Worker sweeps re-read the live venue's status and no-shorting setting and release the live lease if the keys reach another Alpaca account. See [live trading](/docs/live-trading).
+Plus for entries: a strategy version and, for a Market entry, a calibration approved for live by a person ([strategies](/docs/trading/strategies#approval-for-live-entries)), and a binding that still names the venue account the live keys were verified to reach. Any missing or unreadable condition means `LIVE_DISABLED`. Agents and the research worker can never unlock live, change live limits or widen authority. Worker sweeps re-read the live venue's status and no-shorting setting and release the live lease if the keys reach another Alpaca account. See [live trading](/docs/live-trading).
+
+The live host is fixed by `crates/brokers/src/host_policy.rs`: a release build can name only `api.alpaca.markets`. A loopback stub (the IP literals `127.0.0.1` or `[::1]`, never `localhost`) exists only in a build with the `testkit` feature, and such a build refuses the real live host.
+
+## Discovery sources
+
+`crates/brokers/src/alpaca_screener.rs` implements `CandidateSource` for the daily [candidate discovery](/docs/trading/candidate-discovery) scan: `most_actives` (`GET /v1beta1/screener/stocks/most-actives?by=volume`), `assets` (`GET /v2/assets?status=active&asset_class=us_equity`) and `snapshots` (`GET /v2/stocks/snapshots`). They are GET only and use the data key the ingest already holds. These endpoints have never been exercised against the real Alpaca service.
 
 ## Robinhood MCP
 

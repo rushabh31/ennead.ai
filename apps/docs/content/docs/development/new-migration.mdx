@@ -7,11 +7,11 @@ Schema changes go in a new file `db/migrations/NNNN_<snake_name>.sql`, where `NN
 
 ## Numbering
 
-The tree currently contains migrations `0001` through `0024`, and there is **no `0012`** (that number was never used). The latest are `0021_alpaca_paper_taken.sql`, `0022_live_connection_exposure_guard.sql`, `0023_decision_amendment.sql` and `0024_workflow_run_fixture_t2.sql`. Always take the next number after the highest file present, and do not fill gaps.
+The tree currently contains migrations `0001` through `0035`, with **no `0012` and no `0027`** (those numbers are unused). The latest are `0032_alert_outbox.sql`, `0033_live_baseline.sql`, `0034_calibration.sql` and `0035_real_desk.sql`. Always take the next number after the highest file present, and do not fill gaps.
 
 <Callout type="warn" title="Stale wording in CLAUDE.md">
 
-`CLAUDE.md` and the `new-migration` skill describe `0001`-`0006` as frozen, and `CLAUDE.md` also says not to edit `0001`-`0008`. The path-guard hook only asks before `0001`-`0006`. The repository has since grown to `0024`, so treat every existing migration as immutable. Add a new file instead of editing one.
+`CLAUDE.md` and the `new-migration` skill describe `0001`-`0006` as frozen, and `CLAUDE.md` also says not to edit `0001`-`0008`. The path-guard hook only asks before `0001`-`0006`. The repository has since grown to `0035`, so treat every existing migration as immutable. Add a new file instead of editing one.
 
 </Callout>
 

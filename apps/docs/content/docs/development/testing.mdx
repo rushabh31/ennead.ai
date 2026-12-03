@@ -20,7 +20,9 @@ The machine is shared with other agents. Run only the layer your change touches,
 | Web unit tests | `apps/desk-web/src/**/*.test.{ts,tsx}` | `cd apps/desk-web && pnpm test && pnpm typecheck` |
 | UI parity (Playwright) | `apps/desk-web/e2e`, `tests/ui-parity` | `pnpm exec playwright test --project=<name>` |
 
-`make check`, `make test-rust`, `make test-py`, `make test-web`, `make contracts` and `make ci` wrap these. `make ci` runs contracts, then `cargo check --workspace --locked`, `cargo test --workspace --locked`, the Python tests and the web tests. It is heavy.
+`make check`, `make test-rust`, `make test-py`, `make test-web`, `make contracts`, `make release-features` and `make ci` wrap these. `make ci` runs contracts, then `scripts/check-release-features.sh`, `cargo check --workspace --locked`, `cargo test --workspace --locked`, the Python tests and the web tests. It is heavy.
+
+GitHub Actions runs the whole Rust workspace (including acceptance) on Postgres 16, the Python checks, contract validation, the web unit tests and build, and the `normalizer` and `structure` Playwright projects on each pull request. It does not run `openapi_conformance.py` or the `flows-app` and `a11y-app` projects. See [contributing](/docs/development/contributing) for the job list and the required "CI ok" check.
 
 ## Rust
 
@@ -113,6 +115,7 @@ No automated test reaches a real Alpaca host. Alpaca paper is covered with mocks
 ```bash
 cd services/research-worker
 uv run --frozen ruff check .
+uv run --frozen ruff format --check .
 uv run --frozen mypy src
 uv run --frozen pytest -q
 ```

@@ -49,6 +49,16 @@ The six real provider adapters (OpenAI, Anthropic, Google, OpenRouter, Ollama, G
 
 A `market` run (run source `market`, as opposed to a `fixture` run) is decided by the server at start. The worker only adds News analyst commentary on vendor news and never proposes, sizes or abstains it. See [graph](/docs/research/graph#market-runs).
 
+## Real and demo workspaces
+
+A tenant is a `demo` or a `real` workspace (`desk.tenant.workspace_kind`, set by `deskctl migrate --workspace real|demo`, default `demo`). A real workspace refuses every fixture run start (`storage::research::start_in_tx`), so there the fixed graph's nine-role debate never runs: every run is a Market run and the worker's only job on it is News analyst commentary. The full crew, the variants above and the [autonomous team](/docs/research/autonomy) run on fixture sessions in a demo workspace (tests, the mock UI, and `deskctl replay` against a demo install).
+
+## Who picks the symbols
+
+Not the worker. In a real workspace the account worker (Rust) runs a daily discovery scan per connection (`DESK_DISCOVERY=on`): it collects candidates, filters them with a pure Rust filter, calibrates the survivors across the Market strategies and ranks them by calibrated score. A per-bar market scan (`DESK_MARKET_SCAN`) then starts Market runs for the pairs with an edge. Neither step involves a model. See [trade lifecycle](/docs/concepts/trade-lifecycle#where-a-run-starts).
+
+`scout.py` holds an optional scout that would read vendor headlines, ask a model for up to 10 tickers and post them to `POST /internal/v1/discovery/proposals` (`reason_code = "news"`). It is off unless `DESK_SCOUT=enabled` and `DESK_ALLOW_MODEL_EGRESS=1`, posts nothing with the fixture provider, and is not yet called from the worker's loop. A proposed symbol only adds input to the Rust filter; it cannot skip the filter, the calibration, the ranking or any gate, and the route refuses proposals for a live connection.
+
 ## Pages in this section
 
 <Cards>
@@ -93,6 +103,8 @@ A `market` run (run source `market`, as opposed to a `fixture` run) is decided b
 
 <File name="market_news.py" />
 
+<File name="scout.py" />
+
 <Folder name="graph">
 
 <File name="build.py" />
@@ -126,6 +138,12 @@ A `market` run (run source `market`, as opposed to a `fixture` run) is decided b
 <File name="metered.py" />
 
 <File name="turns.py" />
+
+<File name="openai_turns.py" />
+
+<File name="live.py" />
+
+<File name="dispatch.py" />
 
 <File name="runner.py" />
 

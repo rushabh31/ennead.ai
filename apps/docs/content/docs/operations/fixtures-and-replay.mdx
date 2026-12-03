@@ -15,7 +15,7 @@ Fixtures live in `fixtures/<fixture-id>/session.json` and are validated against 
 | `earnings-session-t2` | `event-continuation@5` | The same session with a final target in the exit policy: `final_target.trigger_close_gte = 51.10` (Target 2) and an extra `exit.final_target` tape template. Added by migration `0024`. |
 | `wide-spread-session` | `event-continuation@3` | Same bars and economics, but the quote at the decision is `49.94 / 50.06` (24 bp spread) instead of `49.98 / 50.02` (8 bp), to exercise the spread limit. |
 
-All symbols and numbers are synthetic and tagged `rights_tag: synthetic-fixture`. The primary instrument is `SYN:KITE`; the others are `SYN:ORLN`, `SYN:VLTA`, `SYN:MRDN`. Strategy versions `@3` and `@5` are loaded from `strategies/` as reference data; the live strategy allowlist is separate and never includes the fixture version `@5`.
+All symbols and numbers are synthetic and tagged `rights_tag: synthetic-fixture`. The primary instrument is `SYN:KITE`; the others are `SYN:ORLN`, `SYN:VLTA`, `SYN:MRDN`. Strategy versions `@3` and `@5` are loaded from `strategies/` as reference data. Their manifests have no `market` run source, so they can never go live (see [the strategy gate](/docs/live-trading/failure-modes#the-strategy-gate)).
 
 ### What the file holds
 
@@ -105,4 +105,8 @@ Canonical digests rely on sorted object keys, so `serde_json` must not enable `p
 
 ## Seeding the demo workspace
 
-`deskctl migrate --seed` creates the workspace and starts run `R-1042` (fixture `earnings-session`, variant `full_team`, pace `seed`, seed 42). It is idempotent: once the run exists nothing changes. `scripts/dev-seed.sh` does the same for `desk_dev`.
+`deskctl migrate --seed` (or `--workspace demo`, which is `--load-reference --seed`) creates the demo workspace and starts run `R-1042` (fixture `earnings-session`, variant `full_team`, pace `seed`, seed 42). It is idempotent: once the run exists nothing changes. `scripts/dev-seed.sh` does the same for `desk_dev`. `deploy/compose.yaml` creates a demo workspace by default.
+
+## Real workspaces refuse fixtures
+
+A workspace created with `deskctl migrate --workspace real` (the default of `compose.paper-broker.yaml` and `compose.live.yaml` on a fresh database) has no fixture evidence, marks or run. The server refuses every fixture start there, evaluation lab included, with 409 `CONFLICT` "This workspace trades real market data only. Recorded sessions are not available." (`crates/storage/src/research.rs`). Replay and the tests use a demo workspace. The kind is a column, `desk.tenant.workspace_kind` (migration `0035`), and an existing database keeps its kind.

@@ -1,0 +1,123 @@
+---
+title: "Candidate discovery"
+description: "The daily scan that finds the symbols a real desk watches: sources, the deterministic filter, calibration, ranking, the shortlist that mandates follow and the per-bar market scan."
+---
+
+On a real desk the owner does not type symbols. Once per session day the account worker scans each Alpaca connection, filters the candidates with fixed rules, calibrates the survivors against the Market strategies and ranks them by calibrated score. Mandates that follow discovery trade the eligible symbols of the newest scan. No model decides any of it: the crew's scout can only suggest symbols, and every suggestion goes through the same filter, calibration, ranking and gates.
+
+This daily rank is separate from the per-run scorer on [candidate ranking](/docs/trading/candidate-ranking), which picks one pair inside a run.
+
+<Callout type="warn" title="Never exercised against the real service">
+
+The Alpaca screener, snapshot and asset endpoints (`crates/brokers/src/alpaca_screener.rs`) have never been exercised against the real Alpaca service. Neither has Alpaca live.
+
+</Callout>
+
+## When a scan runs
+
+`services/account-worker/src/discovery.rs` is inert unless `DESK_DISCOVERY` is exactly `on` (default off). With `DESK_READ_ONLY=1` it does nothing. On each ingest loop iteration `tick` starts a scan when all of these hold:
+
+- the connection's policy has `enabled` true;
+- a session opens today or is open (US Eastern session date);
+- the time is past `DESK_DISCOVERY_AT` (`HH:MM`, US Eastern, default `09:00`; an unreadable value is the default);
+- the connection has no scan for that session date;
+- a failed scan of the same date is at least 5 minutes old.
+
+A per-connection advisory lock (`discovery:<connection_id>`) keeps one scan per connection at a time across workers and `deskctl`. There is one scan per connection and session date; running it again writes nothing.
+
+```bash
+deskctl market discover [--connection C] [--dry-run]   # one scan now, printed as a table
+```
+
+`--dry-run` writes nothing and prints the ranked list.
+
+## Sources
+
+Each symbol records where it came from (`origins`):
+
+| Origin | Source |
+|---|---|
+| `base` | `market::discovery::BASE_UNIVERSE`: a fixed list of large, liquid US stocks and ETFs. Changing it is a code change |
+| `screener` | Alpaca most-actives by volume, top 50 (skipped when the policy's `use_screener` is false) |
+| `pin` | The owner's `pins` in the policy |
+| `agent` | The scout's proposals for the session date, `POST /internal/v1/discovery/proposals`: at most 10 per call and per day, paper connections only (422 for a live connection) |
+
+Facts come from the Alpaca asset list (tradable, listed) and snapshots (last price, previous session dollar volume, spread). A screener error is recorded as `unavailable` and the scan continues. If the asset list or the snapshots do not load, the scan fails (every symbol would otherwise read `NO_DATA`) and is retried after 5 minutes.
+
+## Filter
+
+`market::discovery::select` (`crates/market/src/discovery.rs`) is pure: no IO, no clock, no floats. A symbol seen by several sources keeps a fact only when every source agrees; disagreement is unknown, and unknown fails closed. Checks run in this order and the first failure is the skip code:
+
+| Code | Rule |
+|---|---|
+| `EXCLUDED_BY_OWNER` | In the policy's `excludes` |
+| `NOT_TRADABLE` | Not tradable or not listed |
+| `NO_DATA` | Any of tradable, listed, price, dollar volume or spread unknown |
+| `PRICE_BELOW_MIN` | Last price below `min_price` |
+| `ILLIQUID` | Previous session dollar volume below `min_dollar_volume` |
+| `SPREAD_WIDE` | Spread above `max_spread_bp` |
+| `OVER_CAP` | The watchlist already holds `max_watch` symbols |
+| `NEW_SYMBOL_CAP` | Symbol has no stored history and `max_new_per_day` new symbols are already in |
+
+Survivors are ordered pins first (by symbol), then by dollar volume descending, then by symbol, and fill the watchlist up to `max_watch`. Golden cases are in `contracts/test-vectors/discovery.json`.
+
+### Policy
+
+`desk.discovery_policy` holds one `DiscoveryPolicy` per connection. Defaults before the first save (revision 0):
+
+| Field | Default |
+|---|---|
+| `enabled` | true |
+| `min_price` | 5.00 |
+| `min_dollar_volume` | 2000000.00 (previous session, on the connection's feed; IEX by default, so far below consolidated volume) |
+| `max_spread_bp` | 10 |
+| `max_watch` | 20 (1 to 50) |
+| `max_new_per_day` | 5 |
+| `use_screener` | true |
+| `pins`, `excludes` | empty |
+
+`GET /v1/connections/{connectionId}/discovery` returns the policy, its revision and the newest scan summary. `PUT` replaces it (scope `connection:write`, plus `live:unlock` on a live connection); 422 outside the bounds. Saving the policy of a live connection re-locks an unlocked live account. Agents and the research worker cannot call it.
+
+## Universe sync
+
+Discovery writes `desk.market_universe` rows with `origin = 'discovery'`; the owner's rows have `origin = 'owner'` ([market data](/docs/trading/market-data#universe)). `storage::discovery::sync_discovery_universe` adds the watchlist and deletes discovery rows that left it, except rows that still hold an open position or a working order. It never touches an owner row, never adds an excluded symbol and keeps enabled rows within `MAX_UNIVERSE` (100).
+
+On a live connection (D2) a discovery symbol is added only while the live access is unlocked on that connection, the worker's `DESK_LIVE_TRADING` is `enabled`, and the symbol has a person-approved calibration; the live limits are unchanged. Otherwise the live universe stays as it was and the scan still records its list. Any other live universe change re-locks.
+
+## Calibrate and rank
+
+The scan calibrates the watchlist in one job (`crate::calibrate::run`) for the Market strategy versions pinned by mandates that follow discovery. When no mandate follows discovery the step is skipped and symbols show `NOT_CALIBRATED`. A failed calibration fails the scan (retried after 5 minutes); recording it would show every symbol as having no edge. On a live connection a symbol the live ingest does not already list is never backfilled.
+
+`market::discovery::rank` takes each symbol's best pair from the stored calibrations. A symbol **has an edge** only when its pair has model support **and** a positive `score_bp`. Eligible symbols come first, by score descending, then by symbol; ties between pairs go to the lower strategy version id. The rest are skipped with a reason code:
+
+| Code | Meaning |
+|---|---|
+| `NO_POSITIVE_SCORE` | Supported pair, but no positive score |
+| first support reason, else `NO_MODEL_SUPPORT` | No pair has model support: no calibrated model for this pair |
+| `NOT_CALIBRATED` | No calibration for the symbol |
+
+`NO_MODEL_SUPPORT` means there is no usable calibrated model for that pair today, not that the strategy can never trade.
+
+The scan is recorded in `desk.discovery_scan` (counts `considered`, `passed_filter`, `calibrated`, `with_edge`) and `desk.discovery_candidate` (every symbol, eligible or skipped, with origins, reason code, best pair and its calibration's `valid_until`). Progress is in `desk.discovery_state` (phases `sources`, `filter`, `backfill`, `calibrate`, `rank`, `done`, `failed`).
+
+## Mandates follow the shortlist
+
+`PUT /v1/mandates/{mandateId}/discovery` with `follow_discovery` (scope `mandate:write`, stored in `desk.mandate_discovery`; absent means false). On a live mandate the change re-locks an unlocked live account.
+
+`storage::discovery::mandate_symbols` decides a mandate's tradable symbols: its `allowed_symbols`, plus, when it follows discovery, the eligible symbols of its connection's newest scan whose calibration is still valid, minus excludes.
+
+## Market scan
+
+`services/account-worker/src/market_scan.rs` watches the shortlist bar by bar. It is inert unless `DESK_MARKET_SCAN` is `paper` or `paper+live` (default off). A live mandate is scanned only with `paper+live` **and** `DESK_LIVE_TRADING=enabled` on that worker.
+
+After an ingest poll stores a new closed bar, it checks every active, unpaused mandate without an open run, working order or position, symbol by symbol, with no model and no text. A run starts only when the dry check `would_qualify` selects a pair; an idle minute writes nothing.
+
+- **Automatic execution** (`auto_paper`) mandates: the scan starts a Market run (`trigger = "scan"`, `StoredOrNone` scoring), idempotency key `scan:<mandate_id>:<symbol>:<session_date>:<bar>`.
+- **Review** mandates that follow discovery (D3): at most one scan-started proposal per mandate, symbol and day (`scan-review:<mandate_id>:<symbol>:<session_date>`), which a person approves as usual.
+- **Research only** mandates are never scanned.
+
+The scan adds no live path. A started live run still passes the live gate at submission, T1 and send. Autonomous live (O-1) needs every gate, Automatic execution live authority, and a person-approved strategy version and calibration ([approval](/docs/trading/strategies#approval-for-live-entries)).
+
+## Desk status
+
+`GET /v1/accounts/{accountId}/desk-status` returns codes and counts only: the stage and its reason, the discovery phase and counts (`considered`, `passed_filter`, `calibrated`, `with_edge`), per-source status, the next scan time, the followed eligible symbols being watched, and the worker's `scan_mode` and `live_mode`. The Desk status card renders it, and the Opportunities page of a real workspace lists the newest scan (source `discovery`). Market times show in New York time.

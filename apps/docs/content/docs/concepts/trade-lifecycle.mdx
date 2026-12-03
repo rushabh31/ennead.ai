@@ -5,6 +5,19 @@ description: "One trade followed end to end, from research proposal to receipt, 
 
 This page follows a single entry through the system. The path is the same for the deterministic fixture session (the simulator) and for a Market run on the wall clock; where they differ, the difference is called out. Function names are real and live in the files shown.
 
+## Where a run starts
+
+| Run | Started by | Where it can run |
+|---|---|---|
+| Fixture run | A person: `POST /v1/mandates/{mandateId}/runs` with a fixture session | Demo workspace only. A real workspace (`desk.tenant.workspace_kind = 'real'`) answers 409 |
+| Market run | A person, or the account worker's per-bar market scan (`trigger = "scan"`) | Paper, and live behind the live gate |
+
+In a real workspace nobody types symbols. Once per session day (`DESK_DISCOVERY=on`, at `DESK_DISCOVERY_AT`, default 09:00 New York time) the account worker scans each connection (`services/account-worker/src/discovery.rs`): a fixed liquid base list, the Alpaca most-actives screener, snapshots, assets and the owner's pins and excludes feed a pure Rust filter (`crates/market/src/discovery.rs`: price, liquidity, spread, tradability). Survivors are calibrated across the Market strategies and ranked by calibrated score. A candidate has an edge only with model support **and** a positive score; anything else carries a skip code such as `NOT_CALIBRATED` or `NO_POSITIVE_SCORE`. A scan without asset or snapshot data, or with a failed calibration, fails and is retried five minutes later. The Alpaca screener, snapshot and asset endpoints have never been exercised against the real service. Mandates that follow the shortlist (`PUT /v1/mandates/{mandateId}/discovery`, `follow_discovery`) trade its symbols. `deskctl market discover [--connection C] [--dry-run]` runs a scan by hand.
+
+After each new closed bar the market scan (`services/account-worker/src/market_scan.rs`, `DESK_MARKET_SCAN=paper` or `paper+live`, default off) checks each active, unpaused mandate without a working order or position. For an Automatic execution mandate it starts a Market run when a pair would be selected. A Review mandate that follows the shortlist gets at most one scan-started proposal per symbol and day, which waits for a person. A live mandate is scanned only with `paper+live` and `DESK_LIVE_TRADING=enabled`. No model is involved in any of this.
+
+A Market run is decided by the server at start (`storage::market_runs`): it freezes the ingested bars, quote and news, scores each pair from the tenant's stored calibrations (none means `NO_MODEL_SUPPORT`, "no calibrated model for this pair", and the run abstains), builds the proposal from its own snapshot and submits it through `decisions::submit_server_proposal`. From the decision on, it follows the same path as below. `GET /v1/accounts/{accountId}/desk-status` reports the stage and counts (considered, passed the filter, calibrated, with an edge, watching) that the Desk status card shows.
+
 ## Sequence
 
 ```text

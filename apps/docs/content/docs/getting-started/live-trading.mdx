@@ -138,7 +138,7 @@ The owner decided on 2026-12-02 that the crew's scan may start live runs by itse
 
 **Recommended first:** three supervised live sessions with **Review every proposal**, you watching each one, before you set **Automatic execution**. The app counts them; it is advice, not a lock.
 
-**When it trades:** a live calibration approval lasts 7 days, so unattended live trading pauses until a person approves the next calibration. Most days the scan finds no pair with an edge and the Desk says no trade; that is the bar working.
+**When it trades:** a calibration from the daily scan is valid for 7 days, and live use needs a person-approved calibration that is still valid, so unattended live trading pauses until a person approves the next one. Most days the scan finds no pair with an edge and the Desk says no trade; that is the bar working.
 
 **Turn the live scan off** (a person then starts each live run): add `DESK_MARKET_SCAN_LIVE=paper` to `deploy/.env` and run block 4 again. Revoking live access (above) stops entries at once. The **hard stop** is stopping the live worker; open positions then rely on their stops resting at Alpaca.
 

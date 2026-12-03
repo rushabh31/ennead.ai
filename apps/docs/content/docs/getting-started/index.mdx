@@ -16,10 +16,15 @@ Live trading is off by default and gated by an operator flag plus a multi-step u
 | Path | Use it for | Entry point |
 |---|---|---|
 | Host development | Working on the code: `cargo run`, `uv run`, `pnpm dev`, Postgres from Homebrew | [Quickstart](/docs/getting-started/quickstart) |
-| Compose stack | Running the desk as containers (Postgres, migrate, API with embedded UI, account worker, research worker) | `deskctl init` then `docker compose`, see [Deployment](/docs/operations/deployment) |
+| Compose stack | Running the desk as containers (Postgres, migrate, API with embedded UI, account worker, research worker) | [Run it locally](/docs/getting-started/run-locally), then [Alpaca paper](/docs/getting-started/paper-trading) and [Alpaca live](/docs/getting-started/live-trading) |
+
+The base stack and the host path make a **demo** workspace (recorded sessions on the Simulator). The Alpaca paper and live overlays make a **real** workspace on a fresh database, where the crew finds its own symbols with a daily scan.
 
 <Cards>
   <Card title="Quickstart" href="/docs/getting-started/quickstart">The shortest real path to a running paper desk with fixtures.</Card>
+  <Card title="Run it locally" href="/docs/getting-started/run-locally">Step by step with Docker Compose: mock UI, Simulator, real models, Alpaca paper, Alpaca live.</Card>
+  <Card title="Alpaca paper trading" href="/docs/getting-started/paper-trading">A real workspace on your Alpaca paper account, copy-paste blocks in order.</Card>
+  <Card title="Alpaca live trading" href="/docs/getting-started/live-trading">Real money behind every gate, starting with you approving each trade.</Card>
   <Card title="Installation" href="/docs/getting-started/installation">Prerequisites and the versions pinned in the repo.</Card>
   <Card title="Configuration" href="/docs/getting-started/configuration">Every environment variable the code reads, grouped by component, with defaults.</Card>
   <Card title="Project layout" href="/docs/getting-started/project-layout">The repository tree and what each path owns.</Card>

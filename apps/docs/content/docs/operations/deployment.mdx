@@ -56,7 +56,7 @@ Every base image is pinned by digest. `deploy/release.lock` holds `PG_IMAGE`, `D
 | Service | Image | Command | Secrets | Notes |
 |---|---|---|---|---|
 | `postgres` | `PG_IMAGE` | stock | `db_admin` | Volume `pgdata`; healthcheck `pg_isready` over TCP; limit 1 CPU, 1 GB |
-| `migrate` | `DESK_IMAGE` | `migrate --bootstrap-roles --load-reference --seed --setup-token-file /run/secrets/setup_token` | `db_admin`, `db_api`, `db_worker`, `db_research`, `setup_token` | One-shot (`restart: "no"`); waits for a healthy postgres |
+| `migrate` | `DESK_IMAGE` | `migrate --bootstrap-roles --workspace ${DESK_WORKSPACE:-demo} --setup-token-file /run/secrets/setup_token` | `db_admin`, `db_api`, `db_worker`, `db_research`, `setup_token` | One-shot (`restart: "no"`); waits for a healthy postgres |
 | `api` | `DESK_IMAGE` | `serve --listen 0.0.0.0:8080` | `db_api`, `service_token` | Published only on `127.0.0.1:8080`; networks `book` and `front`; health check `deskctl health --local` |
 | `account-worker` | `DESK_IMAGE` | `worker --gateway simulator` | `db_worker` | Mounts `evidence` and `simstate`; simulator state is the venue's truth, so no other service mounts it |
 | `research` | `RESEARCH_IMAGE` | `research-worker --provider profile` | `db_research`, `service_token` | `DESK_API_URL=http://api:8080`; waits for a healthy `api`; limit 1 CPU, 1 GB |
@@ -137,7 +137,18 @@ Overlays are extra `-f` files layered over `deploy/compose.yaml`. They only ever
 
 ### compose.paper-broker.yaml
 
-Routes the account worker to **Alpaca paper**. The worker fixes the base URLs to Alpaca's paper hosts (`https://paper-api.alpaca.markets`, `wss://paper-api.alpaca.markets/stream`); no variable can point it elsewhere. It sets `DESK_ALPACA_CHECK=worker` on the API, `command: [worker, --gateway, alpaca-paper]`, `DESK_GATEWAY=alpaca-paper`, the key files `alpaca_key_id` and `alpaca_secret` from `deploy/secrets/`, and adds the `broker-egress` network. Optional variables: `DESK_ALPACA_SYMBOL_MAP` (maps the synthetic `SYN:KITE` to a real paper-tradable ticker), `DESK_MARKET_DATA=paper`, `DESK_MARKET_POLL_SECS` (1 to 3600, default 5), `DESK_MARKET_FEED` (`iex` or `sip`, default `iex`) and the `ALPACA_DATA_PAPER_*_FILE` key files. The header of the file documents the full switch-on sequence, ending with `deskctl connection switch --to alpaca --reason "..."`.
+Routes the account worker to **Alpaca paper**. The worker fixes the base URLs to Alpaca's paper hosts (`https://paper-api.alpaca.markets`, `wss://paper-api.alpaca.markets/stream`); no variable can point it elsewhere. It sets `DESK_ALPACA_CHECK=worker` on the API, `command: [worker, --gateway, alpaca-paper]`, `DESK_GATEWAY=alpaca-paper`, the key files `alpaca_key_id` and `alpaca_secret` from `deploy/secrets/`, and adds the `broker-egress` network. The header of the file documents the full switch-on sequence, ending with `deskctl connection switch --to alpaca --reason "..."`.
+
+It also sets these defaults, each overridable from `deploy/.env`:
+
+| Variable | Default here | Effect |
+|---|---|---|
+| `DESK_WORKSPACE` | `real` | `migrate --workspace real` on a fresh database: no fixture evidence, marks or run, fixture runs refused. An existing demo database stays demo (`migrate` warns and changes nothing) |
+| `DESK_DISCOVERY` | `on` | Daily candidate discovery: the crew finds its own symbols (only the exact value `on` enables it) |
+| `DESK_MARKET_SCAN` | `paper` | Per-bar scan of paper mandates that follow the shortlist (`paper`, `paper+live`; anything else is off) |
+| `DESK_MARKET_DATA` | `paper` | Alpaca data ingest for the paper worker; discovery needs it |
+
+Other optional variables: `DESK_ALPACA_SYMBOL_MAP` (demo workspaces only: maps the synthetic `SYN:KITE` to a paper-tradable ticker), `DESK_MARKET_POLL_SECS` (1 to 3600, default 5), `DESK_MARKET_FEED` (`iex` or `sip`; still validated, but each connection's feed now comes from its market universe) and the `ALPACA_DATA_PAPER_*_FILE` key files. The Alpaca screener, snapshot and asset endpoints that discovery reads have never been exercised against the real service.
 
 One desk account per Alpaca key: the worker refuses to start unless exactly one paper Alpaca connection exists. Switching back to the simulator is only possible while the account has no fill from Alpaca.
 
@@ -149,11 +160,24 @@ Lets only the research worker call model providers. Sets `DESK_ALLOW_MODEL_EGRES
 
 <Callout type="error" title="Live trading: off by default, gated, never exercised against the real service">
 
-This overlay adds a separate worker `account-worker-live` (profile `live`, gateway `alpaca-live`) and the live key mounts. Alpaca live, and live Target 2, have never been exercised against the real service. It does nothing unless **all** of the following hold, each checked by the API and again by the worker at send time: `DESK_LIVE_TRADING=enabled` on the API and the worker; the user completed all five live-access steps and unlocked by typing GO LIVE; the live authority is unexpired and unrevoked; the account's active connection is Alpaca live; and the run is a Market run (fixture runs never route live). Robinhood live is refused. Any missing or unreadable condition fails closed as `LIVE_DISABLED`.
+This overlay adds a separate worker `account-worker-live` (profile `live`, gateway `alpaca-live`) and the live key mounts. Alpaca live, and live Target 2, have never been exercised against the real service. No live entry is sent unless **all** of the following hold, each checked by the API and again by the worker at send time: `DESK_LIVE_TRADING=enabled` on the API and the worker; the user completed all five live-access steps and unlocked by typing GO LIVE; the live authority is unexpired and unrevoked; the account's active connection is Alpaca live; the run is a Market run (fixture runs never route live); a person approved the strategy version; and a person approved the calibration the run was scored from. Robinhood live is refused. Any missing or unreadable condition fails closed as `LIVE_DISABLED`.
 
 </Callout>
 
-Without `--profile live` the live worker never starts; without the flag it starts exits-only (stops, exits, cancels and flatten for existing live exposure, never entries). Unset live key files mount `/dev/null`, which also fails closed. Do not treat this overlay as a recommendation: read [Live trading](/docs/live-trading) first and start, if at all, with the smallest limits you can set.
+Without `--profile live` the live worker never starts; without the flag it starts exits-only (stops, exits, cancels and flatten for existing live exposure, never entries). Unset live key files mount `/dev/null`, which also fails closed. `ALPACA_PAPER_KEY_ID_FILE` (the paper key **id** only) is required: Compose refuses to start without it, and the worker refuses to start if it is unreadable, empty or equal to the live key id.
+
+What else the overlay sets:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `migrate` | `--workspace ${DESK_WORKSPACE:-real}` | A real workspace on a fresh database |
+| `DESK_MARKET_DATA` (live worker) | `${DESK_MARKET_DATA_LIVE:-live}` | Live quotes for Market runs; read only with the flag, or by an exits-only worker supervising exposure |
+| `DESK_DISCOVERY` (live worker) | `on` | Daily candidate discovery on the live connection |
+| `DESK_MARKET_SCAN` (live worker) | `${DESK_MARKET_SCAN_LIVE:-paper+live}` | **Autonomous live is on by default here** (owner decision O-1): the scan may start runs on live mandates with Automatic execution authority. It scans live mandates only when the worker's flag is also on, and a started run still passes every live gate at submission, T1 and send. With Review authority the crew only proposes. Set `DESK_MARKET_SCAN_LIVE=paper` to turn the live scan off |
+| healthcheck | `deskctl worker-health --local` | Unhealthy when the live writer lease lapsed while a live position is open. Docker only marks the container; it does not restart it |
+| `DESK_ALPACA_LIVE_SYMBOL_MAP` | unset | Leave it unset: the live adapter refuses every entry whose venue symbol differs from the desk symbol (stops and exits still route) |
+
+Before the first session run `deskctl live-check` (read only). During it use `deskctl worker-health`, `deskctl doctor` and `deskctl breaks`; to stop entries, `deskctl live revoke --reason "..."`. The hard stop is `docker compose ... stop account-worker-live`, after which an open live position relies on the stop resting at the broker. Do not treat this overlay as a recommendation: read [Live trading](/docs/live-trading) first and start, if at all, with the smallest limits you can set.
 
 ## Optional local inference
 
@@ -170,16 +194,21 @@ docker compose -f deploy/compose.yaml --profile ollama up -d
 | Variable | Meaning |
 |---|---|
 | `DESK_LIVE_TRADING` | Operator flag, exact value `enabled` |
+| `ALPACA_PAPER_KEY_ID_FILE` | Paper key **id** file, required by `compose.live.yaml` for the "live key is not the paper key" check |
 | `ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE` | Live order key files |
-| `DESK_ALPACA_LIVE_SYMBOL_MAP` | JSON desk symbol to live ticker for the live worker |
-| `DESK_MARKET_DATA` | `paper` turns on the Alpaca data ingest for the paper worker; unset is off |
+| `DESK_ALPACA_LIVE_SYMBOL_MAP` | Leave unset. A non-identity map makes the live adapter refuse every entry for that symbol; it never shares the paper map |
+| `DESK_MARKET_DATA` | `paper` turns on the Alpaca data ingest for the paper worker (default `paper` with `compose.paper-broker.yaml`) |
 | `DESK_MARKET_DATA_LIVE` | `live` (default when the live overlay runs) |
 | `DESK_MARKET_POLL_SECS` | Poll interval, 1 to 3600, default 5 |
-| `DESK_MARKET_FEED` | `iex` or `sip`, default `iex` |
+| `DESK_MARKET_FEED` | `iex` or `sip`; validated, but each connection's feed comes from its market universe |
+| `DESK_WORKSPACE` | `demo` or `real`, used by `migrate` on a fresh database. Default `demo` with `compose.yaml` alone, `real` with either Alpaca overlay |
+| `DESK_DISCOVERY` | `on` enables daily candidate discovery in the Alpaca workers. Default `on` with the overlays |
+| `DESK_MARKET_SCAN` | Per-bar scan of the paper worker: `paper` (default with `compose.paper-broker.yaml`) or off |
+| `DESK_MARKET_SCAN_LIVE` | Per-bar scan of the live worker: `paper+live` (default; may start live runs, every gate still applies) or `paper` (a person starts each live run) |
 | `ALPACA_DATA_PAPER_KEY_ID_FILE`, `ALPACA_DATA_PAPER_SECRET_FILE` | Paper data key files |
 | `ALPACA_DATA_LIVE_KEY_ID_FILE`, `ALPACA_DATA_LIVE_SECRET_FILE` | Live data key files |
 
-Worker-side tuning variables read by the account worker include `DESK_RECONCILE_SECS` (default 30 s), `DESK_DECISION_DEADLINE_SECS` (default 345) and `DESK_SIM_FAULTS` (simulator fault injection, for tests). For the full inventory see [Configuration](/docs/getting-started/configuration).
+Worker-side tuning variables read by the account worker include `DESK_RECONCILE_SECS` (default 30 s), `DESK_DECISION_DEADLINE_SECS` (default 345), `DESK_DISCOVERY_AT` (the discovery scan time as `HH:MM` New York time, default `09:00`; a bad value falls back to 09:00) and `DESK_SIM_FAULTS` (simulator fault injection, for tests). The API reads `DESK_CALIBRATION_PAPER_TRADES`, the closed paper trades a calibration needs before live approval (default 10; a value below 10 is ignored, so it can only be raised). The Compose files do not pass `DESK_DISCOVERY_AT` or `DESK_CALIBRATION_PAPER_TRADES` through; add them to the service's `environment` if you need them. For the full inventory see [Configuration](/docs/getting-started/configuration).
 
 ## Design intent (not yet implemented)
 

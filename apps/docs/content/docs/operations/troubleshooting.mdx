@@ -32,14 +32,21 @@ Each failing row names its cause. `doctor` waits up to 45 seconds for workers to
 |---|---|
 | `database schema` | `migrations_applied` is false |
 | `fixture <id>` or `fixtures` | A fixture digest does not match, or none is installed (`DESK_FIXTURES_DIR`) |
-| `mode` | The desk is not in `paper` mode (`DESK_MODE`) |
+| `mode` | `DESK_MODE` is neither `paper` nor `live` with the operator flag on |
 | `gateway` | The account worker's gateway capabilities check failed; the detail shows kind and writer epoch |
 | `time skew` | Clock difference above 5000 ms between host and desk; fix NTP on the Docker host |
 | `market feed` | The feed is unhealthy (for the simulator the feed kind is a fixture) |
 | `stream lag` | No lag figure reported yet; usually the account worker has not started |
 | `model route <provider>` / `model routes` | A route is unhealthy, or none is configured. Without `compose.model-egress.yaml` only fixture and Ollama routes work |
 | `research worker`, `account worker` | No recent heartbeat; the detail shows the last one or `never`. Check that container |
-| `live egress` | `egress.live` is not `disabled`. See [Live trading](/docs/live-trading) |
+| `live mode` | The live block disagrees with itself: it does not repeat the operator flag, says `full` without the flag or `off`/`exits_only` with it, or does not report readiness |
+| `live egress` | Live egress is `enabled` without (flag on and live access ready), or `disabled` with both |
+| `live worker` | Live exposure or live access is ready, but no live worker holds an unexpired writer lease: the position is not supervised and stays on its resting stop. Check `account-worker-live` |
+| `live venue break` | A live venue break is open (detail: kind, since when, why) |
+| `live build` | The binary is a `testkit` build; never run it with real keys |
+| `live baseline` | Live access is ready but no GO LIVE baseline can be read: unlock again, or check the API session |
+
+`deskctl worker-health` prints the three live worker rows alone. See [Live trading](/docs/live-trading).
 
 ## Writer lease and epoch conflicts
 
@@ -62,13 +69,13 @@ Common causes of two writers: two `account-worker` containers on one database, a
 The account worker periodically reconciles the books with the venue (default every 30 s, `DESK_RECONCILE_SECS`). A difference opens a **break** with a severity; `resume` is refused while a critical break is open.
 
 ```bash
-deskctl breaks                 # open breaks of every enabled paper account (JSON)
+deskctl breaks                 # open breaks of the paper accounts and the live account (JSON)
 deskctl breaks --all           # include resolved
 deskctl reconcile              # run a sweep now; exit 1 if any account is unbalanced
 deskctl breaks dispose <break-id> --disposition acknowledged --reason "Checked against the venue statement."
 ```
 
-Break kinds seen in the code include `cash_mismatch`, `position_mismatch`, `submission_unknown` (an order whose outcome is unknown), `writer_conflict`, `schema_drift` and `manifest_digest_mismatch`. The four dispositions are `acknowledged`, `booked_correction`, `venue_confirmed` and `written_off`; reasons must be 10 to 500 characters. A disposition resolves the break only: it never re-enables egress and never unpauses an account. See [Reconciliation](/docs/trading/reconciliation).
+Break kinds seen in the code include `cash_mismatch`, `position_mismatch`, `submission_unknown` (an order whose outcome is unknown), `writer_conflict`, `schema_drift` and `manifest_digest_mismatch`, and on the live account (migration `0031`) `venue_unreadable`, `unprotected_position` and `live_baseline_drift` (critical; each blocks new live entries, never stops or exits), `foreign_holding` and `live_exposure_flag_off` (warning). By default `deskctl breaks` lists the paper accounts and the live account. The four dispositions are `acknowledged`, `booked_correction`, `venue_confirmed` and `written_off`; reasons must be 10 to 500 characters. A disposition resolves the break only: it never re-enables egress and never unpauses an account. See [Reconciliation](/docs/trading/reconciliation).
 
 ## A paused account and resume
 
@@ -99,7 +106,7 @@ With more than one enabled paper account, pass `--account <id>`; otherwise the c
 
 ## Live gate refusals
 
-Every live refusal arrives as `LIVE_DISABLED` (HTTP 403 from the API, a refused command in the worker). The cause is always one of the gate conditions, and failing closed is the rule: the operator flag `DESK_LIVE_TRADING=enabled` is missing on the API or worker, a live-access step was not completed or GO LIVE was not typed, the authority expired or was revoked, the active connection is not Alpaca live, the run is a fixture run (only Market runs may route live), the strategy version is not approved for live, or a key file is empty (an unset `ALPACA_LIVE_*_FILE` mounts `/dev/null`). The live worker also prints "the alpaca-live gateway needs DESK_LIVE_TRADING=enabled" when it starts without the flag. Alpaca live has never been exercised against the real service. See [Live trading failure modes](/docs/live-trading/failure-modes).
+Every live refusal arrives as `LIVE_DISABLED` (HTTP 403 from the API, a refused command in the worker). The cause is always one of the gate conditions, and failing closed is the rule: the operator flag `DESK_LIVE_TRADING=enabled` is missing on the API or worker, a live-access step was not completed or GO LIVE was not typed, the authority expired or was revoked, the active connection is not Alpaca live, the run is a fixture run (only Market runs may route live), the strategy version is not approved for live, the run's calibration is not person-approved, a live entry guard holds (an unreadable venue, an unprotected position, a baseline drift), or a key file is empty (an unset `ALPACA_LIVE_*_FILE` mounts `/dev/null`). A live worker started without the flag does not exit with an error: it logs "DESK_LIVE_TRADING is off: the live worker supervises existing live exposure, exits only", or, with nothing exposed, "DESK_LIVE_TRADING is off and the live account has no exposure: the live worker idles". Alpaca live has never been exercised against the real service. See [Live trading failure modes](/docs/live-trading/failure-modes).
 
 ## API errors
 
@@ -115,10 +122,12 @@ Errors are returned as the `Error` contract with a `code`. The codes defined in 
 | `release.lock: ... is not pinned by digest` | A lock line lacks `@sha256:` | Regenerate with `scripts/release-lock.sh` |
 | `<fixture>/session.json differs from the fixture installed in the desk` | A replay's local file differs from the image's fixture | Rebuild the images or use the file in the repo the desk was built from |
 | `did not reach a final receipt` | Replay waited 180 s without a final receipt | `deskctl doctor`; check the research and account workers |
-| `no enabled paper account` | The seed did not run or the account is disabled | Check the `migrate` logs; `--seed` runs only on a fresh database |
+| `no enabled paper account` | The workspace was not created or the account is disabled | Check the `migrate` logs; the workspace is created only on a fresh database |
 | `--roles-only needs --bootstrap-roles` | Flag misuse | Add `--bootstrap-roles` |
 | `unknown simulator fault` at worker start | A bad `DESK_SIM_FAULTS` value | Unset it |
-| `gateway ... is not allowed in this release` | `--gateway`/`DESK_GATEWAY` is not a supported value | Use `simulator`, `alpaca-paper` (or `alpaca-live` with the flag) |
+| `gateway ... is not allowed in this release` | `DESK_GATEWAY` is not a supported value (`--gateway` is checked by clap first) | Use `simulator`, `alpaca-paper` or `alpaca-live`; `robinhood-mcp` needs `DESK_READ_ONLY=1` |
+| `This workspace trades real market data only. Recorded sessions are not available.` | A fixture run (replay, evaluation lab) in a real workspace | Use a demo workspace for fixtures |
+| `WARNING: This database holds the demo session...` or `...holds a real workspace...` from `migrate` | `--workspace` asks for the other kind than the database holds | Nothing changed. Back up and start a fresh database volume to switch kinds |
 | Setup URL says the token is invalid | The setup token is one-use and expires after 24 h | Register a fresh token: see [Existing installation](/docs/operations/deployment#existing-installation) |
 | `WARN No services to build` from `docker compose ... run` | The images already exist, so there is nothing to build | Harmless; ignore it |
 

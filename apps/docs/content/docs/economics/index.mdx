@@ -66,7 +66,7 @@ The pure logic is in `crates/ledger` (journal builders, FIFO lot matching, alloc
 |---|---|
 | Each fill is booked once | `journal_transaction.source_key UNIQUE (tenant_id, source_key)` plus `desk.inbox` |
 | Postings balance per currency | Deferred constraint trigger `posting_balanced` in migration `0005` |
-| Ledger and trace tables are never updated | `REVOKE UPDATE` for `desk_api` and `desk_worker` in migration `0006` |
+| Ledger, trace and receipt tables are never updated | `REVOKE UPDATE` for `desk_api` and `desk_worker` in migrations `0006` and `0028` |
 | Corrections are new rows | Reversal journals, `adjustment` journals and new `receipt_revision` rows |
 | Every private table is tenant scoped | RLS via `storage::tx::scoped(pool, tenant)` |
 | Pure crates never read the wall clock | Time arrives as a parameter (`occurred_at`, `at`) |

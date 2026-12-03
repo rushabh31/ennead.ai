@@ -33,6 +33,8 @@ description: "What lives in contracts/, the rule that code conforms to the contr
       <File name="accounting.json" />
       <File name="live-access.json" />
       <File name="plan-negotiation.json" />
+      <File name="calibration.json" />
+      <File name="discovery.json" />
       <File name="exit-rules.json" />
       <File name="room.json" />
       <File name="earnings-session.json" />
@@ -52,8 +54,8 @@ description: "What lives in contracts/, the rule that code conforms to the contr
 
 | Path | What it defines | Consumed by |
 |---|---|---|
-| `openapi/desk-api.v1.yaml` | The 94 public operations, with security, parameters, request and response schemas, and the live-access rules in its `info.description`. OpenAPI 3.1. | `services/desk-api` handlers, `apps/desk-web/src/api/schema.d.ts`, `apps/deskctl` |
-| `openapi/internal.v1.yaml` | The 22 service-token operations of `/internal/v1`. | `services/desk-api`, `services/research-worker` models |
+| `openapi/desk-api.v1.yaml` | The 104 public operations, with security, parameters, request and response schemas, and the live-access rules in its `info.description`. OpenAPI 3.1. | `services/desk-api` handlers, `apps/desk-web/src/api/schema.d.ts`, `apps/deskctl` |
+| `openapi/internal.v1.yaml` | The 25 service-token operations of `/internal/v1`. | `services/desk-api`, `services/research-worker` models |
 | `asyncapi/events.v1.yaml` | The run event stream: channel `runEvents`, messages `trace`, `clock`, `run`. AsyncAPI 3.0. See [Run event stream](/docs/api/events). | `routes/sse.rs`, `apps/desk-web/src/api/sse.ts` |
 | `schemas/defs.v1.json` | Shared definitions: `Decimal`, `Timestamp`, `Digest`, `Environment`, `RunStatus`, `RunVariant`, `FixtureId`, `Authority`, `GatewayKind`, `OrderState`, `GateCode`, `ErrorCode`, `RetryClass`, `Error`, `RoleKey` and others. | Everything |
 | `schemas/event-envelope.v1.json` | The canonical trace event. | Storage trace append, SSE, UI |
@@ -112,6 +114,8 @@ The project hooks ask before any edit under `contracts/`, and the migrations the
 | `accounting.json` | Order-reducer and ledger vectors: ledger accounts, fixture journals and totals, reservation trace, protection vectors. Postings are debit-positive, credit-negative. See [Ledger](/docs/economics/ledger). |
 | `live-access.json` | The live-order gate truth table (`inputs`, `live_ready_order`, `rules`, `messages`, `cases`, `unlock`, and the guard rules that cannot be switched off live). Mirrors the `info.description` conditions of the public contract. |
 | `plan-negotiation.json` | Golden values for the 13 by 8 stop and Target 2 grid (`crates/risk` `negotiate::grid`), with exactly one crew point. |
+| `calibration.json` | Market calibration statistics (`cluster_mean`, `bonferroni_z`, `pair_seed`, `stop_floor`, `bootstrap`, rounding). Asserted by `crates/calibration/tests/{stats,run}.rs`. |
+| `discovery.json` | Candidate discovery `select` and `rank` cases for `market::discovery`, as overrides on the default policy. Asserted by `crates/market/tests/discovery.rs`. |
 | `exit-rules.json` | Exit-rule precedence for `execution::exits::next_exit`, policies and cases. |
 | `room.json` | Agent Room projection (crew, lanes, phases, votes, plan, quote, P&L by bar) at selected bars, plus `target2_cases`. |
 | `earnings-session.json` | The canonical synthetic fixture session. `fixtures/earnings-session/session.json` must stay byte-identical to it, and it is never edited. |

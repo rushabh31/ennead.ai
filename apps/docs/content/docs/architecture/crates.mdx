@@ -3,7 +3,7 @@ title: "Crates"
 description: "Responsibility, key types and functions, dependencies and purity of every crate in the Rust workspace."
 ---
 
-The Rust workspace (`Cargo.toml`) has ten library crates under `crates/`, two services (`services/desk-api`, `services/account-worker`), the `apps/deskctl` CLI and the `tests/acceptance` crate. The rule that organises them: pure crates take time, snapshots and configuration as arguments and return decisions; only `crates/storage` touches SQL and only `crates/brokers` talks to a venue.
+The Rust workspace (`Cargo.toml`) has eleven library crates under `crates/`, two services (`services/desk-api`, `services/account-worker`), the `apps/deskctl` CLI and the `tests/acceptance` crate. The rule that organises them: pure crates take time, snapshots and configuration as arguments and return decisions; only `crates/storage` touches SQL and only `crates/brokers` talks to a venue.
 
 ## Dependency graph
 
@@ -20,9 +20,11 @@ Arrows point from a crate to the workspace crates it depends on (taken from each
    |-- ledger     -> execution
    |-- sim        -> execution, market
    |-- brokers    -> execution, market, sim
-   |-- storage    -> brokers, execution, features, ledger, market, risk, strategy
+   |-- calibration -> execution, features, market, sim, strategy
+   |-- storage    -> brokers, calibration, execution, features, ledger, market, risk, strategy
 
- services/account-worker -> brokers, execution, ledger, market, risk, sim, storage, strategy
+ services/account-worker -> brokers, calibration, execution, ledger, market, risk, sim, storage,
+                            strategy
  services/desk-api       -> account-worker, brokers, execution, features, ledger, market,
                             risk, storage, strategy
  apps/deskctl            -> account-worker, brokers, desk-api, sim, storage
@@ -40,6 +42,7 @@ Every crate also depends on `domain`. `crates/storage` does not depend on `sim`;
 | `execution` | yes | no | no |
 | `sim` | yes | no | `SimExchange::save` and `load_or_new` write and read a state file |
 | `ledger` | yes | no | no |
+| `calibration` | yes | no | no |
 | `brokers` | no | yes, for venue read stamps and retry-after maths | HTTP and WebSocket to venues |
 | `storage` | no | database clock in SQL; injected clock elsewhere | all SQL |
 
@@ -55,7 +58,7 @@ Every crate also depends on `domain`. `crates/storage` does not depend on `sim`;
 - `error.rs`: `ErrorCode`, `ApiError`, `DomainError`, `RetryClass`, `Violation`. See [Errors](/docs/api/errors).
 - `events.rs`: `EventType`, `EventEnvelope` and `TapeDisplay` for the trace.
 - `proposal.rs`, `policy.rs`: `Proposal`, `ExitPolicy` (stop, scale-out, trailing, final target), `MandatePolicy`, `TradingWindow`.
-- `live.rs`: the live-gate vocabulary: `RunSource`, `LiveAuthority`, `LiveLimits`, `LiveConnection`, `LiveFacts`, `LiveAction`, `LiveRefusal`.
+- `live.rs`: the live-gate vocabulary: `RunSource`, `LiveAuthority`, `LiveLimits`, `LiveConnection`, `LiveFacts`, `LiveAction`, `LiveRefusal`, `LiveMode` (`Full`, or `ExitsOnly` when the operator flag is off and live exposure exists), `live_ready` and `exits_only_allows`.
 - `fixture.rs`: `SessionFixture`, the typed form of a fixture session file.
 
 ## market
@@ -68,6 +71,7 @@ Every crate also depends on `domain`. `crates/storage` does not depend on `sim`;
 - `source.rs`: the `MarketDataSource` and `NewsSource` traits and the data shapes the ingest stores (`MarketQuote`, `MarketTrade`, `MarketBar`, `VenueClock`, `CalendarDay`). `FixtureSource` is the offline implementation; `RunSource::Market` sources are real vendors, implemented in `crates/brokers`.
 - `staleness.rs`, `session.rs`, `universe.rs`, `policy.rs`, `news.rs`: freshness limits, trading-session state, the per-connection symbol universe and news items.
 - `fixture.rs`: `load_session`, `load_by_id`.
+- `discovery.rs`: the daily candidate filter and rank for the real desk: `DiscoveryPolicy` (defaults `min_price` 5.00, `min_dollar_volume` 2000000.00, `max_spread_bp` 10, `max_watch` 20, `max_new_per_day` 5), `SymbolFacts`, `select` (price, liquidity, spread, tradability, pins and excludes) and `rank` (by calibrated score). Golden values in `contracts/test-vectors/discovery.json`.
 
 ## features
 
@@ -126,6 +130,18 @@ See [Execution](/docs/trading/execution).
 
 See [Ledger](/docs/economics/ledger).
 
+## calibration
+
+`crates/calibration` replays a Market strategy over stored one-minute history and turns the result into a digested score. No IO, no wall clock, no `f64`.
+
+- `engine.rs`: `backtest(pair, params)`, a deterministic replay of one (symbol, strategy version) pair.
+- `fill.rs`: conservative fill rules (`entry_limit`, `entry_fill`, `stop_fill`, `close_rule_fill`, `synthetic_quote`).
+- `stats.rs`: `split` into selection and evaluation windows, `cluster_mean`, `bonferroni_z`, `bootstrap_lcb`, `stop_floor`, `pair_seed`, `data_digest`.
+- `run.rs`: `calibrate`, `calibrate_on`, `family_size`, `selection_passed`, `assess`.
+- `types.rs`: `MethodParams`, `CostModel`, `SessionBars`, `Backtest`, `PairData`, `CalibrationBody`.
+
+The account worker's `calibrate` job feeds it bars and stores the result in `desk.calibration`. A calibration is evidence from past data; it does not promise a profit. Golden values in `contracts/test-vectors/calibration.json`.
+
 ## brokers
 
 `crates/brokers` is the only code that talks to a venue. It defines the `BrokerAdapter` trait (`kind`, `capabilities`, `read_account`, `list_positions`, `list_open_orders`, `get_order`, `list_fills`, `preview`, `submit`, `cancel`, `replace`, `subscribe_events`, `reconcile`) and the types that cross it (`OrderRequest`, `CommandOutcome`, `BrokerFill`, `BrokerError`, ...).
@@ -135,6 +151,8 @@ See [Ledger](/docs/economics/ledger).
 | `simulator.rs` | `SimulatorAdapter` over `crates/sim` |
 | `alpaca.rs` | `AlpacaPaperAdapter` for paper and, behind the gate, live (`new_live`); account probes (`probe_account`, `read_live_account`) |
 | `alpaca_data.rs`, `alpaca_news.rs` | market-data and news sources for Market runs |
+| `alpaca_screener.rs` | most-actives screener, snapshots and asset list for the discovery scan (GET only; never exercised against the real service) |
+| `host_policy.rs` | the fixed hosts the Alpaca live arm may reach |
 | `robinhood_mcp.rs` | read-only Robinhood MCP adapter (live is refused; its tool names are placeholders) |
 | `capabilities.rs` | `capabilities_for(kind, env)` |
 | `conformance.rs` | shared adapter conformance tests |
@@ -150,11 +168,12 @@ See [Ledger](/docs/economics/ledger).
 | Transaction core | `tx`, `trace`, `idempotency`, `lease`, `clock`, `error` |
 | T1 to T4 | `admission` (T1), `dispatch` (T2), `booking` (T3), `settlement` (T4) |
 | Decisions and orders | `decisions`, `orders`, `orders_bulk`, `orders_read`, `positions`, `plan_options`, `reconcile` |
-| Research | `research`, `research_read`, `run_evidence`, `runs_read`, `runs_room`, `scoring`, `usage` |
+| Research | `research`, `research_read`, `run_evidence`, `runs_read`, `runs_room`, `scoring`, `usage`, `team_questions`, `agent_exit` |
 | Economics | `ledger`, `receipts`, `summary`, `activity`, `attention` |
 | Configuration | `identity`, `workspace`, `mandates`, `profiles`, `providers`, `model_routing`, `connections`, `reference`, `seed` |
-| Live and guards | `live_access`, `strategy_approval`, `guards`, `limits`, `admission` (live gate) |
-| Market data | `market_data`, `market_runs`, `market_proposal`, `market_tape` |
+| Live and guards | `live_access`, `live_baseline`, `strategy_approval`, `guards`, `limits`, `admission` (live gate), `venue_health`, `alerts` |
+| Market data | `market_data`, `market_runs`, `market_proposal`, `market_tape`, `scan` |
+| Real desk and calibration | `discovery`, `desk_status`, `calibration`, `calibration_monitor` |
 
 `testkit` and `seed` support tests and the dev database. See [Storage and transactions](/docs/architecture/storage-and-transactions).
 

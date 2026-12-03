@@ -57,7 +57,7 @@ The script creates the roles `desk_api`, `desk_worker` and `desk_research` (LOGI
 scripts/dev-seed.sh
 ```
 
-This runs `deskctl migrate --load-reference --seed` (seed tenant, paper account, mandate and run `R-1042`) and registers a one-use setup token, then prints `http://127.0.0.1:5173/setup?token=...`. The token is valid for 24 hours and a new one is minted each time you rerun the script. Keep the URL; you open it in step 7.
+This runs `deskctl migrate --load-reference --seed` (a **demo** workspace: seed tenant, paper account, mandate and run `R-1042`) and registers a one-use setup token, then prints `http://127.0.0.1:5173/setup?token=...`. The token is valid for 24 hours and a new one is minted each time you rerun the script. Keep the URL; you open it in step 7.
 
 </Step>
 <Step>
@@ -120,7 +120,7 @@ Open the setup URL printed in step 3. Vite serves the UI on `127.0.0.1:5173` and
 
 ## Path B: Docker Compose
 
-The Compose topology (`deploy/compose.yaml`) runs `postgres`, a one-shot `migrate`, `api` (with the embedded UI, published on `127.0.0.1:8080`), `account-worker` on the simulator gateway and `research`.
+The Compose topology (`deploy/compose.yaml`) runs `postgres`, a one-shot `migrate`, `api` (with the embedded UI, published on `127.0.0.1:8080`), `account-worker` on the simulator gateway and `research`. Its `migrate` service runs `deskctl migrate --workspace demo` unless `DESK_WORKSPACE` says otherwise, so the base stack is a demo workspace with recorded sessions.
 
 <Callout type="info" title="Start Docker Desktop first">
 
@@ -161,7 +161,7 @@ echo "http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
 |---|---|
 | Let the research crew call hosted model providers | add `-f deploy/compose.model-egress.yaml` to `up` |
 | Run a local model instead | add `--profile ollama` to `up` |
-| Trade against Alpaca paper instead of the Simulator | add `-f deploy/compose.paper-broker.yaml` (see [Deployment](/docs/operations/deployment#overlays)) |
+| Trade against Alpaca paper instead of the Simulator | add `-f deploy/compose.paper-broker.yaml` on a fresh database: a real workspace (see [Alpaca paper trading](/docs/getting-started/paper-trading)) |
 | Stop the stack | `docker compose -f deploy/compose.yaml down` |
 
 The `research` container has no outbound network access by default. To use a hosted model provider such as Groq or OpenAI, add the model-egress overlay; to stay fully offline, use the `ollama` profile.
@@ -193,6 +193,7 @@ docker compose -f deploy/compose.yaml down                       # stop; data vo
 
 - **Live trading.** Gated by `DESK_LIVE_TRADING=enabled` plus the live-access unlock; unset here. Alpaca live has never been exercised against the real service. See [Live trading](/docs/live-trading).
 - **Model egress.** The research worker needs `--provider profile` or `live` and `DESK_ALLOW_MODEL_EGRESS=1` before any key is used. See [Model gateway](/docs/research/model-gateway).
+- **Discovery and the market scan.** `DESK_DISCOVERY` and `DESK_MARKET_SCAN` are unset in the base stack, so the crew neither scans for symbols nor starts runs by itself. The Alpaca paper overlay turns both on. See [Configuration](/docs/getting-started/configuration#discovery-and-the-market-scan-account-worker).
 - **Alpaca paper.** The `alpaca-paper` gateway needs key files and the `compose.paper-broker.yaml` overlay. See [Brokers](/docs/trading/brokers).
 
 ## Next

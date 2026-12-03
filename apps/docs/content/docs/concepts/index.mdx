@@ -58,6 +58,6 @@ Money moves only in four named transactions, all `SERIALIZABLE` inside `storage:
 
 <Callout type="warn" title="Live trading is off by default and gated">
 
-Live routing to Alpaca exists but is gated. It needs the operator flag `DESK_LIVE_TRADING=enabled` on both the API and the worker, all five live-access steps plus typing GO LIVE, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. Alpaca live, including live Target 2, has never been exercised against the real service. See [Live trading](/docs/live-trading).
+Live routing to Alpaca exists but is gated. It needs the operator flag `DESK_LIVE_TRADING=enabled` on both the API and the worker, all five live-access steps plus typing GO LIVE, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. With the flag off, a live account with exposure still routes its exits (exits-only), never entries. Autonomous live runs, started by the market scan, need every gate plus the Automatic execution authority and a person-approved strategy and calibration. Alpaca live, including live Target 2, has never been exercised against the real service. See [invariants](/docs/concepts/invariants) and [Live trading](/docs/live-trading).
 
 </Callout>

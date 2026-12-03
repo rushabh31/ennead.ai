@@ -62,7 +62,7 @@ Inside the transaction, in order:
 7. **Plan override** (a person only, approval-required decisions only): validated on the grid by `risk::negotiate`, `terms_digest` must match, and a blocking loss issue is refused with the loss-limit gate message. A point equal to the crew point is no override.
 8. **Gates and mandate.** `decisions::gate_live` and the mandate's authority; the strategy manifest and the gateway of the account's connection (`connections::gateway_for_account`); a Market run cannot route to the simulator; native protection must be supported by the gateway's capabilities.
 9. **Recompute.** `decisions::recompute_run` recomputes sizing and gates on current state with `risk::size_long`. If the quantity or cash reservation differs from the proposal, the answer is `REQUOTE_REQUIRED` ("The sized terms changed since this decision. Requote it.").
-10. **Market-data checks** (Market runs): an executable quote must exist now (`QUOTE_STALE` otherwise), an indicative IEX quote must be within the mandate's quote-age limit, and open Market lots without a fresh mark block entries (`DAILY_LOSS_LATCHED`, loss limits unevaluable).
+10. **Market-data checks** (Market runs): an executable quote must exist now (`QUOTE_STALE` otherwise), an indicative IEX quote must be within the mandate's quote-age limit, open Market lots without a fresh mark block entries (`DAILY_LOSS_LATCHED`, loss limits unevaluable), and the calibration the run was scored from must still be usable now (`calibration::check_pinned`: revoked, suspended or expired since the decision is `POLICY_REJECTED` on paper and `LIVE_DISABLED` on live; a live run that pins no calibration is refused).
 11. **Live-only limits**: `live_access::check_strategy` (only an approved, reviewed strategy version opens live risk) and `limits::check_live_account` (the live allocation and daily ceiling shared by every live mandate of the account).
 12. **Amendment.** If a plan override survived, insert `desk.decision_amendment` immediately before the reservation, in the same transaction.
 13. **Reserve.** `SELECT desk.reserve_entry(...)` with `p_expiry` = the **intent expiry (wall clock)**: `wall + 24 h` for simulated-clock runs, `wall + (decision.expires_at - now)` (never negative) for wall-clock runs. The SQL function (migration `0004`) raises `invalid or expired terms`, `account admission failed` or `mandate allocation exceeded`; `reservation_error` maps these. On success it atomically moves cash from `available_usd` to `reserved_usd` on the account (only while `writer_epoch` matches, `entry_enabled`, not `paused`, `egress_enabled` and funds suffice) and on the mandate allocation, and inserts the `order_intent` (state `ready`), the `risk_reservation` (`held`) and the `outbox` row `entry.ready`.
@@ -119,14 +119,17 @@ See [Receipts](/docs/economics/receipts) and [Booking](/docs/economics/booking).
 | `clock.rs` | run clock moves: `advance_if`, `settle_bar`, `market_tick`, controls |
 | `decisions.rs` | proposal submission, abstain, decline, requote (`submit_proposal`, `abstain`, `decline`, `requote`) |
 | `orders.rs` | the order journal, pause, cancel and flatten (`pause_account`, `request_cancel`, `preview_flatten`, `execute_flatten`) |
-| `live_access.rs` | the five steps, unlock, revoke, `check_entry`, `check_send_intent`, `withdraw_expired_entries`; each write is one serializable transaction that locks the live account row, as T1 does |
+| `live_access.rs` | the five steps, unlock, revoke, `check_entry`, `check_send_intent` (which re-checks a live Market entry's pinned calibration at send), `withdraw_expired_entries`, `relock_for_connection`; each write is one serializable transaction that locks the live account row, as T1 does |
+| `calibration.rs` | calibration rows and events: `insert`, `approve`, `revoke`, `suspend`, `load_for_run`, `record_use`, `check_pinned`, `record_bars`; every table append-only |
+| `discovery.rs` | discovery policy (`save_policy`), scan record (`record_scan`), scout proposals, the universe sync (`sync_discovery_universe`) and the mandate follow flag (`set_follow`) |
+| `desk_status.rs` | `read`: the codes and counts of `GET /v1/accounts/{accountId}/desk-status`, computed on read, nothing stored |
 | `reconcile.rs` | `compare_venue`, `record_broker_read`, breaks |
 
 ## Invariants these transactions protect
 
 - **Exactly-once booking.** Inbox key plus `journal_transaction.source_key UNIQUE`.
 - **Balanced postings.** Per-currency balance checked in the database and by `ledger::is_balanced`.
-- **Append-only audit.** `activity`, `trace_event`, `pause_event`, `journal_transaction`, `posting` and `lot_match` have `UPDATE` revoked from the application roles; corrections are new rows or reversal journals.
+- **Append-only audit.** `activity`, `trace_event`, `pause_event`, `journal_transaction`, `posting` and `lot_match` have `UPDATE` revoked from the application roles (`0006`), as do `receipt_revision`, `execution`, `approval` and `inbox` (`0028`; `dispatch_attempt` keeps `UPDATE` on its outcome columns only). `alert_outbox`, `live_baseline`, the four calibration tables and `discovery_scan`, `discovery_candidate` and `discovery_proposal` are insert-only. Corrections are new rows or reversal journals.
 - **Fencing.** Every claim, outcome and booking checks `writer_epoch`.
 - **Money as Decimal.** Columns are `numeric(24,8)`; wire amounts at 2 dp, half-even.
 

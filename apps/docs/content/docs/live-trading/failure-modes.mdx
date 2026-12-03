@@ -38,7 +38,25 @@ Entries have two more refusals after those:
 | `review_required` | Live authority requires a human to approve every proposal. | An automatic (mandate-authorised) entry under authority `review` |
 | `fixture_run` | Live entries need a real market-data run. | The run's source is a fixture (synthetic prices, simulated clock). Fixture runs never go live whatever (a) to (d) say |
 
-An **exit** is refused only by `operator_disabled` (and `not_live_account`). Everything else in the table is ignored for exits.
+An **exit** is refused by `operator_disabled` only when the flag is off **and** the live account holds no exposure (`LiveMode::Off`), and by `not_live_account`. Everything else in the table is ignored for exits. With the flag off and live exposure present the worker is exits-only, which adds two refusals:
+
+| Refusal | Message | Cause |
+|---|---|---|
+| `exits_only_entry` | Live trading is turned off by the operator: only exits of existing live exposure route. | A buy or other new risk while exits-only |
+| `exit_exceeds_position` | Live trading is turned off by the operator: an exit may not sell more than the position holds. | A sell larger than the position net of the account's other working sells |
+
+## Live entry guards
+
+These are checked on live entries only, at admission and at send, and never refuse a stop, target, time stop, cancel or flatten. Each refusal is `LIVE_DISABLED` (`local:live_disabled` at dispatch):
+
+| Guard | Message |
+|---|---|
+| Venue unreadable (break `venue_unreadable`) | Live entries are paused: the live broker could not be read. Stops and exits still route. |
+| Unprotected position (break `unprotected_position`) | Live entries are paused: a live position has no protective stop at the broker. Stops and exits still route. |
+| Baseline drift (break `live_baseline_drift`) | Live entries are paused: the live broker account no longer matches what it held at GO LIVE. Stops and exits still route. |
+| Calibration unknown | Live entries are paused: the run's calibration could not be checked. Stops and exits still route. |
+
+The breaks are recorded by reconcile (migration `0031`); `foreign_holding` and `live_exposure_flag_off` are warnings and refuse nothing. See `contracts/test-vectors/live-access.json#readiness`.
 
 ## Where it is raised
 
@@ -52,7 +70,8 @@ An **exit** is refused only by `operator_disabled` (and `not_live_account`). Eve
 | Mandate activation, loss-limit reset | `crates/storage/src/mandates.rs` (`activate_gated`, reset) | 403 `LIVE_DISABLED` on a live mandate when the flag is off or `check_ready` fails |
 | Connection routing | `crates/storage/src/connections.rs` `gateway_for_account`, `switch_target` | `activateConnection` switches paper accounts only; a live account routes to Alpaca live only through live access, else `LIVE_DISABLED` |
 | Database | `account_live_entry_check`, `account_live_entry_guard` trigger (migration `0009`) | A database error if code ever tried to enable entry without an unlocked, unexpired, Alpaca live access row |
-| Worker start | `services/account-worker/src/lib.rs` `allowed_gateway_with` | The process exits: `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled` |
+| Worker start | `services/account-worker/src/lib.rs` `allowed_gateway_with`, `exits_only_start` | `alpaca-live` with `DESK_READ_ONLY=1` exits with an error. Without the flag the worker starts exits-only (working live entries are cancelled first) or idles when nothing is exposed |
+| Calibration | `crates/storage/src/calibration.rs` `check_pinned` (T1), `live_access` `pinned_at_send` (send) | `LIVE_DISABLED` when the run's calibration is not approved for live or no longer usable |
 | Worker send time | `services/account-worker/src/dispatch.rs` `live_refusal` -> `check_send_intent` | The command is refused with local reason `local:live_disabled`; nothing is sent |
 
 The worker never caches the gate: every live command re-reads the facts in its own read transaction. An entry is also refused with `local:live_disabled` if the account's binding no longer names the venue account the live keys were verified to reach (`storage::booking::live_verified_matches`). A read error is an error, not a pass: nothing is sent.
@@ -61,24 +80,30 @@ The worker never caches the gate: every live command re-reads the facts in its o
 
 A live entry needs an approved, reviewed strategy version. The check is `check_strategy` in `crates/storage/src/live_access.rs`; a refusal is `LIVE_DISABLED` with `Live entries need an approved, reviewed strategy version.`
 
-A version passes only if both hold:
+The rule is structural, not a list of ids (confirmed by the user on 2026-12-01). A version passes only if both hold:
 
-1. its manifest lists `market` in `run_sources`. A fixture-only version (no `market` run source) is **never** live, whatever its review state. That is why `event-continuation@5` and `@3` can never go live;
+1. its manifest lists `market` in `run_sources`. A fixture-only version (no `market` run source) is **never** live, whatever its review state;
 2. it is `approved` with a real `reviewer` (not blank, not `unreviewed`), **or** a person of the tenant approved it at its current content digest.
 
-The shipped market manifests under `strategies/market/` are `draft` with reviewer `unreviewed`, so each needs a person's approval before it can go live:
+Every shipped Market manifest under `strategies/market/` is `draft` with reviewer `unreviewed`, so each needs a person's approval before it can go live:
 
-| Version | Run sources |
+| Versions | Run sources |
 |---|---|
-| `event-continuation@6` | `market` (added to the live set by the user on 2026-12-01; it includes the Target 2 final-target exit, which has never run against real Alpaca) |
-| `event-continuation@4`, `range-breakout@3`, `trend-following@5` | `market` |
-| `event-continuation@5`, `@3` | none (fixture only) |
+| `event-continuation@6` | `market` (includes the Target 2 final-target exit, which has never run against real Alpaca) |
+| `event-continuation@4`, `range-breakout@3`, `trend-following@5`, `ema-crossover@1`, `macd-adx-trend@1`, `opening-range-breakout@1`, `rsi-bollinger-reversion@1`, `squeeze-breakout@1`, `vwap-reversion@1`, `zscore-reversion@1` | `market` |
+| `event-continuation@3`, `event-continuation@5`, `range-breakout@2`, `trend-following@4` | none (fixture only, never live) |
 
 Approval is `POST /v1/strategy-versions/{strategyVersionId}/approve` by a signed-in person, typing `APPROVE <strategy_version_id>`; `GET /v1/strategy-approvals` lists the state (`crates/storage/src/strategy_approval.rs`). The approval records the version's `content_digest`, so a changed manifest voids it, and a later withdraw ends it. The log is append-only. A quarantined version cannot be approved. Approval alone never unlocks live and never sends an order.
 
 Existing mandates adopt `@5` or `@6` only when the user edits them; nothing migrates a mandate onto a new strategy version.
 
 The strategy is checked three times: when the live decision is created, in T1, and again at send time for the claimed intent's own decision (an intent with no decision or strategy version refuses). Exits never read it. The worker's sweep also withdraws working entries whose approval is no longer current.
+
+## The calibration gate
+
+A live entry also needs a calibration a person approved for that symbol and strategy version. A Market run pins the calibration it was scored from (`desk.calibration_use`). `check_pinned` in `crates/storage/src/calibration.rs` runs in T1 and again at send time (`pinned_at_send`); on live it passes only when the pinned calibration's status is `approved` now (not expired, revoked, suspended, superseded, stale or unsupported) and no newer revoked or suspended calibration blocks its lineage. A live run scored from stored calibrations that pinned none refuses with `A live entry needs an approved calibration, and this run pinned none.`; an unusable one with `The calibration this run was scored from is no longer usable (<status>).` Both are `LIVE_DISABLED`. Exits never read it.
+
+Approval is `POST /v1/calibrations/{calibrationId}/approve` by a signed-in person (scope `live:unlock`; a service token is 401), typing `APPROVE CALIBRATION <label>` and sending the digest they reviewed. It is refused with 409 unless the calibration is a draft, the digest matches, and its paper record holds: at least 10 closed paper trades of this calibration (`DESK_CALIBRATION_PAPER_TRADES` can raise the number, never lower it), no failing verdict over them, and no calibration of the same symbol and strategy suspended in the last 45 days. An approval does not carry over to a later calibration. Approving a calibration never unlocks live, changes limits or authority, or sends an order. `NO_MODEL_SUPPORT` means there is no calibrated model for this pair, not that the pair never trades. See [deskctl calibrate](/docs/operations/deskctl#calibrate).
 
 ## What the user sees
 
@@ -97,7 +122,7 @@ The strategy is checked three times: when the live decision is created, in T1, a
 </Step>
 <Step>
 
-**Check the worker.** The live worker is a separate process in the `live` compose profile. If it is not running or crash-loops, look for `the alpaca-live gateway needs DESK_LIVE_TRADING=enabled`, `cannot run with DESK_READ_ONLY=1`, or `the Alpaca live key id must not be the paper key id`. Empty key files (mounted from `/dev/null`) also fail closed.
+**Check the worker.** The live worker is a separate process in the `live` compose profile. `deskctl worker-health` shows whether it holds its writer lease. If it is not running or crash-loops, look for `the alpaca-live gateway cannot run with DESK_READ_ONLY=1` or `the Alpaca live key id must not be the paper key id`. Without the flag it logs that it runs exits-only or idles; that is not a failure. Empty key files (mounted from `/dev/null`) fail closed.
 
 </Step>
 <Step>

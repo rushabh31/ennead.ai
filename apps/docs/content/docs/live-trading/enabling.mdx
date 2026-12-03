@@ -28,10 +28,11 @@ There is no database setting for it. Both processes must be started with it: the
 | Surface | Flag off (default) | Flag on |
 |---|---|---|
 | `POST /v1/live-access/unlock` | 403 `LIVE_DISABLED` | Proceeds to the readiness checks and the broker read |
-| Live approvals, live runs | 403 `LIVE_DISABLED` | Pass through the gate (all of (b) to (d) still apply) |
+| Live approvals, live runs | 403 `LIVE_DISABLED` | Pass through the gate (all of (b) to (d), the strategy and calibration approvals and the entry guards still apply) |
 | Account worker `--gateway alpaca-live` | Starts in exits-only mode: it routes only stops, exits, cancels and flatten for existing live exposure, never an entry, and idles (re-checking every 30 s) when there is none | Starts; every command still passes the send-time live gate |
-| Live market data (`DESK_MARKET_DATA=live`) | Refuses: `live market data needs DESK_LIVE_TRADING=enabled` | Allowed |
-| Exits on an open live position | Refused | Route, even after revoke or expiry |
+| Live market data (`DESK_MARKET_DATA=live`) | Read only by an exits-only worker supervising existing exposure (targets and time stops need it); otherwise refused (`live market data needs DESK_LIVE_TRADING=enabled`) | Allowed |
+| Exits on an open live position | Route (exits-only), never more than the position holds | Route, even after revoke or expiry |
+| Live market scan (`DESK_MARKET_SCAN=paper+live`) | Scans no live mandate | May start runs on live mandates (see below) |
 | Reading `GET /v1/live-access`, revoking | Works | Works |
 
 Revoking works with the flag on or off.
@@ -54,7 +55,15 @@ ALPACA_DATA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_data_key_id
 ALPACA_DATA_LIVE_SECRET_FILE=./secrets/alpaca_live_data_secret
 ```
 
+Also name the paper key **id** file (the id only, never the paper secret). It is required: Compose refuses to start without it, and the live worker refuses to start if it is unreadable, empty or equal to the live key id:
+
+```ini
+ALPACA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
+```
+
 On Linux the files must be readable by uid 10001. Unset ones mount `/dev/null` (an empty key), which fails closed: the API cannot read the broker at GO LIVE and the worker does not start. Never commit these files.
+
+Then check the account from the host, read only: `deskctl live-check` (account, configuration, positions, clock; prints only the last four characters of the account id). It fails when the account is not `ACTIVE` or not USD, `no_shorting` is off, a position is short, or a read fails. See [deskctl](/docs/operations/deskctl#live-check).
 
 </Step>
 <Step>
@@ -76,7 +85,7 @@ DESK_LIVE_TRADING=enabled
 docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live up -d
 ```
 
-The live worker runs `worker --gateway alpaca-live` with `DESK_GATEWAY=alpaca-live` and `DESK_WORKER_ID=account-worker-live`.
+The live worker runs `worker --gateway alpaca-live` with `DESK_GATEWAY=alpaca-live` and `DESK_WORKER_ID=account-worker-live`. Its healthcheck is `deskctl worker-health --local`. It also runs daily candidate discovery (`DESK_DISCOVERY=on`) and the live market scan (`DESK_MARKET_SCAN=${DESK_MARKET_SCAN_LIVE:-paper+live}`); see [autonomous live](#autonomous-live-scan) below.
 
 </Step>
 <Step>
@@ -85,6 +94,20 @@ The live worker runs `worker --gateway alpaca-live` with `DESK_GATEWAY=alpaca-li
 
 </Step>
 </Steps>
+
+## Autonomous live scan
+
+Autonomous live is on by design (owner decision O-1, 2026-12-02), and `deploy/compose.live.yaml` turns the live scan on by default. The scan only starts a run. A live entry from it is sent only when **all** of these hold, each checked again at T1 and at send, failing closed:
+
+- `DESK_LIVE_TRADING=enabled` on the API and the live worker (the scan skips live mandates without it);
+- the five live-access steps are done and GO LIVE was typed;
+- the live authority is unexpired, unrevoked and set to **Automatic execution** (`auto`); with **Review every proposal** the crew only proposes and a person approves each order;
+- the account's active connection is Alpaca live;
+- a person approved the strategy version (fixture versions never qualify);
+- a person approved the calibration for that symbol and strategy, after its paper record;
+- the mandate and account limits, the daily loss ceiling, the staleness and quote checks and the live entry guards.
+
+Set `DESK_MARKET_SCAN_LIVE=paper` to turn the live scan off; a person then starts each live run. The desk claims no profit, and Alpaca live has never been exercised against the real service.
 
 ## Credentials
 
@@ -97,10 +120,12 @@ The hosts are fixed in code (`crates/brokers/src/alpaca.rs`: `api.alpaca.markets
 
 ## Switching off
 
-- **Revoke in the app.** New entries stop at once and unsent or working entries are cancelled. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
+- **Revoke in the app**, or from the host with `deskctl live revoke --reason "..."` (10 to 500 characters). New entries stop at once and unsent or working entries are cancelled. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
 - **Unset the flag and recreate the API and the worker.** With the flag off the live worker runs exits-only: it still routes stops, exits, cancels and flatten for existing live exposure and never an entry. The flag is therefore not a full kill switch: the hard stop is stopping the live worker, after which an open live position relies on the stop resting at the broker.
 - **Partly filled entry window.** On a real venue a protective stop cannot rest while the entry buy is still working (Alpaca refuses it as a wash trade), so shares of a partly filled entry are unprotected until the entry ends; the stop for the full held quantity goes out right after. When the live worker is stopped it first cancels working live entries, bounded by the send deadline.
 
 ## Verifying the state
+
+From the host, `deskctl doctor` shows the `live mode`, `live egress`, `live worker`, `live venue break`, `live build` and `live baseline` rows, and `deskctl worker-health` the live worker rows alone. See [deskctl](/docs/operations/deskctl#doctor).
 
 Call `GET /v1/live-access` with a signed-in user session (see [authentication](/docs/api/authentication)) and check `operator_enabled`, `live_ready` and `blocked_reason`. The handler requires scope `connection:read`; service and research principals are refused. Money fields in the response are decimal strings. The Go live screen shows the same state.

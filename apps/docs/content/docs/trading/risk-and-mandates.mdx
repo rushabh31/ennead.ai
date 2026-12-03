@@ -23,7 +23,9 @@ A mandate is the user's standing instruction to the desk: capital, loss ceilings
 
 Cross-field rule (422): `planned_loss <= stress_limit`, `planned_loss <= daily_loss`, `stress_limit <= capital`, all positive. A mandate edit makes a new revision; a run pins its revision and `policy_digest`.
 
-Authority labels in the UI: `review` is "Review every proposal", `auto_paper` is "Automatic paper execution", `research_only` is "Research only". Authority can never be raised by an agent.
+Authority labels in the UI: `review` is "Review every proposal", `auto_paper` is "Automatic execution", `research_only` is "Research only". Authority can never be raised by an agent.
+
+A mandate can also follow the crew's shortlist (`follow_discovery`, set with `PUT /v1/mandates/{mandateId}/discovery`): its tradable symbols are then its `allowed_symbols` plus the eligible symbols of the newest discovery scan. See [candidate discovery](/docs/trading/candidate-discovery#mandates-follow-the-shortlist).
 
 ### MandatePolicy defaults
 

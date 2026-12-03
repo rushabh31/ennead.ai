@@ -3,7 +3,7 @@ title: "Public API (v1)"
 description: "Every /v1 route of the desk API grouped by area, with scope, request fields, response and notable errors."
 ---
 
-This page lists all 94 operations of `contracts/openapi/desk-api.v1.yaml`, grouped the way the handlers are grouped in `services/desk-api/src/routes/`. Path parameters appear in backticks, for example `/v1/runs/{runId}`. The contract is the authority; if this page and the YAML disagree, the YAML wins (see [Contracts](/docs/api/contracts)).
+This page lists all 104 operations of `contracts/openapi/desk-api.v1.yaml`, grouped the way the handlers are grouped in `services/desk-api/src/routes/`. Path parameters appear in backticks, for example `/v1/runs/{runId}`. The contract is the authority; if this page and the YAML disagree, the YAML wins (see [Contracts](/docs/api/contracts)).
 
 **Reading the tables.**
 
@@ -15,7 +15,7 @@ This page lists all 94 operations of `contracts/openapi/desk-api.v1.yaml`, group
 
 <Callout type="warn" title="Live trading is gated, off by default and untested against the real service">
 
-Routes that can reach a live book (`approve`, `activate` connection, every `/v1/live-access` route, `flatten`, strategy approval) answer `403 LIVE_DISABLED` unless the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the five live-access steps are done and GO LIVE was typed, the authority is unexpired and unrevoked, and the active connection is Alpaca live. Robinhood live is refused. Alpaca live and live Target 2 have never been exercised against the real service.
+Routes that can reach a live book (`approve`, `activate` connection, every `/v1/live-access` route, `flatten`, strategy and calibration approval) answer `403 LIVE_DISABLED` unless the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the five live-access steps are done and GO LIVE was typed, the authority is unexpired and unrevoked, and the active connection is Alpaca live. Robinhood live is refused. Live entries also need a person-approved strategy version and a person-approved calibration. Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service.
 
 </Callout>
 
@@ -27,6 +27,8 @@ Routes that can reach a live book (`approve`, `activate` connection, every `/v1/
 | `POST /v1/auth/setup` | none | Query `mode` = `cookie` (default) or `bearer`. Body `{ "token": "..." }` (unknown fields rejected). | `200` `{ "ok": true }` and a `desk_session` cookie, or `{ "ok": true, "bearer_token": "..." }`. `401` bad, expired or used token; `422` bad `mode`. |
 | `POST /v1/auth/logout` | any | none | `204`, clears the cookie, revokes the token. |
 | `GET /v1/me` | any | none | `200` `Me`: `user`, `tenant_id`, `workspace_name`, `scopes`, `accounts`. |
+
+Whether the workspace is `demo` (fixture seed) or `real` (venue data only) is `workspace_kind` on `AccountSummary` and `DeskStatus`.
 
 ## Workspace
 
@@ -49,6 +51,7 @@ All of these need `performance:read`. Every number is computed on the server fro
 | `GET /v1/accounts/{accountId}/receipts` | none | `200` `{ items }`: terminal runs (Closed, Declined, Abstained), newest first. |
 | `GET /v1/trades/{tradeId}/receipt` | Query `revision`. | `200` `receipt.v1.json`. |
 | `GET /v1/accounts/{accountId}/performance` | none | `200` `Performance`. |
+| `GET /v1/accounts/{accountId}/desk-status` | none | `200` `DeskStatus`: `workspace_kind`, `stage` (for example `SETUP_NEEDED`, `SCAN_PENDING`, `CALIBRATING`, `NO_EDGE`, `WATCHING`, `IN_POSITION`, `PAUSED`), `stage_reason` (a code), `market`, `feed`, `discovery` counts (`considered`, `passed_filter`, `calibrated`, `with_edge`), `watching`, `lifecycle`, `autonomy`. Codes and counts only, computed on read; the browser maps codes to sentences. Needs `research:read`. `404`. |
 | `GET /v1/runs/{runId}/receipt` | Book, `revision`. | `200` `receipt.v1.json`, latest revision of a terminal run. `404` until the run is terminal. |
 | `GET /v1/runs/{runId}/receipt/export` | Book. | `200` download of `<display_id>-receipt.json`: the receipt merged with the prototype export fields (`traces`, `profile_revisions`, ...). The UUID is under `run_uuid`. |
 
@@ -63,6 +66,7 @@ A mandate is the user's bounded authority for one strategy. `PATCH` inserts a ne
 | `GET /v1/accounts/{accountId}/mandates` | any | | none | `200` `{ items }`. |
 | `POST /v1/accounts/{accountId}/mandates` | `mandate:write` | opt | `MandateInput`: `name` (1 to 72 chars), `capital`, `planned_loss`, `stress_limit`, `daily_loss`, `daily_model_budget` (Decimal strings), `strategy`, `authority` (`review`, `auto_paper` or `research_only`), optional `policy`. | `201` `Mandate` (revision 1, with `ETag`). `422` unless `planned_loss <= stress_limit`, `planned_loss <= daily_loss`, `stress_limit <= capital`, all `> 0`; `403`. |
 | `GET /v1/mandates/{mandateId}` | any | | none | `200` `Mandate`. |
+| `PUT /v1/mandates/{mandateId}/discovery` | `mandate:write` | | `{ "follow_discovery": bool }` | `200` `Mandate`. Whether the mandate trades the symbols eligible in its connection's newest discovery scan. On a live mandate the change re-locks an unlocked live account. Writes an activity row. |
 | `PATCH /v1/mandates/{mandateId}` | `mandate:write` | | Header `If-Match` (required). The full mandate fields (as `MandateInput`) plus optional `reason`. | `200` `Mandate`. `412 PRECONDITION_FAILED` stale revision; `422`. Pending decisions become ineligible once the new revision is active (approve then returns `409 REQUOTE_REQUIRED`). |
 | `POST /v1/mandates/{mandateId}/activate` | `mandate:activate` | opt | `If-Match` required. Body `{ "policy_digest": "<digest>" }`. | `200` `Mandate`. `409`, `412`. |
 | `POST /v1/mandates/{mandateId}/pause` | `risk:pause` | | `{ "paused": bool, "reason"?: string }` | `200` `Mandate`. Pausing blocks new entries (gate `MANDATE_PAUSED`) and keeps protection. |
@@ -74,15 +78,17 @@ See [Risk and mandates](/docs/trading/risk-and-mandates).
 
 | Route | Scope | Idem | Request | Response and errors |
 |---|---|---|---|---|
-| `POST /v1/mandates/{mandateId}/runs` | `research:run` | req | `StartRunRequest`: `run_source` (`fixture` or `market`), `symbol` (market), `fixture` (`earnings-session`, `wide-spread-session`, `earnings-session-t2`), `variant` (`baseline`, `news_analyst`, `full_team`), `pace_mode` (`stream`, `instant`, `seed`), `trigger`, `seed` (default 42). A fixture run needs `fixture`; a market run needs `symbol`. | `202` `Run` with status `Researching`, or `Abstained` with the exact gate message in `reason` (no job, no model call). `409` (including `PROFILE_REVOKED` with no run created), `403`. |
+| `POST /v1/mandates/{mandateId}/runs` | `research:run` | req | `StartRunRequest`: `run_source` (`fixture` or `market`), `symbol` (market), `fixture` (`earnings-session`, `wide-spread-session`, `earnings-session-t2`), `variant` (`baseline`, `news_analyst`, `full_team`), `pace_mode` (`stream`, `instant`, `seed`), `trigger`, `seed` (default 42). A fixture run needs `fixture`; a market run needs `symbol`. | `202` `Run` with status `Researching`, or `Abstained` with the exact gate message in `reason` (no job, no model call). `409` (including `PROFILE_REVOKED` with no run created, and `CONFLICT` for a fixture run in a `real` workspace), `403`. |
 | `GET /v1/accounts/{accountId}/runs` | `research:read` | | Query `cursor`, `limit`. | `200` `{ items, next_cursor }`, newest first. |
-| `GET /v1/accounts/{accountId}/opportunities/latest` | `research:read` | | none | `200` `Opportunities` of the newest run that has candidate scores. |
+| `GET /v1/accounts/{accountId}/opportunities/latest` | `research:read` | | none | `200` `Opportunities` of the newest run that has candidate scores (`source: "run"`); with no such run, the newest discovery scan (`source: "discovery"`, `run_id` null). |
 | `GET /v1/runs/{runId}` | `research:read` | | Book. | `200` `Run`. `404`. |
 | `GET /v1/runs/{runId}/snapshot` | `research:read` | | Book. | `200` `RunSnapshot`: run, clock, bars, events, role states, `last_seq` and the Agent Room projection (crew, lanes, phases, votes, plan, quote, P&L by bar). Subscribe to `/events` after `last_seq`. |
 | `GET /v1/runs/{runId}/evidence` | `trace:read` | | Book, `bar`. | `200` `RunEvidence`: evidence cards pinned in the run's snapshot, filtered by bar. Market-run news is always `vendor_reported`. |
 | `GET /v1/runs/{runId}/events` | `trace:read` | | Book, `after`, `format` (`sse` or `json`), header `Last-Event-ID`. | SSE stream, or a JSON page `{ items, last_seq }`. See [Run event stream](/docs/api/events). |
 | `GET /v1/runs/{runId}/opportunities` | `research:read` | | Book, `filter`. | `200` `Opportunities`. |
 | `POST /v1/runs/{runId}/clock` | `research:run` (`advance` also `dev:clock`) | | `{ "action": "pause", "resume", "speed" or "advance", "speed"?: 1, 2 or 4, "bars"?: 1..23 }` | `200` `RunClock`. `409` for a wall-clock run: only simulated (fixture) runs have a controllable clock. |
+| `GET /v1/runs/{runId}/questions` | `research:read` | | none | `200` `{ items }` of `TeamQuestion`, oldest first. Paper runs only. An unanswered question past its deadline reads as answered with its default (`answered_by: "timeout"`). `404`. |
+| `POST /v1/runs/{runId}/questions/{questionId}/answer` | `trade:approve`, session only | | `{ "answer": string }`, one of the question's `options`. | `200` `TeamQuestion`. Answered once; resumes the paused research thread. `403 LIVE_DISABLED` for a run outside the paper book; `409 CONFLICT` (`ALREADY_ANSWERED` or `RUN_ENDED`); `422` for an answer not in `options`. Never unlocks live, changes limits or widens authority. |
 | `POST /v1/runs/{runId}/requote` | `research:run` and `trade:approve` | req | none | `201` new `Decision`. Starts a NEW Market run on the same mandate and symbol from the newest ingested data; it always needs a person's approval. `409` if the run is not a Market run, its decision has not expired, it already sent an entry or was already requoted, or the new run abstained. |
 
 For the crew behind a run see [Agent crew](/docs/research/agent-crew); for the stages see [Trade lifecycle](/docs/concepts/trade-lifecycle).
@@ -125,6 +131,17 @@ See [Execution](/docs/trading/execution) and [Supervisor](/docs/trading/supervis
 
 See [Strategies](/docs/trading/strategies).
 
+## Calibrations
+
+A calibration is per-pair (symbol and strategy version) evidence from past data; it does not promise a profit. All routes are session only: a service token is `401`, and nothing calibration-related exists under `/internal/v1`.
+
+| Route | Scope | Idem | Request | Response and errors |
+|---|---|---|---|---|
+| `GET /v1/calibrations` | `research:read` | | Query `symbol`, `strategy_version_id`, `status`. | `200` `CalibrationList`, newest first. `status` (`draft`, `approved`, `expired`, `revoked`, `suspended`, `superseded`, `stale_manifest`, `unsupported`) is derived at read time, never stored. |
+| `GET /v1/calibrations/{calibrationId}` | `research:read` | | none | `200` `Calibration` (scores and money as Decimal strings, `model_support`, `paper_trades`, `paper_trades_required`, `approve_phrase`). `404`. |
+| `POST /v1/calibrations/{calibrationId}/approve` | `live:unlock` | req | `{ "confirm": "APPROVE CALIBRATION <label>", "digest": "<digest>", "note"?: string }` | `200` `Calibration`. `422` unless `confirm` is exact and a digest is given; `409 CONFLICT` with reason `not_draft`, `digest_mismatch`, `family_grown` or `paper_record` (fewer closed paper trades than `paper_trades_required`, at least 10, a failing verdict, or a recent suspension). Approval never unlocks live, changes limits or authority, or sends an order. |
+| `POST /v1/calibrations/{calibrationId}/revoke` | `live:unlock` or `risk:pause` | req | optional `{ "note" }` | `200` `Calibration`. Idempotent. A pending decision that pinned it is refused at T1; positions, stops, targets and flatten are not touched. |
+
 ## Models, providers and routing
 
 Provider credentials are never returned. Session keys are held in API process memory only (lost on restart).
@@ -163,15 +180,17 @@ See [Model gateway](/docs/research/model-gateway).
 | `GET /v1/connections/{connectionId}/capabilities` | `connection:read` | | Query `instrument_id`, `session`. | `200` `broker-capabilities.v1.json`. `409 NO_CREDENTIAL` if the credential cannot be resolved. |
 | `POST /v1/connections/{connectionId}/test` | `connection:read` | | none | `200` `ConnectionTestResult`. Read-only probe; never submits orders. `409`. |
 | `POST /v1/connections/{connectionId}/activate` | `trade:approve` and `connection:write` | req | `{ "reason": string }` | `200` `RoutingSwitch`. Routes the paper account to its venue (simulator or Alpaca paper) and back. `403 LIVE_DISABLED` for anything live; `409` with open positions, working orders, reservations or critical breaks; `404`, `422`. |
-| `GET /v1/connections/{connectionId}/market-universe` | `connection:read` | | none | `200` `MarketUniverse`: allowlist of venue symbols Market runs may trade. `404`. |
-| `PUT /v1/connections/{connectionId}/market-universe` | `connection:write` | | `{ "symbols": [..], "max_quote_age_ms"?: 1000..60000, "feed"?: "iex" or "sip" }` | `200` `MarketUniverse` (symbols sorted). `422` for a fixture id (`SYN:*`), a non-upper-case symbol or an out-of-range age. |
+| `GET /v1/connections/{connectionId}/market-universe` | `connection:read` | | none | `200` `MarketUniverse`: allowlist of venue symbols Market runs may trade (`symbols`), and `pinned`, the owner's own symbols; the rest come from discovery. `404`. |
+| `PUT /v1/connections/{connectionId}/market-universe` | `connection:write` | | `{ "symbols": [..], "max_quote_age_ms"?: 1000..60000, "feed"?: "iex" or "sip" }` | `200` `MarketUniverse` (symbols sorted). `422` for a fixture id (`SYN:*`), a non-upper-case symbol, an out-of-range age, or a list that with the discovery symbols still held by an open position or order exceeds the cap of 100. |
+| `GET /v1/connections/{connectionId}/discovery` | `connection:read` | | none | `200` `Discovery`: `policy`, `revision` (0 and defaults before the first save) and the newest `scan` summary. `404`. |
+| `PUT /v1/connections/{connectionId}/discovery` | `connection:write` (a live connection also `live:unlock`) | | `DiscoveryPolicy`: `enabled`, `min_price`, `min_dollar_volume`, `max_spread_bp`, `max_watch` (1 to 50), `max_new_per_day` (0 to 50), `use_screener`, `pins`, `excludes`. | `200` `Discovery`. `422` out of bounds or a pin or exclude that is not a venue symbol; `403`. Saving a live connection's policy re-locks an unlocked live account. Writes an activity row. |
 | `GET /v1/connections/{connectionId}/market-feed` | `connection:read` | | none | `200` array of `MarketFeedStatus` poll diagnostics; empty before the first poll. |
 
 See [Brokers](/docs/trading/brokers) and [Market data](/docs/trading/market-data).
 
 ## Live access
 
-The five steps are `broker`, `paper_proof`, `limits`, `authority`, `unlock`. All routes are session-only. Changing broker, limits or authority after unlock re-locks the account (a new GO LIVE is needed). See [Live access steps](/docs/live-trading/live-access-steps) and [Revocation and expiry](/docs/live-trading/revocation-and-expiry).
+The five steps are `broker`, `paper_proof`, `limits`, `authority`, `unlock`. All routes are session-only. Changing broker, limits or authority after unlock re-locks the account (a new GO LIVE is needed), as does saving a live connection's discovery policy, a live mandate's `follow_discovery` change, or a live universe change. The one exception: the daily discovery shortlist may add a live symbol without a re-lock when that symbol has a person-approved calibration and the live limits are unchanged. See [Live access steps](/docs/live-trading/live-access-steps) and [Revocation and expiry](/docs/live-trading/revocation-and-expiry).
 
 | Route | Scope | Idem | Request | Response and errors |
 |---|---|---|---|---|

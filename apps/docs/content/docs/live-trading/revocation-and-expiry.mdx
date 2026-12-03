@@ -15,7 +15,7 @@ Live authority can end in three ways. All three make the account stop taking new
 |---|---|---|
 | **Revoke** | A human calls `POST /v1/live-access/revoke` | `revoked_at`, `revoked_by`, `revoke_reason`; event `revoke` |
 | **Expiry** | Wall clock reaches `authority_expires_at` | `unlocked_at` cleared; event `expire` |
-| **Re-lock** | A human edits broker, limits or authority after unlock | `unlocked_at` cleared; event `relock` |
+| **Re-lock** | A human edits broker, limits or authority after unlock, or changes the live universe, discovery policy or a live mandate's shortlist following | `unlocked_at` cleared; event `relock` |
 
 ## Authority lifetime
 
@@ -32,7 +32,7 @@ The `authority_expiry` account guard is locked on in the live book (see below).
 
 ## Revoke
 
-`POST /v1/live-access/revoke` with `{reason}` (1 to 500 characters after trim). Human session only, scope `live:unlock` or `risk:pause`; a service or research principal is 403 `FORBIDDEN`. It works with the operator flag on or off.
+`POST /v1/live-access/revoke` with `{reason}` (1 to 500 characters after trim). From the host, `deskctl live revoke --reason "..."` calls the same route (the CLI asks for 10 to 500 characters). Human session only, scope `live:unlock` or `risk:pause`; a service or research principal is 403 `FORBIDDEN`. It works with the operator flag on or off.
 
 In one transaction it:
 
@@ -59,13 +59,13 @@ A fill that races the cancel is booked, and only the unfilled remainder is cance
 
 ## What happens to open positions
 
-**They are not sold.** Risk-reducing orders still route after a revoke or expiry, as long as the operator flag is on:
+**They are not sold.** Risk-reducing orders still route after a revoke or expiry, with the operator flag on, and with it off while the live account holds exposure (exits-only):
 
 - protective stops and exits,
 - cancels,
 - the user's flatten of an open live position.
 
-The gate for these (`LiveAction::Exit` in `crates/domain/src/live.rs`) needs only `operator_enabled` and a live account. It deliberately ignores the step-1 connection, the paper proof, revoke, unlock and expiry. The order goes to the intent's own `alpaca_live` gateway, so changing the account's chosen connection later cannot strand a position.
+The gate for these (`LiveAction::Exit` in `crates/domain/src/live.rs`) needs a live account and a live mode other than `off` (`LiveMode::resolve`: `full` with the flag, `exits_only` without it while exposure remains, `off` without it and with nothing exposed). In exits-only a buy is refused and a sell may not exceed the position net of other working sells (`exits_only_allows`). It deliberately ignores the step-1 connection, the paper proof, revoke, unlock and expiry. The order goes to the intent's own `alpaca_live` gateway, so changing the account's chosen connection later cannot strand a position.
 
 The consequences to plan for:
 
@@ -74,15 +74,15 @@ The consequences to plan for:
 
 ## Re-lock
 
-Any change to broker, limits or authority after unlock clears `unlocked_at`, turns `entry_enabled` off (`Live trading is locked.`), withdraws working entries and logs `relock` with the changed step. A new GO LIVE is required. Re-choosing the broker or its credential reference while the account holds exposure is refused with 409.
+Any change to broker, limits or authority after unlock (and any change to the live universe, the live discovery policy or whether a live mandate follows the shortlist, except the D2 shortlist addition described in [edits after unlock](/docs/live-trading/live-access-steps#edits-after-unlock-re-lock)) clears `unlocked_at`, turns `entry_enabled` off (`Live trading is locked.`), withdraws working entries and logs `relock` with the changed step. A new GO LIVE is required. Re-choosing the broker or its credential reference while the account holds exposure is refused with 409.
 
 ## Guards that stay on
 
 Migration `0017_live_gate_hardening.sql` adds the CHECK `account_guard_live_locked`: in the live book the guards `daily_loss`, `stale_data`, `uncovered` and `authority_expiry` cannot be switched off (422 `VALIDATION`, nothing changes). The paper book has none locked. See `contracts/test-vectors/live-access.json#guards`.
 
-## Strategy approvals can void an entry too
+## Strategy and calibration approvals can void an entry too
 
-Separately from authority, the worker's sweep also cancels live entries whose strategy version no longer passes `check_strategy` (for example a manifest digest changed after approval, or the approval was withdrawn). See [failure modes](/docs/live-trading/failure-modes#the-strategy-gate).
+Separately from authority, the worker's sweep also cancels live entries whose strategy version no longer passes `check_strategy` (for example a manifest digest changed after approval, or the approval was withdrawn). A calibration that is revoked by a person, suspended by the worker's monitor or past its validity stops being usable for live, and the next T1 or send-time check of an entry scored from it refuses. A suspension never touches an open position's stops, targets, time stop or flatten. See [the strategy gate](/docs/live-trading/failure-modes#the-strategy-gate) and [the calibration gate](/docs/live-trading/failure-modes#the-calibration-gate).
 
 ## Diagnosing
 

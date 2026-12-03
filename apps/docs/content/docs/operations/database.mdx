@@ -1,6 +1,6 @@
 ---
 title: "Database"
-description: "PostgreSQL 16 setup, the application roles, the destructive make dev-db, and every migration from 0001 to 0024."
+description: "PostgreSQL 16 setup, the application roles, the destructive make dev-db, and every migration from 0001 to 0035."
 ---
 
 The desk keeps all state in one PostgreSQL 16 database. Only `crates/storage` touches SQL; the desk is a set of schemas, tables, row-level-security policies and grants that the migrations in `db/migrations/` create. See [Storage and transactions](/docs/architecture/storage-and-transactions) and [Data model](/docs/architecture/data-model) for the design.
@@ -72,7 +72,7 @@ Migrations live in `db/migrations/` and are embedded in the binary by `storage::
 
 <Callout type="warn" title="Frozen migrations">
 
-Migrations `0001` to `0008` must never be edited. (The wording "0001 to 0006 frozen" in older notes is stale.) The applied set runs `0001` to `0024` with **no `0012`**: the number was skipped and is not used. A new migration takes the next number, `0025`, with RLS and grants included. See [New migration](/docs/development/new-migration).
+Migrations `0001` to `0008` must never be edited. (The wording "0001 to 0006 frozen" in older notes is stale.) The applied set runs `0001` to `0035` with **no `0012` and no `0027`**: those numbers were skipped and are not used. A new migration takes the next number, `0036`, with RLS and grants included. See [New migration](/docs/development/new-migration).
 
 </Callout>
 
@@ -101,8 +101,20 @@ Migrations `0001` to `0008` must never be edited. (The wording "0001 to 0006 fro
 | `0022_live_connection_exposure_guard.sql` | Trigger refusing to withdraw or rebind a live account's connection while it holds exposure. |
 | `0023_decision_amendment.sql` | The user's plan change on approval (stop, Target 2), stored beside the digest-bound proposal; append-only, inserted only on the accept path. |
 | `0024_workflow_run_fixture_t2.sql` | Widens the `workflow_run.fixture` CHECK so `earnings-session-t2` can run. |
+| `0025_team_question.sql` | Team questions: the crew pauses when code decides a person must answer; answered once through `/v1`. Paper runs only; an answer never unlocks live, changes limits or widens authority. |
+| `0026_agent_exit.sql` | Lets `desk_api` read the venue comparison so a requested run exit can size its protection (read only). |
+| `0028_append_only_books.sql` | Makes the append-only books append-only in the database: no `UPDATE` on receipts, executions, approvals or inbox rows; `dispatch_attempt` may update only its outcome columns. |
+| `0029_market_quote_confirmation.sql` | Records when a poll last confirmed the newest quote, so a quiet symbol does not age into stale while the poller is healthy. |
+| `0030_usage_attempt_basis_latency.sql` | Bounded life of a pending model usage attempt (`cost_basis` `upper_bound`: unknown billing is never zero) and the observed latency. |
+| `0031_venue_health.sql` | `desk.venue_health` (failed reads of an account's venue) and five live break kinds: `venue_unreadable`, `unprotected_position`, `live_baseline_drift` (critical), `foreign_holding`, `live_exposure_flag_off` (warning). |
+| `0032_alert_outbox.sql` | `desk.alert_outbox`: append-only rows of what an operator must know now (unprotected live shares, an unknown submission, an unreadable venue). No sender; an alert never changes a gate. |
+| `0033_live_baseline.sql` | `desk.live_baseline`: what the live venue account held at GO LIVE (cash and positions), written in the unlock transaction; append-only. |
+| `0034_calibration.sql` | Market calibration: stored minute bars, one digested calibration per (symbol, strategy version, window), its events (`approve_live` and `revoke` by a person, `suspend` by the worker) and its use by runs. Append-only. |
+| `0035_real_desk.sql` | Real desk: `desk.tenant.workspace_kind` (`demo` default, or `real`), `market_universe.origin` (`owner` or `discovery`), the discovery policy, state, scans, candidates and proposals, and `mandate_discovery` (whether a mandate follows the shortlist). |
 
 Each file's header comment states its intent; read it before relying on a table.
+
+The workspace kind is chosen by `deskctl migrate --workspace demo|real` on a fresh database and never changes afterwards (see [deskctl](/docs/operations/deskctl#migrate)).
 
 ## Inspecting a database
 

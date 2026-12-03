@@ -132,9 +132,9 @@ Exit geometry, all `relative_exit` basis points from the average entry:
 
 The trail starts at its offset and protects from the entry (`after_scale_out` is false). The chandelier then raises it each bar close ([supervisor](/docs/trading/supervisor#chandelier-trail)). Positions are flat before the session close, as for every Market version.
 
-<Callout type="warn" title="Unvalidated, and not tradable today">
+<Callout type="warn" title="Unvalidated, and tradable only with a calibration">
 
-None of these versions is backtested or paper tested. Market runs cannot trade any strategy yet: production scoring is `NoCalibration` (`services/desk-api/src/lib.rs`), so every pair abstains with `NO_MODEL_SUPPORT` until a calibrated model built from backtested statistics exists. That is deliberate; no score is invented. Parameters are untuned, and on 1-minute bars a 3 x ATR trail sits close to the entry (in one test about 20 bp below after the first bar), so most trades would exit on the trail and rarely at the targets.
+The manifests themselves ship untested. A Market run scores a pair only from a stored calibration of that symbol and version: production scoring is `StoredOrNone` (`services/desk-api/src/lib.rs`), and a pair with no usable calibration abstains with `NO_MODEL_SUPPORT`. No score is invented. A calibration is evidence from past data; it never relaxes a live condition. Calibrations are made by the operator's calibrate job or the daily [candidate discovery](/docs/trading/candidate-discovery) scan. Parameters are untuned, and on 1-minute bars a 3 x ATR trail sits close to the entry (in one test about 20 bp below after the first bar), so most trades would exit on the trail and rarely at the targets.
 
 </Callout>
 
@@ -159,5 +159,11 @@ Tenant approval (`crates/storage/src/strategy_approval.rs`, migration `0018`):
 - `POST /v1/strategy-versions/{strategyVersionId}/withdraw` ends it. A quarantined version cannot be approved.
 - `GET /v1/strategy-approvals` lists versions with `manifest_approved`, the latest `approval` event and `live_eligible`.
 - The log is append-only, and a changed manifest digest voids an earlier approval.
+
+A live Market entry also needs a person-approved calibration for the symbol and version, re-checked at send (`calibration::check_pinned`):
+
+- `POST /v1/calibrations/{calibrationId}/approve` (scope `live:unlock`, a user session only) with `confirm` equal to `APPROVE CALIBRATION <label>` and the reviewed `digest`.
+- The calibration needs at least `DESK_CALIBRATION_PAPER_TRADES` closed paper trades (default 10; the operator can raise it, never below 10) and a passing verdict over them; otherwise 409 `paper_record`. An approval does not carry over to a later calibration.
+- `POST /v1/calibrations/{calibrationId}/revoke` ends it.
 
 Approval alone never unlocks live and never sends an order. The operator flag, the five steps, authority and the Alpaca live connection still apply.

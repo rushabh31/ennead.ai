@@ -74,12 +74,13 @@ Optional and detail fields:
 | `llm_direct` | Sum of settled usage attempt costs |
 | `llm_allocated`, `other_allocated` | Posted allocations (fixture runs only) |
 | `allocation_note` | On a Market run, replaces the two allocation fields: "No allocations: shared research and compute pools are defined only for fixture sessions." |
+| `calibration` | `{label, digest}` of the market calibration a Market run was scored from (its `desk.calibration_use` row). Omitted when the run used none, so fixture receipts and their digests are unchanged |
 | `average_entry_price` | `entry_basis / shares bought` |
 | `policy_revision` | Mandate revision the run used |
 | `approved_terms`, `selected_strategy`, `rejected_alternatives` | Proposal terms, the selected pair with an implementation-shortfall diagnostic, and alternatives |
 | `fills[]` | `execution_id`, `side` (`buy`/`sell`), `quantity`, `price`, `fee`, `venue_time`, `label` (`Buy`/`Sell`) |
 | `protection` | `confirmed_qty`, `desired_qty`, `uncovered_qty`, `last_confirmed_at`, or `null` |
-| `usage[]` | Per attempt: `role`, `input_tokens`, `output_tokens`, `cost`, `finality`, `model`, `profile_revision` |
+| `usage[]` | Per attempt: `role`, `input_tokens`, `output_tokens`, `cost`, `finality`, `model`, `profile_revision`, and `cost_basis: "upper_bound"` only on a row whose billing stayed unknown and was charged at the reserved worst case |
 | `adjustments[]` | The adjustment history described above |
 
 ## Rounding

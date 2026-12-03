@@ -7,6 +7,8 @@ The app has 17 routes, defined in `apps/desk-web/src/routes.ts` (`names`, `group
 
 Paper and Live share every screen. The book switch changes which account's data a screen reads (`Screen key={mode}` in `App.tsx` remounts the screen on a switch); it does not change the layout.
 
+A workspace is either `demo` or `real` (`workspace_kind` in the account summary, set by `deskctl migrate --workspace`). A demo workspace shows the recorded fixture session, as the reference does. A real workspace starts empty, has no recorded sessions, and lets the crew find its own candidates; several screens below change on it, and each change says so.
+
 All endpoints below are on the public `/v1` surface and are listed in [Public API v1](/docs/api/public-v1). Money fields in every response are Decimal strings, and the screens only format them.
 
 ## Navigation
@@ -38,12 +40,19 @@ Decisions first. A strip of five account stats and a "New research run" button; 
 | Equity chart | `GET /v1/accounts/{accountId}/equity-history` |
 | Held shares for the flatten dialog | `GET /v1/accounts/{accountId}/orders` |
 | New run | `POST /v1/mandates/{mandateId}/runs` |
+| Desk status (real workspace) | `GET /v1/accounts/{accountId}/desk-status` |
+
+**On a real workspace**, when nothing needs you and no run is in flight, the left card is the status card (`screens/desk/StatusCard.tsx`) instead of the autonomous panel. It shows the authority pill, a market open/closed pill, one sentence for the stage (for example "Scanning 412 stocks", "Calibrating 3 of 12", "No trade today: none of 12 showed an edge", "Watching AAPL for an entry"), a detail line with the reason, the step strip, and the scan counts: considered, passed filter, calibrated and with edge. Every sentence comes from `copy.deskStatus` fed with the server's stage, reason code and counts; the browser computes nothing. Market open, close and scan times are always shown in New York time. The Desk re-reads desk status every 5 seconds while it is on screen (`DESK_STATUS_POLL_MS`). In the live book, a notice recommends supervising the first live sessions in review mode; it is advice, not a lock.
+
+Abnormal desk states (market data down or stale, screener unavailable, a failed scan, a demo workspace on an install with a real market feed) show as notices under the page header of whatever screen is open (`deskBanners` in `src/shell/status.ts`).
 
 ### Opportunities (`#opportunities`)
 
 The ranked candidate list from the latest evaluation, with a filter (All, per state, Watchlist), the last-evaluation time in the workspace time zone and the next trigger. A row opens a candidate dialog.
 
 Feeds: `GET /v1/accounts/{accountId}/opportunities/latest`, `GET /v1/workspace/preferences` (watchlist, time zone).
+
+On a real workspace the list comes from the crew's daily scan. Before the first scan it says "The crew has not scanned yet. The first scan runs before the next open." A skipped candidate from the scan shows the reason in words (for example "Needs a person to approve its calibration for live"). In the live book each row also says whether the symbol is in the live connection's symbols; the app never adds a symbol itself.
 
 ### Agent Room (`#room`)
 
@@ -60,6 +69,8 @@ The live view of one run, in `apps/desk-web/src/room/`. A run picker and run hea
 | Requote a Market run | `POST /v1/runs/{runId}/requote` |
 | Clock | `POST /v1/runs/{runId}/clock` |
 | Receipt | `GET /v1/runs/{runId}/receipt` |
+
+On a real workspace there are no recorded sessions: every new run is a Market run, and the new-run dialog says so. With no run yet the room says the crew starts one when a watched stock gives a signal.
 
 In the live book, Approve opens a "Review live order" dialog (`components/ReviewDialog.tsx`) showing the final terms with an acknowledgement before the order can be sent.
 
@@ -78,6 +89,8 @@ Feeds: `GET /v1/accounts/{accountId}/receipts`, `GET /v1/trades/{tradeId}/receip
 ### Mandates (`#mandates`)
 
 One tile per mandate with pause/resume and edit. "Pause all entries" is the account pause, so every mandate then shows as paused. A mandate with no active revision is a draft.
+
+On a real workspace the mandate form has a "Trade the crew's shortlist" switch, saved with `PUT /v1/mandates/{mandateId}/discovery` (`follow_discovery`). For a live mandate, saving it changes the live terms and locks live access until GO LIVE is typed again.
 
 Feeds: `GET /v1/accounts/{accountId}/mandates`. Writes: `POST /v1/accounts/{accountId}/mandates`, `PATCH /v1/mandates/{mandateId}`, `POST .../activate`, `POST .../pause`, `POST .../reset-loss-limits`. See [Risk and mandates](/docs/trading/risk-and-mandates).
 
@@ -112,7 +125,9 @@ Feeds: `GET /v1/model-profiles`. Writes: `PUT /v1/model-profiles/{profileId}/dra
 
 Strategy versions with their lifecycle (draft, backtest, holdout, shadow, forward_paper, canary, approved, quarantined). A version at forward paper or beyond is labelled "Paper certified"; the rest are "Research". The strategy card has a "Live approval" form: only an approved version may trade in the live book, and approval is typed as `APPROVE <strategy_version_id>` together with the content digest.
 
-Feeds: `GET /v1/strategy-versions`, `GET /v1/strategy-versions/{strategyVersionId}`, `GET /v1/strategy-approvals`. Writes: `POST .../approve`, `POST .../withdraw`. See [Strategies](/docs/trading/strategies).
+After the Live approval form, a Calibrations section (`screens/calibrations/Calibrations.tsx`) lists the version's calibrations, newest first, with their support reasons and any suspension. A person approves a draft calibration by typing its approve phrase against the digest shown; approval opens only after the required number of closed paper trades (10). A calibration can also be revoked.
+
+Feeds: `GET /v1/strategy-versions`, `GET /v1/strategy-versions/{strategyVersionId}`, `GET /v1/strategy-approvals`, `GET /v1/calibrations?strategy_version_id=...`. Writes: `POST .../approve`, `POST .../withdraw`, `POST /v1/calibrations/{calibrationId}/approve`, `POST /v1/calibrations/{calibrationId}/revoke`. See [Strategies](/docs/trading/strategies).
 
 ### Evaluation lab (`#lab`)
 
@@ -138,7 +153,9 @@ Feeds: `GET /v1/providers`, `GET /v1/model-catalog`, `GET /v1/model-profiles`. W
 
 Three tiles (simulator, Alpaca, Robinhood MCP) and the integration form. For a connection with a market feed, a "Market symbols" form sets the connection's market universe and data feed, which decide what a Market run may trade. Robinhood live stays refused.
 
-Feeds: `GET /v1/connections`, `GET /v1/connections?environment=live`, `GET /v1/connections/{connectionId}/market-universe` and `/market-feed`. Writes: `PUT /v1/connections/{connectionId}`, `PUT .../market-universe`, `POST .../test`, `POST .../activate`. See [Brokers](/docs/trading/brokers).
+On a real workspace the Alpaca form shows the discovery policy instead of a plain symbol list: "Always include (optional)" (the owner's pins), "Never trade" (excludes) and a "Let the crew find candidates" switch. The crew's own shortlist rows are never saved back as pins. On a live connection, saving changes the live terms and locks live access until GO LIVE is typed again.
+
+Feeds: `GET /v1/connections`, `GET /v1/connections?environment=live`, `GET /v1/connections/{connectionId}/market-universe`, `/market-feed` and `/discovery`. Writes: `PUT /v1/connections/{connectionId}`, `PUT .../market-universe`, `PUT .../discovery`, `POST .../test`, `POST .../activate`. See [Brokers](/docs/trading/brokers).
 
 ### Live access (`#golive`)
 
@@ -162,7 +179,7 @@ Feeds: `GET /v1/activity`, `GET /v1/activity/export`.
 
 | Route | Store keys |
 |---|---|
-| desk | candidates, mandates, orders, strategies |
+| desk | candidates, mandates, orders, strategies (plus deskStatus, polled every 5 seconds on a real workspace) |
 | opportunities | candidates, strategies |
 | room | orders, mandates |
 | orders | orders |

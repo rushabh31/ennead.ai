@@ -50,7 +50,9 @@ This sentence differs from the reference, which said no real order could be sent
 
 - **Safety controls**: the guards `stale_data`, `uncovered` and `authority_expiry` are shown checked and disabled, because the server answers 422 when they are switched off in the live book. A "Revoke live authority" slab calls `POST /v1/live-access/revoke`; revoke stays possible after the authority expired, and after a revoke there is nothing left to revoke.
 - **Agent Room**: Approve opens "Review live order" (`components/ReviewDialog.tsx`), which shows the final terms and requires an acknowledgement before "Approve live order". A recorded-session run in the live book never routes an order; only Market (wall-clock) runs can. The new-run dialog says so.
-- **Strategies**: only an approved strategy version may trade live; approval is a typed `APPROVE <strategy_version_id>` confirmation recorded against the content digest. Approval is separate from the allowlist the server enforces.
+- **Strategies**: only an approved strategy version may trade live; approval is a typed `APPROVE <strategy_version_id>` confirmation recorded against the content digest. Live use of a symbol also needs a person-approved calibration (the Calibrations section of the strategy card, after 10 closed paper trades). Both are checked by the server, not the browser.
+- **Autonomous live**: with "Automatic execution" authority, the crew's market scan may start live runs by itself, but only when every live gate holds and both the strategy version and its calibration were approved by a person. With review authority the crew only proposes. A notice on the Desk recommends supervising the first live sessions in review mode; it is advice, not a lock.
+- **Changes that re-lock**: saving the live connection's discovery policy (Broker connections) or a live mandate's "Trade the crew's shortlist" switch changes the live terms and locks live access until GO LIVE is typed again. The form warns before you save.
 - **Performance and Activity log**: the live book drops the "simulated results" wording, because live results are not simulated (recorded deviations `performance-subtitle-live`, `audit-subtitle-live`).
 
 ## Keeping the lock current
@@ -81,13 +83,13 @@ Live access can expire or be revoked in another tab, so the tab does not trust a
 
 <Step>
 
-**Set live limits.** Live allocation, planned loss per trade, gap stress limit and daily loss ceiling, all in USD and all Decimal strings (`type="number"` inputs with `step="0.01"`; the browser sends the text). The server owns the cross-field rule and answers with its message. Saved with `PUT /v1/live-access/limits`.
+**Set live limits.** Live allocation, planned loss per trade, gap stress limit and daily loss ceiling, all in USD and all Decimal strings (`type="number"` inputs with `step="0.01"`; the browser sends the text). The server owns the cross-field rule and answers with its message. Saved with `PUT /v1/live-access/limits`. On a real workspace this step also shows the live connection's shortlist rules, read-only: "Crew shortlist: on/off, N pinned, M excluded".
 
 </Step>
 
 <Step>
 
-**Choose authority.** What the crew may do (review every proposal, or the wider automatic option) and when the authority expires (session by default, with fixed choices). Expired authority drops the crew to research only. Saved with `PUT /v1/live-access/authority`.
+**Choose authority.** What the crew may do ("Review every proposal" or "Automatic execution") and when the authority expires (session by default, with fixed choices). Expired authority drops the crew to research only. Saved with `PUT /v1/live-access/authority`.
 
 </Step>
 

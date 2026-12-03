@@ -7,9 +7,10 @@ description: "What \"live\" means in the Agent Trading Desk, the four conditions
 
 Live trading is **off by default** and gated at every layer. Nothing on this page is a recommendation to turn it on.
 
-- **Alpaca live has never been exercised against the real service.** Neither has live Target 2 (the final-target exit of `event-continuation@6`). Everything described here is covered by tests against mocks and loopback servers only.
+- **Alpaca live has never been exercised against the real service.** Neither has live Target 2 (the final-target exit of `event-continuation@6`), nor the Alpaca screener, snapshot and asset endpoints that candidate discovery reads. Everything described here is covered by tests against mocks and loopback servers only.
 - **Robinhood live is refused.** Its tool names are placeholders and its connector only writes to a loopback mock.
-- **Agents and the research worker can never unlock live, change live limits or widen authority.** Only a signed-in human session can, and `/internal/v1` has no live-access route.
+- **Agents and the research worker can never unlock live, change live limits or widen authority.** Only a signed-in human session can, and `/internal/v1` has no live-access route. A model's text never moves money: agents propose, deterministic Rust decides, sizes and sends.
+- **The desk claims no profit.** A calibration is evidence from past data, not a promise.
 - **Failing closed is the rule.** Any missing or unreadable condition is `LIVE_DISABLED`.
 
 If you do try it, treat the first session as a test with the smallest limits you can set.
@@ -29,7 +30,19 @@ The project decided on 2026-11-30 to build real-money routing instead of banning
 | (c) | The live authority is unexpired (wall clock) and not revoked. | `desk.live_access.authority_expires_at`, `revoked_at` |
 | (d) | The account's active connection is Alpaca live. | `desk.live_access.connection_id` |
 
-Entries have two more requirements that are not part of (a) to (d): the run must be a **Market** run (real quotes, wall-clock time; a fixture run is never live), and the strategy version must be approved for live (see [failure modes](/docs/live-trading/failure-modes#the-strategy-gate)). An automatic (mandate-authorised) entry additionally needs authority `auto`.
+Entries have more requirements that are not part of (a) to (d):
+
+- the run must be a **Market** run (real quotes, wall-clock time; a fixture run is never live);
+- a person approved the strategy version, and it is a Market manifest version (see [the strategy gate](/docs/live-trading/failure-modes#the-strategy-gate));
+- a person approved the calibration the run was scored from, after its paper record of at least 10 closed paper trades (see [the calibration gate](/docs/live-trading/failure-modes#the-calibration-gate));
+- no live entry guard holds (an unreadable venue, an unprotected live position, a drift from the GO LIVE baseline);
+- an automatic (mandate-authorised) entry additionally needs live authority `auto` ("Automatic execution").
+
+## Autonomous live
+
+On 2026-12-02 the owner decided that autonomous live is on by design (decision O-1). The live worker's per-bar market scan (`DESK_MARKET_SCAN=paper+live`, the default of `deploy/compose.live.yaml`) may start runs on live mandates by itself, but only when the worker's operator flag is on, and a started run still passes every gate above at submission, at T1 and at send. With live authority `review` the crew only proposes and a person approves each order. No gate was removed to make autonomy work. Set `DESK_MARKET_SCAN_LIVE=paper` to turn the live scan off; a person then starts each live run.
+
+Changing what live may trade re-locks: editing the broker, limits or authority, saving a live connection's market universe, saving a live connection's discovery policy, or changing whether a live mandate follows the discovery shortlist. A new GO LIVE is needed. The single exception (decision D2): the daily shortlist may add a symbol to the live universe without re-locking only when that symbol has a person-approved calibration and the live limits are unchanged. See [edits after unlock](/docs/live-trading/live-access-steps#edits-after-unlock-re-lock).
 
 ## Where the conditions are enforced
 
@@ -43,7 +56,7 @@ The same pure decision, `live_ready` and `live_gate` in `crates/domain/src/live.
  DB constraints                 db/migrations/0009_live_access.sql
    |                            account_live_entry_check, account_live_entry_guard trigger
  Worker gateway allowlist       services/account-worker/src/lib.rs
-   |                            alpaca-live gateway starts only with the flag
+   |                            alpaca-live without the flag: exits-only or idle
  Send-time check (every cmd)    services/account-worker/src/dispatch.rs
                                 -> live_access::check_send_intent, never cached
 ```
@@ -57,7 +70,7 @@ The gate treats new risk and risk reduction differently, on purpose.
 | Action | Needs |
 |---|---|
 | **Entry** (entry, requote, auto-authorised run) | (a) to (d), an unrevoked and unexpired authority, `account.entry_enabled`, a Market run, and for automatic entries authority `auto` |
-| **Exit** (protective stop, exit, cancel, user flatten) | Only the operator flag and a live account |
+| **Exit** (protective stop, exit, cancel, user flatten) | A live account, and either the operator flag or, with the flag off, existing live exposure (exits-only: a sell never larger than the position net of other working sells; a buy is refused) |
 
 So revoking or expiring authority, re-choosing the step-1 connection, or a failed paper-proof read never strands an open position without its protection. With the flag **off**, the live worker runs exits-only (stops, exits, cancels and flatten for existing exposure, never an entry); the hard stop is stopping the live worker, after which an open live position relies on the stop resting at the broker. See [revocation and expiry](/docs/live-trading/revocation-and-expiry).
 

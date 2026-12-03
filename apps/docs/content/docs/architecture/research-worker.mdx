@@ -34,7 +34,7 @@ The worker has no broker token, no cash access and no grant on money or account 
 
 ## Job queue (`jobs.py`, `desk.research_job`)
 
-Kinds (CHECK in migration `0008_fix_wave.sql`): `run.start`, `run.resume`, `run.watch`, `run.review`, `model.check`. The Rust side enqueues; the worker leases.
+Kinds (CHECK in migration `0008_fix_wave.sql`, widened by `0025_team_question.sql`): `run.start`, `run.resume`, `run.watch`, `run.review`, `model.check`, `run.answer`. A `run.answer` job resumes a team thread paused on a question, either when a person answers or at the question's deadline. The Rust side enqueues; the worker leases.
 
 - A lease is `UPDATE ... SET status='leased', lease_owner, lease_epoch = lease_epoch + 1, lease_expires_at = now() + 30 s, attempts = attempts + 1` on the oldest eligible job, using `SKIP LOCKED`.
 - Jobs of one run are processed one at a time in insertion order, and every write is fenced by the lease epoch.
@@ -87,15 +87,16 @@ A key is sent only to the provider type's default host or to a local host, and i
 | `checks.py` | `model.check` jobs: the real provider probe and the metered test of a draft profile |
 | `market_news.py` | vendor news for the News analyst on a Market run |
 | `reconcile.py` | pending usage: ask for the later billing record and settle the attempt |
+| `scout.py` | the optional scout: proposes up to 10 venue symbols from vendor news for the next paper discovery scan (`POST /internal/v1/discovery/proposals`, its only effect). Off unless `DESK_SCOUT=enabled` and `DESK_ALLOW_MODEL_EGRESS=1`, never with the fixture provider. Nothing in the job loop calls it yet; it is covered by `tests/test_scout.py` only |
 | `autonomy/` | the autonomous team (below) |
 
 ### Autonomy package
 
 `autonomy/` holds the autonomous trader team: a coordinator-led think/act cycle (`team.py`), role-allow-listed tools (`tools.py`), the Trade Plan and its envelope (`plan.py`), a metered model turn (`metered.py`), a backend interface (`backend.py`) and a runner (`runner.py`). Agents decide what to do; code decides what is allowed. Every effect is a tool call and every Trade Plan is checked against an envelope built only from numbers the deterministic Rust tools returned.
 
-<Callout type="info" title="Not wired into the run graph">
+<Callout type="info" title="Opt-in and paper only">
 
-The package's own docstring says it is opt-in: nothing is wired into the run graph until an `autonomous_team` variant is added to the contracts, and `execute_job` in `cli.py` drives only the graph above. See [Autonomy](/docs/research/autonomy) for what exists today.
+With `DESK_AUTONOMOUS_TEAM=enabled` on the research worker, the job dispatcher (`autonomy/dispatch.py`, called from `cli.py`) hands a `run.start` job to the team when the run is in the paper book, uses the `full_team` variant and is a fixture run. Every other run, and every run when the flag is unset, stays on the fixed graph above. A live-book run is never eligible. The team can ask a person a question (`POST /internal/v1/runs/{runId}/questions`, resumed by a `run.answer` job) and, once the entry fills, the position monitor may ask the desk for an exit (`POST /internal/v1/runs/{runId}/exit`). It proposes with Rust's own terms or abstains; approval, execution, supervision and booking stay with the desk. With a real provider it has never been exercised against a real model service. See [Autonomy](/docs/research/autonomy).
 
 </Callout>
 
@@ -109,6 +110,8 @@ The package's own docstring says it is opt-in: nothing is wired into the run gra
 | `DESK_WORKER_ID` | worker id; default `research-<hostname>-<pid>` |
 | `DESK_FIXTURES_DIR` | fixture sessions (default `/usr/share/desk/fixtures`) |
 | `DESK_ALLOW_MODEL_EGRESS` | `1` allows real model calls with `--provider profile` |
+| `DESK_AUTONOMOUS_TEAM` | `enabled` hands paper `full_team` fixture runs to the autonomous team (default off) |
+| `DESK_SCOUT` | `enabled` (with `DESK_ALLOW_MODEL_EGRESS=1`) turns the scout on (default off) |
 
 ## Running and testing
 

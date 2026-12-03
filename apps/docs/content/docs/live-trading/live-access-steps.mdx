@@ -70,7 +70,7 @@ A violation is 422 `VALIDATION`. It is 409 until step 1 is done. These limits bi
 | Field | Values | Meaning |
 |---|---|---|
 | `authority` | `review` | "Review every proposal": a human approves each entry |
-| | `auto` | "Automatic execution": the mandate may authorise entries itself |
+| | `auto` | "Automatic execution": the mandate may authorise entries itself, and the live market scan may start live runs (autonomous live, decision O-1; every other gate still applies) |
 | `expiry` | `session` | 16:00 America/New_York of the current trading day, or of the next weekday once today's close has passed; honours the venue calendar's next close (half days) when known, never later than the weekday rule |
 | | `7d` | now plus 7 days |
 | | `30d` | now plus 30 days |
@@ -101,11 +101,14 @@ The order of checks matches `contracts/test-vectors/live-access.json#unlock`:
 | A step is missing, authority already expired, no connection, or not Alpaca live | 409 | `CONFLICT` |
 | Success | 200 | |
 
-After the phrase and the flag pass, the API reads the live Alpaca account using the live key files: `GET /v2/account` (read only) and `GET /v2/account/configurations`, each with a 10 second timeout. The unlock is refused with 409 unless:
+After the phrase and the flag pass, the API reads the live Alpaca account using the live key files: `GET /v2/account` (read only), `GET /v2/account/configurations` and `GET /v2/positions`, each with a 10 second timeout. The unlock is refused with 409 unless:
 
 - the key files are installed and the account is readable;
 - the account currency is USD and its status is `ACTIVE`;
-- the account configuration reports `no_shorting=true` (`Turn off shorting on the Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens a short.`). An unreadable configuration also refuses.
+- the account configuration reports `no_shorting=true` (`Turn off shorting on the Alpaca live account (Account configurations: no shorting) before unlocking live trading. The desk never opens a short.`). An unreadable configuration also refuses;
+- the positions can be read (an unreadable positions read refuses).
+
+A successful unlock writes exactly one `desk.live_baseline` row (cash and every position, migration `0033`) in the unlock transaction; a replay writes none. Reconcile compares the live account against the newest baseline (breaks `live_baseline_drift`, `foreign_holding`). `deskctl live-check` runs the same reads from the host without unlocking anything.
 
 Then, inside one transaction, steps 1 to 4 are re-derived (including a fresh paper proof), the connection read is rechecked, and on success the unlock sets `entry_enabled = true`, clears `live_disabled_reason` and stamps `live_unlocked_at` on the live account. This is the only writer of those columns. Unlocking an already unlocked account changes nothing.
 
@@ -116,6 +119,16 @@ Any live entry left over from an earlier authority is withdrawn first.
 ## Edits after unlock re-lock
 
 A PUT to broker, limits or authority after unlock **re-locks** the account: `unlocked_at` is cleared, `entry_enabled` becomes false with reason `Live trading is locked.`, working entries are withdrawn, and a `relock` event is logged. A new GO LIVE is needed.
+
+The same re-lock follows any other change to what live may trade:
+
+| Change | Route |
+|---|---|
+| The live connection's market universe | `PUT /v1/connections/{connectionId}/market-universe` |
+| The live connection's discovery policy | `PUT /v1/connections/{connectionId}/discovery` (also needs `live:unlock`) |
+| Whether a live mandate follows the discovery shortlist | `PUT /v1/mandates/{mandateId}/discovery` |
+
+The one exception is decision D2 (2026-12-02): the daily discovery shortlist may add a symbol to the live universe without a re-lock only when that symbol has a person-approved, usable calibration for an approved strategy version and the live policy and limits are unchanged (`storage::discovery::sync_discovery_universe`). Any other live addition is refused. Removing a discovery symbol never needs a re-lock, and the owner's own universe rows are never touched by discovery.
 
 ## The UI
 

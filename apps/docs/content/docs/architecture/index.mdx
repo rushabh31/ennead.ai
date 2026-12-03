@@ -7,7 +7,7 @@ The desk is a small set of cooperating processes around one PostgreSQL database.
 
 <Callout type="info" title="Live trading is off by default and gated">
 
-An order reaches Alpaca live only when all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on both the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. Robinhood live is refused. Alpaca live (and live Target 2) has never been exercised against the real service. See [Live trading](/docs/live-trading).
+An order reaches Alpaca live only when all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on both the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. A live entry also needs a person-approved strategy version and a person-approved calibration of the pair. With the flag off, a live worker still supervises existing live exposure exits-only. Robinhood live is refused. Alpaca live (and live Target 2), and the Alpaca screener, snapshot and asset endpoints, have never been exercised against the real service. See [Live trading](/docs/live-trading).
 
 </Callout>
 
@@ -42,7 +42,9 @@ An order reaches Alpaca live only when all of these hold: the operator flag `DES
  |  account-worker process            |----> Alpaca paper (or live, gated)
  |  writer lease, session driver,     |----> Robinhood MCP (read-only)
  |  dispatch, booking, supervisor,    |      Simulator (in process, per run)
- |  reconciler, market-data ingest    |
+ |  reconciler, market-data ingest,   |
+ |  discovery scan, calibration,      |
+ |  per-bar market scan               |
  +------------------------------------+
 ```
 
@@ -59,7 +61,7 @@ An order reaches Alpaca live only when all of these hold: the operator flag `DES
 The processes do not call each other over private RPC. They meet in the database and through two HTTP surfaces.
 
 1. **desk-api to account-worker: through rows.** Approval (T1) inserts an `order_intent`, a `risk_reservation` and an `outbox` row. The worker claims the outbox row (T2). Pause, flatten, cancel and clock controls are all rows the worker reads. The API only calls worker code in-process for the operator reconcile and egress actions (`account_worker::reconcile::sweep` and `set_egress`, used by `services/desk-api/src/routes/admin.rs`).
-2. **desk-api to research-worker: through the `research_job` queue.** The API enqueues `run.start`, `run.resume`, `run.watch` and `run.review` jobs; the worker leases them with `SKIP LOCKED`. Model checks use a `model.check` job.
+2. **desk-api to research-worker: through the `research_job` queue.** The API enqueues `run.start`, `run.resume`, `run.watch`, `run.review` and `run.answer` jobs; the worker leases them with `SKIP LOCKED`. Model checks use a `model.check` job.
 3. **research-worker to desk-api: `/internal/v1`.** Every effect of a role (trace events, proposals, abstentions, usage reservations) is an HTTP call with the service token. The worker has no broker token and no cash access.
 4. **desk-api to the browser: SSE.** An `AFTER INSERT` trigger on `desk.trace_event` calls `pg_notify('desk_trace', 'tenant:run:seq')`. The API keeps one `LISTEN` connection and fans the new `seq` out to open streams. A notification only says "look again": the stream re-reads under the caller's tenant.
 5. **Health.** `GET /v1/admin/health-report` derives the account worker's health from its writer lease expiry and the research worker's from the last `POST /internal/v1/heartbeat`.
@@ -76,11 +78,15 @@ The processes do not call each other over private RPC. They meet in the database
         |
         v
  crates/brokers         the only code that talks to a venue
- crates/{market,features,strategy,risk,execution,sim,ledger}   pure logic
+ crates/{market,features,strategy,risk,execution,sim,ledger,calibration}   pure logic
  crates/domain          IDs, Decimal money, enums, canonical digest, Clock trait
 ```
 
 Pure crates take time, snapshots and configuration as arguments and return decisions. The dependency graph and each crate's purity are in [Crates](/docs/architecture/crates).
+
+## Demo and real workspaces
+
+`desk.tenant.workspace_kind` is `demo` (the default, with the fixture seed) or `real`, chosen by `deskctl migrate --workspace demo|real`. A real workspace starts empty, has no fixture evidence, marks or run, and refuses fixture runs (`409 CONFLICT`). It finds its own symbols: the account worker's daily discovery scan filters candidates in pure Rust, calibrates the survivors and ranks them, and the per-bar market scan watches pairs with an edge. The column defaults to `demo`, so tests and existing databases are demo workspaces. `GET /v1/accounts/{accountId}/desk-status` reports the stage and counts. See [account-worker](/docs/architecture/account-worker) and [Data model](/docs/architecture/data-model).
 
 ## Design rules that shape the architecture
 
@@ -104,7 +110,7 @@ Router composition, route modules, extractors, SSE hub and rate limiting.
 </Card>
 
 <Card title="account-worker" href="/docs/architecture/account-worker">
-Writer lease, session driver, dispatch, booking, supervisor, reconciler and ingest.
+Writer lease, session driver, dispatch, booking, supervisor, reconciler, ingest, discovery, calibration and the market scan.
 </Card>
 
 <Card title="research-worker" href="/docs/architecture/research-worker">

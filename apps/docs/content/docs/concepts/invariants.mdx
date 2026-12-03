@@ -27,7 +27,11 @@ A live order is allowed only when all four hold:
 3. the live authority has not expired and has not been revoked;
 4. the account's active connection is Alpaca live.
 
-Robinhood live stays refused. A live strategy must also pass `live_access::check_strategy`. Agents and the research worker can never unlock live, change live limits or widen authority.
+Robinhood live stays refused. A live strategy must also pass `live_access::check_strategy`, and a live Market entry needs a person-approved calibration for its pair (10 closed paper trades before approval by default; checked in T1 and again at send). Agents and the research worker can never unlock live, change live limits or widen authority.
+
+- **Exits only when the flag is off.** Without the operator flag, a live account that still has exposure runs in `LiveMode::ExitsOnly` (`crates/domain/src/live.rs`): stops, targets, time stops, cancels and flatten of that exposure still route; entries, unlock and GO LIVE are refused. So the flag is not a full kill switch: the hard stop is stopping the live worker, which leaves the position on its resting stop.
+- **Autonomous live (O-1).** The per-bar market scan may start live Market runs by itself, but only when every condition above holds, the operator setting is `DESK_MARKET_SCAN=paper+live`, the mandate's authority is Automatic execution, and both the strategy version and its calibration were approved by a person. With the Review authority it only proposes. No gate is removed for autonomy.
+- **Live universe (D2).** The daily discovery shortlist may add a symbol to a live connection's universe without a re-lock only when that symbol has a person-approved calibration and the live limits are unchanged (`storage::discovery::sync_discovery_universe`). Any other live universe change, and saving a live discovery policy, re-locks.
 
 **Where it is enforced.**
 
@@ -44,7 +48,7 @@ Robinhood live stays refused. A live strategy must also pass `live_access::check
 
 <Callout type="warn" title="Never exercised against the real service">
 
-Alpaca live, including live Target 2, has never been exercised against the real Alpaca service. Wherever results are reported, say so. `event-continuation@6` (Market, with the Target 2 final-target exit) is the intended live version, but there is no fixed allowlist: live eligibility is decided by `check_strategy` in `crates/storage/src/live_access.rs`: a version qualifies only if its manifest lists the `market` run source and it is either `approved` with a named reviewer or approved by a tenant user (`APPROVE`) at its current content digest. `@6` ships `draft`/`unreviewed`, so it can trade live only after that approval. The fixture version `@5` has no `market` run source, so it is never live. Do not widen live further without an explicit decision. See [Live trading](/docs/live-trading).
+Alpaca live, including live Target 2, has never been exercised against the real Alpaca service, and neither have the Alpaca screener, snapshot and asset endpoints that discovery reads. Wherever results are reported, say so. `event-continuation@6` (Market, with the Target 2 final-target exit) is the intended live version, but there is no fixed allowlist: live eligibility is decided by `check_strategy` in `crates/storage/src/live_access.rs`: a version qualifies only if its manifest lists the `market` run source and it is either `approved` with a named reviewer or approved by a tenant user (`APPROVE`) at its current content digest. `@6` ships `draft`/`unreviewed`, so it can trade live only after that approval. The fixture version `@5` has no `market` run source, so it is never live. Do not widen live further without an explicit decision. See [Live trading](/docs/live-trading).
 
 </Callout>
 

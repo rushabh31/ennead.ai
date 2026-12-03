@@ -10,12 +10,13 @@ The repository is a Cargo workspace plus a Python service and two Node apps. The
 <Files>
   <Folder name="crates" defaultOpen>
     <File name="domain/   IDs, Decimal money, enums, canonical digest, Clock trait (no IO)" />
-    <File name="market/   bars, snapshots, staleness, universe, news" />
+    <File name="market/   bars, snapshots, staleness, universe, news, discovery filter and ranking" />
     <File name="features/ technical and statistical features" />
     <File name="strategy/ strategy manifests and scoring" />
     <File name="risk/     gates, sizing, negotiation, policy" />
     <File name="execution/ order plans, exits, protection, flatten" />
     <File name="sim/      deterministic simulated exchange" />
+    <File name="calibration/ replays a Market strategy over past sessions to calibrate a pair" />
     <File name="ledger/   journal, allocation, receipt projection, invariants" />
     <File name="brokers/  BrokerAdapter, Simulator, Alpaca, Robinhood MCP" />
     <File name="storage/  SQL, RLS-scoped transactions, trace append, T1-T4" />
@@ -27,11 +28,11 @@ The repository is a Cargo workspace plus a Python service and two Node apps. The
   </Folder>
   <Folder name="apps" defaultOpen>
     <File name="desk-web/  React 19 + TypeScript + Vite, the Ennead UI" />
-    <File name="deskctl/   CLI: serve, worker, migrate, replay, receipt, backup, restore" />
-    <File name="docs/      this documentation site (Fumadocs)" />
+    <File name="deskctl/   CLI: serve, worker, migrate, replay, receipt, calibrate, market, live, backup, restore" />
+    <File name="docs/      this documentation site (Fumadocs, static export)" />
   </Folder>
   <Folder name="db">
-    <File name="migrations/  sqlx migrations 0001 to 0024 (no 0012)" />
+    <File name="migrations/  sqlx migrations 0001 to 0035 (no 0012, no 0027)" />
     <File name="reference/   core.sql reference data" />
   </Folder>
   <Folder name="contracts">
@@ -67,16 +68,23 @@ The repository is a Cargo workspace plus a Python service and two Node apps. The
     <File name="superpowers/   design spec, implementation plan, ownership map" />
   </Folder>
   <Folder name="scripts">
-    <File name="dev-db.sh, dev-seed.sh, gen-contract-types.sh, release-lock.sh" />
+    <File name="dev-db.sh, dev-seed.sh, dev-up.sh, gen-contract-types.sh, release-lock.sh, check-release-features.sh" />
+  </Folder>
+  <Folder name=".github">
+    <File name="workflows/  ci.yml, release.yml, docs-pages.yml" />
+    <File name="dependabot.yml, CODEOWNERS, issue and pull request templates" />
+  </Folder>
+  <Folder name=".githooks">
+    <File name="pre-commit  (enable with git config core.hooksPath .githooks)" />
   </Folder>
 </Files>
 
-Top-level files: `Cargo.toml` and `Cargo.lock` (workspace), `rust-toolchain.toml`, `Makefile`, `Dockerfile.desk`, `Dockerfile.research`, `CLAUDE.md` (project rules), `PRODUCT.md` and `DESIGN.md` (product and design context).
+Top-level files: `Cargo.toml` and `Cargo.lock` (workspace), `rust-toolchain.toml`, `Makefile`, `Dockerfile.desk`, `Dockerfile.research`, `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `CLAUDE.md` (project rules), `PRODUCT.md` and `DESIGN.md` (product and design context). `main` is the only long-lived branch.
 
 ## Crates and their dependencies
 
 ```text
-domain  <──  market, features, strategy, risk, execution, sim, ledger   (pure: time and data in, decisions out)
+domain  <──  market, features, strategy, risk, execution, sim, ledger, calibration   (pure: time and data in, decisions out)
    ▲
    ├── brokers   (the only code that talks to a venue)
    └── storage   (the only code that touches SQL; pure crates are used inside its transactions)
@@ -92,7 +100,7 @@ apps/deskctl                                 ──>  talks to Compose and the A
 | Path | Role | Docs |
 |---|---|---|
 | `services/desk-api/src` | `config.rs`, `routes/`, `platform/`, `research/`, `trading/`, `economics/`, `sse.rs`, `ratelimit.rs`. Public `/v1`, service-token `/internal/v1`, SSE hub | [desk-api](/docs/architecture/desk-api) |
-| `services/account-worker/src` | `lease.rs`, `driver.rs`, `dispatch.rs`, `booking.rs`, `supervisor.rs`, `reconcile.rs`, `settle.rs`, `ingest.rs`, `gateway.rs` | [account-worker](/docs/architecture/account-worker) |
+| `services/account-worker/src` | `lease.rs`, `driver.rs`, `dispatch.rs`, `booking.rs`, `supervisor.rs`, `reconcile.rs`, `settle.rs`, `ingest.rs`, `feed.rs`, `gateway.rs`, `guards.rs`, `discovery.rs` (daily scan), `market_scan.rs` (per-bar scan), `calibrate.rs`, `calibration_monitor.rs` | [account-worker](/docs/architecture/account-worker) |
 | `services/research-worker/src/research_worker` | `cli.py`, `config.py`, `graph/`, `autonomy/`, `gateway/` (`fixture.py`, `providers.py`, `registry.py`, `usage.py`), `checkpoint.py`, `api_client.py` | [research-worker](/docs/architecture/research-worker) |
 
 ## Web app
@@ -103,7 +111,7 @@ apps/deskctl                                 ──>  talks to Compose and the A
 
 - `fixtures/` holds deterministic sessions. Fixture facts use simulated time: bar *i* is `2026-11-20T15:00:00Z` plus *i* minutes. The golden copy of the earnings session is `contracts/test-vectors/earnings-session.json`.
 - `strategies/` holds manifests loaded as reference data by `deskctl migrate --load-reference`. See [Strategies](/docs/trading/strategies).
-- `db/migrations` runs 0001 to 0024 (there is no 0012). New changes go in the next number; see [New migration](/docs/development/new-migration).
+- `db/migrations` runs 0001 to 0035 (there is no 0012 or 0027); `0035_real_desk.sql` adds the workspace kind and the discovery tables. New changes go in the next number; see [New migration](/docs/development/new-migration).
 
 ## Ownership
 

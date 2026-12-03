@@ -5,7 +5,7 @@ description: Copy each block in order, from top to bottom. At the end the crew s
 
 Paper trading uses Alpaca's paper account: real market prices, fake money. Nothing here can send a real-money order.
 
-This setup creates a **real workspace**: no recorded demo sessions, no synthetic symbols, only what Alpaca and the desk itself record. Nothing here promises a trade or a profit. The Alpaca screener, snapshot and asset endpoints the crew uses to find candidates have never been exercised against the real service; if one fails, the scan says so and carries on with its base list.
+This setup creates a **real workspace**: no recorded demo sessions, no synthetic symbols, only what Alpaca and the desk itself record. Nothing here promises a trade or a profit. The Alpaca screener, snapshot and asset endpoints the crew uses to find candidates have never been exercised against the real service. If the screener fails, the scan records it and carries on with the base list and your pins; if the asset list or the snapshots fail, the scan fails and is retried five minutes later.
 
 Run every block from the root of the repository, in one terminal, in order. Blocks 5 and 6 share shell variables, so keep the same terminal open from block 5 onwards.
 
@@ -98,7 +98,7 @@ You do not type a symbol list. Once per trading day, before the open, the crew:
 
 1. **Scans**: a fixed list of large, liquid US stocks and ETFs, Alpaca's most-active stocks, and your pins.
 2. **Filters**: price, previous-day dollar volume, spread and tradability (deterministic Rust, no model).
-3. **Calibrates**: replays each Market strategy on each survivor's past sessions. At most five symbols needing a first download are added per day, so a full list takes a few days.
+3. **Calibrates**: replays each Market strategy on each survivor's past sessions. By default at most five symbols needing a first download are added per day, so a full list takes a few days.
 4. **Ranks** the pairs that showed an edge after costs, and **watches** them bar by bar.
 
 The seeded mandate "Crew shortlist" follows that list in **review** authority: when a watched pair qualifies, the crew proposes (at most one proposal per mandate, symbol and day) and you approve or skip it on the Desk. Nothing is sent without your approval. Switch the mandate to "Automatic execution" yourself if you want paper orders without approval.
@@ -111,7 +111,7 @@ To see a scan without waiting (`--dry-run` writes nothing; the command never sta
 docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -T account-worker deskctl market discover --dry-run
 ```
 
-**"No trade today"** is the normal answer. The Desk then reads something like "Scanned 60, calibrated 12, none showed an edge". The desk never lowers its bar to find a trade. Days or weeks without one are possible.
+**"No trade today"** is the normal answer. The Desk then reads something like "No trade today: none of 12 showed an edge". The desk never lowers its bar to find a trade. Days or weeks without one are possible.
 
 ## 9. Check that everything is healthy
 

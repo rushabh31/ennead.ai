@@ -94,6 +94,8 @@ Exit orders on a Market run are deduplicated per wall-clock minute, so a refused
 
 On a live account whose authority has expired but is not yet re-locked, `withdraw_if_expired` queues the cancel of working entries without waiting for an API read. Stops, exits and flatten still run.
 
+With `DESK_LIVE_TRADING` off, a live worker that still has live exposure runs in `LiveMode::ExitsOnly` (`crates/domain/src/live.rs`): stops, targets, time stops, cancels and flatten of that exposure still route, entries never do. Stopping the live worker is the hard stop; the position then relies on its resting stop at the broker.
+
 ## Review and invalidations
 
 - **Review.** Once entry fills have stopped and `review_after_entry_bars` bars have passed, `release_watch` lets the research worker's `run.watch` job proceed so the Monitor can write its position review.

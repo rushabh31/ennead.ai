@@ -47,6 +47,7 @@ All runtime configuration is environment variables and files. Secrets are never 
 | `DESK_ALPACA_CHECK` | unset | `worker` makes the API delegate Alpaca key checks to the worker (set by `compose.paper-broker.yaml`) |
 | `DESK_ALPACA_KEY_ID_FILE`, `DESK_ALPACA_SECRET_FILE` | unset | Alpaca paper key files the API may verify. Both must be set; files lying at a default path are never sent anywhere |
 | `DESK_ALPACA_LIVE_KEY_ID_FILE`, `DESK_ALPACA_LIVE_SECRET_FILE` | unset | Alpaca live key files, read once at GO LIVE. Both must be set |
+| `DESK_CALIBRATION_PAPER_TRADES` | `10` | Closed paper trades a calibration needs before a person can approve it for live. It can be raised; a value below 10 or unreadable means 10 |
 
 To see the current UI without a backend, run `VITE_MOCK=1 pnpm dev` in `apps/desk-web`. A fresh desk opens in *Review every proposal*; switch the mandate to *Automatic execution* to see the autonomous Desk panel. Before starting the API, check that no earlier `deskctl serve` still holds the port (`lsof -nP -iTCP:8080 -sTCP:LISTEN`): a stale API answers in place of the new one and rejects the new research worker's service token.
 
@@ -87,6 +88,18 @@ The Alpaca hosts are fixed in code: no variable can point the worker at another 
 
 An invalid configuration is logged and ingest stays off; the order path is unaffected, and Market entries are then held for stale data. See [Market data](/docs/trading/market-data).
 
+### Discovery and the market scan (account worker)
+
+Both are off unless set to an exact value; anything else (unset, empty, a typo) is off.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DESK_DISCOVERY` | off | `on` runs the daily discovery scan of each connection this worker ingests: base list, Alpaca most-actives, owner pins, a deterministic filter, calibration and ranking. Needs market data ingest (an Alpaca data client) |
+| `DESK_DISCOVERY_AT` | `09:00` | Scan time as `HH:MM`, New York time. Unreadable values fall back to 09:00. A worker that starts later in the session scans at once |
+| `DESK_MARKET_SCAN` | off | `paper` scans paper mandates bar by bar; `paper+live` also scans live mandates, and only when `DESK_LIVE_TRADING=enabled` on this worker. The scan starts runs for Automatic execution mandates and at most one proposal per mandate, symbol and day for Review mandates that follow the shortlist. It never bypasses a gate |
+
+`compose.paper-broker.yaml` sets `DESK_DISCOVERY=on` and `DESK_MARKET_SCAN=paper`; `compose.live.yaml` sets `DESK_DISCOVERY=on` and `DESK_MARKET_SCAN=paper+live` (from `DESK_MARKET_SCAN_LIVE`) on the live worker. See [Alpaca paper trading](/docs/getting-started/paper-trading).
+
 ## Research worker (`research-worker`, `services/research-worker`)
 
 | Variable | Default | Meaning |
@@ -114,7 +127,7 @@ The CLI requires `--provider fixture|profile|live` and accepts `--once` to proce
 
 ## Compose-level variables (`deploy/.env`)
 
-`deskctl init` writes `DESK_IMAGE` (default `desk:local`), `RESEARCH_IMAGE` (default `desk-research:local`), `PG_IMAGE` and `OLLAMA_IMAGE` (both from `release.lock`). `deploy/env.example` documents the optional ones: `DESK_LIVE_TRADING`, `DESK_ALPACA_LIVE_SYMBOL_MAP`, `DESK_MARKET_DATA`, `DESK_MARKET_DATA_LIVE` (default `live`, used by `compose.live.yaml` only), `DESK_MARKET_POLL_SECS`, `DESK_MARKET_FEED`, `ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE`, `ALPACA_DATA_PAPER_KEY_ID_FILE`, `ALPACA_DATA_PAPER_SECRET_FILE`, `ALPACA_DATA_LIVE_KEY_ID_FILE` and `ALPACA_DATA_LIVE_SECRET_FILE` (file paths relative to `deploy/`). `compose.model-egress.yaml` adds `MODEL_OPENAI_KEY_FILE`, `MODEL_ANTHROPIC_KEY_FILE`, `MODEL_GOOGLE_KEY_FILE`, `MODEL_OPENROUTER_KEY_FILE`, `MODEL_GROQ_KEY_FILE`, `MODEL_CUSTOM_KEY_FILE` and `MODEL_PRICE_TABLE_FILE`, and sets `DESK_ALLOW_MODEL_EGRESS=1` for the research service only. Never put a key or secret value in `deploy/.env`; name a file under `deploy/secrets`.
+`deskctl init` writes `DESK_IMAGE` (default `desk:local`), `RESEARCH_IMAGE` (default `desk-research:local`), `PG_IMAGE` and `OLLAMA_IMAGE` (both from `release.lock`). `deploy/env.example` documents the optional ones: `DESK_WORKSPACE` (`demo` in `compose.yaml`, `real` in the paper and live overlays; passed to `deskctl migrate --workspace`, and an existing database keeps its kind), `DESK_DISCOVERY`, `DESK_MARKET_SCAN`, `DESK_MARKET_SCAN_LIVE` (default `paper+live`, used by `compose.live.yaml` only), `DESK_LIVE_TRADING`, `DESK_ALPACA_LIVE_SYMBOL_MAP`, `DESK_MARKET_DATA`, `DESK_MARKET_DATA_LIVE` (default `live`, used by `compose.live.yaml` only), `DESK_MARKET_POLL_SECS`, `DESK_MARKET_FEED`, `ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE`, `ALPACA_DATA_PAPER_KEY_ID_FILE`, `ALPACA_DATA_PAPER_SECRET_FILE`, `ALPACA_DATA_LIVE_KEY_ID_FILE` and `ALPACA_DATA_LIVE_SECRET_FILE` (file paths relative to `deploy/`). `compose.model-egress.yaml` adds `MODEL_OPENAI_KEY_FILE`, `MODEL_ANTHROPIC_KEY_FILE`, `MODEL_GOOGLE_KEY_FILE`, `MODEL_OPENROUTER_KEY_FILE`, `MODEL_GROQ_KEY_FILE`, `MODEL_CUSTOM_KEY_FILE` and `MODEL_PRICE_TABLE_FILE`, and sets `DESK_ALLOW_MODEL_EGRESS=1` for the research service only. Never put a key or secret value in `deploy/.env`; name a file under `deploy/secrets`.
 
 ## Host development values
 

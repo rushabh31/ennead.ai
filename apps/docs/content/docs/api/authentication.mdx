@@ -83,29 +83,29 @@ A route that needs a scope calls `Principal::require(scope)`. A missing scope is
 
 | Scope | Gates |
 |---|---|
-| `mandate:write` | Create and patch mandates |
+| `mandate:write` | Create and patch mandates, set whether a mandate follows discovery |
 | `mandate:activate` | Activate a mandate, reset loss-limit latches |
 | `research:run` | Start a run, control a run's clock, requote a Market run |
-| `research:read` | Read runs, snapshots, decisions, orders, strategy versions, evaluations, guards, breaks |
+| `research:read` | Read runs, snapshots, decisions, orders, strategy versions, evaluations, calibrations, team questions, desk status, guards, breaks |
 | `trace:read` | Run event stream, run evidence |
-| `trade:approve` | Approve, decline and requote a decision, plan options, activate a connection |
-| `risk:pause` | Pause or resume an account, pause a mandate, edit guards |
+| `trade:approve` | Approve, decline and requote a decision, plan options, answer a team question, activate a connection |
+| `risk:pause` | Pause or resume an account, pause a mandate, edit guards, revoke a calibration |
 | `risk:cancel` | Cancel an order, cancel all working orders |
 | `risk:flatten` | Flatten preview and execution |
 | `performance:read` | Account summary, equity history, receipts, performance, attention |
 | `models:write` / `models:test` | Providers, profile drafts, publish, routing; probes and profile tests |
 | `strategy:evaluate` | Start a strategy evaluation |
-| `connection:read` / `connection:write` | Broker connections, market universe and feed, `GET /v1/live-access` |
+| `connection:read` / `connection:write` | Broker connections, market universe and feed, discovery policy, `GET /v1/live-access` |
 | `workspace:write` | Update workspace preferences |
 | `admin:operate` | Health report, reconcile, break disposition, egress |
 | `dev:clock` | Developer-only `advance` on a run clock. Not part of the owner scope set. |
-| `live:unlock` | Every live-access step, strategy-version approval for live |
+| `live:unlock` | Every live-access step, strategy-version and calibration approval for live, a live connection's universe or discovery policy |
 
 The owner session created by seeding holds the 18 `seed::OWNER_SCOPES` (everything above except `dev:clock`). The per-route scopes are listed in [Public API (v1)](/docs/api/public-v1).
 
 ### Routes that are user-session only
 
-These never accept the service token and are never exposed on `/internal/v1`: everything under `/v1/live-access`, `POST /v1/strategy-versions/{strategyVersionId}/approve` and `/withdraw`, `GET /v1/strategy-approvals`, and `GET /v1/decisions/{decisionId}/plan-options`. The service token is `401` there, and a research principal cannot reach them. `POST /v1/live-access/unlock` additionally needs the operator flag `DESK_LIVE_TRADING=enabled` and the exact confirmation text `GO LIVE`; see [Live access steps](/docs/live-trading/live-access-steps).
+These never accept the service token and are never exposed on `/internal/v1`: everything under `/v1/live-access`, `POST /v1/strategy-versions/{strategyVersionId}/approve` and `/withdraw`, `GET /v1/strategy-approvals`, every `/v1/calibrations` route, and `GET /v1/decisions/{decisionId}/plan-options`. The service token is `401` there, and a research principal cannot reach them. `POST /v1/live-access/unlock` additionally needs the operator flag `DESK_LIVE_TRADING=enabled` and the exact confirmation text `GO LIVE`; see [Live access steps](/docs/live-trading/live-access-steps).
 
 ## The service token
 

@@ -11,7 +11,7 @@ The desk exposes one Rust process (`services/desk-api`, an Axum server) with two
 | Internal API | `/internal/v1` | `services/research-worker` only | `Authorization: Bearer <service token>` plus `X-Desk-Tenant` | `contracts/openapi/internal.v1.yaml` |
 | Run event stream | `GET /v1/runs/{runId}/events` | `apps/desk-web` | Same as the public API | `contracts/asyncapi/events.v1.yaml` |
 
-The public contract describes 94 operations and the internal one 22. Both live in the same process and the same router (`services/desk-api/src/routes/mod.rs` merges one router per area), but they are separate trust zones: the service token can read snapshots, call the Rust scorer and sizer, append role trace events, reserve and settle model spend and submit a typed proposal. It cannot approve, dispatch an order, touch cash, read broker credentials or change anything about live access.
+The public contract describes 104 operations and the internal one 25. Both live in the same process and the same router (`services/desk-api/src/routes/mod.rs` merges one router per area), but they are separate trust zones: the service token can read snapshots, call the Rust scorer and sizer, append role trace events, reserve and settle model spend, submit a typed proposal, ask a person a question or request an exit on a paper run, and propose symbols for paper discovery. It cannot approve, dispatch an order, touch cash, read broker credentials or change anything about live access.
 
 ## Conventions that hold on every `/v1` operation
 
@@ -30,7 +30,7 @@ These come from the header of `contracts/openapi/desk-api.v1.yaml` and are enfor
 
 <Callout type="warn" title="Live trading is gated, off by default and untested against the real service">
 
-Every live mutation returns `403 LIVE_DISABLED` unless all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. Robinhood live is refused. `/internal/v1` has no live-access route, so agents and the research worker can never unlock live, change live limits or widen authority. Alpaca live, and live Target 2, have never been exercised against the real service.
+Every live mutation returns `403 LIVE_DISABLED` unless all of these hold: the operator flag `DESK_LIVE_TRADING=enabled` is set on the API and the worker, the user completed the five live-access steps and typed GO LIVE, the live authority is unexpired and unrevoked, and the account's active connection is Alpaca live. Live entries also need a person-approved strategy version and calibration. Robinhood live is refused. `/internal/v1` has no live-access route, so agents and the research worker can never unlock live, change live limits or widen authority. Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service.
 
 </Callout>
 

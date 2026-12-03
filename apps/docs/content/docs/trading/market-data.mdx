@@ -40,7 +40,10 @@ deskctl market universe set AAPL MSFT --max-quote-age-ms 15000
 deskctl market universe show
 deskctl market status                 # per-feed poll status
 deskctl market poll-once --gateway alpaca-paper
+deskctl market discover --dry-run     # one discovery scan, nothing stored
 ```
+
+Each row has an `origin`: `owner` for symbols the owner saved, `discovery` for rows the daily [candidate discovery](/docs/trading/candidate-discovery) scan writes (migration `0035`). `PUT` disables only owner rows that are not listed; a listed symbol that was a discovery row becomes the owner's, so the worker can no longer delete it. The response's `pinned` lists the owner rows; 422 when the list plus the discovery rows still held by an open position or order would exceed 100.
 
 API: `GET` and `PUT /v1/connections/{connectionId}/market-universe` (body `symbols`, optional `max_quote_age_ms` 1000 to 60000, optional `feed` of `iex` or `sip`; 422 outside the range) and `GET /v1/connections/{connectionId}/market-feed`. The feed endpoint is diagnostic only: entries compute freshness themselves.
 

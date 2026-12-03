@@ -7,15 +7,16 @@ The Agent Trading Desk (UI name: **Ennead**) is a multi-agent research desk that
 
 <Callout type="warn" title="Safety posture">
 
-The desk is paper-only by default. A model's text never advances a trade: agents propose, deterministic Rust decides, sizes and executes. Live routing to Alpaca exists in code but is off and gated: it needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, all five live-access steps completed with GO LIVE typed, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. Robinhood live is refused. **Alpaca live (and live Target 2) has never been exercised against the real service.** See [Live trading](/docs/live-trading).
+The desk is paper-only by default. A model's text never advances a trade: agents propose, deterministic Rust decides, sizes and executes. Live routing to Alpaca exists in code but is off and gated: it needs the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, all five live-access steps completed with GO LIVE typed, an unexpired and unrevoked live authority, and an active connection that is Alpaca live. For the crew to start a live run by itself, the live authority must also be set to Automatic execution and a person must have approved both the strategy version and its calibration (which needs at least 10 closed paper trades). Robinhood live is refused. **Alpaca live (and live Target 2) has never been exercised against the real service.** See [Live trading](/docs/live-trading).
 
 </Callout>
 
 ## What it does
 
+- **Find.** On a real workspace the crew picks its own symbols: a daily discovery scan per connection filters a base list, Alpaca's most-active stocks and the owner's pins in pure Rust, calibrates the survivors across the Market strategies and ranks the pairs that show an edge. A per-bar market scan then watches those pairs. The owner does not type a symbol list.
 - **Research.** Nine roles, from the <Agent name="coordinator">Coordinator</Agent> to the <Agent name="reviewer">Reviewer</Agent>, gather evidence, rank strategies, challenge the idea and write a proposal. They run in `services/research-worker` and hold no broker token and no cash access. Every effect goes through the service-token API at `/internal/v1`.
 - **Decide.** A proposal becomes a decision only after pure Rust crates (`crates/market`, `crates/features`, `crates/strategy`, `crates/risk`) score it, size it and run the mandate gates. The accept transaction (T1) reserves cash and creates the order intent.
-- **Execute.** `services/account-worker` holds the writer lease, dispatches the intent through a `BrokerAdapter` (Simulator by default, Alpaca paper optional), books every fill exactly once, and supervises the open position.
+- **Execute.** `services/account-worker` holds the writer lease, dispatches the intent through a `BrokerAdapter` (Simulator by default, Alpaca paper optional, Alpaca live only behind the gates above), books every fill exactly once, and supervises the open position.
 - **Account.** Fills become balanced journal postings. A receipt projects cost, model usage and outcome, and the trace records every step.
 - **Show.** `apps/desk-web` renders the run, proposal, approval, position and receipt. Money is always a string on the wire and in the UI, never a float.
 
@@ -30,7 +31,7 @@ The desk is paper-only by default. A model's text never advances a trade: agents
                                              account-worker (writer lease + epoch)
                                                     │  T2 dispatch via BrokerAdapter
                                                     ▼
-                                             Simulator / Alpaca paper
+                                             Simulator / Alpaca paper / Alpaca live (gated)
                                                     │  executions
                                                     ▼
                                              T3 book fill ─> journal (balanced per currency)
@@ -38,6 +39,10 @@ The desk is paper-only by default. A model's text never advances a trade: agents
                                                     ▼
                                              T4 settle receipt ─> trace + Ennead UI (SSE)
 ```
+
+## Demo and real workspaces
+
+A database holds one workspace kind and keeps it. A **demo** workspace (the default for `deskctl migrate --workspace demo`, the base Compose stack, tests and replay) replays recorded fixture sessions on the Simulator. A **real** workspace (`--workspace real`, set by the Alpaca paper and live Compose overlays) starts empty, holds no fixture evidence, marks or run, and refuses fixture runs. See [Run it locally](/docs/getting-started/run-locally).
 
 ## Where to start
 
@@ -58,3 +63,5 @@ The desk is paper-only by default. A model's text never advances a trade: agents
 ## Source of truth
 
 The authoritative spec is `docs/requirements/specification.md`. Contracts under `contracts/` (OpenAPI, AsyncAPI, JSON Schemas, test vectors, reference DDL) are what the code conforms to. Where code and prose disagree, these pages follow the code and the contracts.
+
+The project is MIT licensed (`LICENSE`). `CONTRIBUTING.md` and `SECURITY.md` sit at the repository root, and GitHub Actions (`.github/workflows/ci.yml`) runs every test suite on each pull request and push to `main`; one "CI ok" check gates merges.

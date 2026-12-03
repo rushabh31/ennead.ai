@@ -83,6 +83,8 @@ A result marked final but carrying no cost stays `pending`, because unknown bill
 
 `reconcile_attempt` later settles a pending attempt: a failed one must have zero cost; negative costs are refused.
 
+A pending attempt does not stay pending for ever. The research worker's reconciler (`services/research-worker/src/research_worker/reconcile.py`) runs every 60 seconds by default (`DESK_USAGE_RECONCILE_SECS`, 10 to 3600). When the billing cannot be learned (the provider has no cost lookup, there is no request id, or the lookup found nothing for 15 minutes), it settles the attempt with `cost_basis: "upper_bound"`; the API (`usage::cap_pending`) then books it as final at the reserved `max_cost`, taken from the reservation, never from the request. Attempts left `in_flight` for more than 15 minutes are listed and settled the same way, never as unbilled. Unknown billing is never charged as zero, and never above what was reserved. A later real figure may replace the upper bound once (`cost_basis` becomes `upper_bound_corrected`; a second correction is 409). The column was added in migration `0030_usage_attempt_basis_latency.sql`.
+
 Each settlement calls `close_out`, which releases the reserved amount for attempts that stopped being outstanding, books the cost into `desk.usage_budget.settled_usd`, moves the reservation state (`held`, `pending_reconciliation`, `settled`, `released`) and, for a finished run, calls `settle_receipt`, so a late charge produces a new receipt revision.
 
 ## Budgets
