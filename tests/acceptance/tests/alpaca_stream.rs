@@ -7,6 +7,7 @@ mod support;
 use account_worker::WorkerConfig;
 use brokers::testkit::alpaca::{update, MockAlpaca};
 use domain::enums::GatewayKind;
+use domain::error::ErrorCode;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -240,23 +241,34 @@ async fn the_trade_update_stream_books_fills_external_trades_and_venue_cancels(o
     assert_eq!(w.count("SELECT count(*) FROM desk.execution").await, 1);
     // End flat: a user flatten of the 16 protected shares, filled at the venue.
     let api = storage::testkit::role_pool(&w.owner, "desk_api").await;
-    let plan = storage::orders::preview_flatten(&api, w.tenant(), w.account(), None)
-        .await
-        .unwrap();
-    storage::orders::execute_flatten_gated(
-        &api,
-        &storage::decisions::PrincipalCtx {
-            tenant: w.tenant(),
-            user: Some(w.seed.ids.user),
-        },
-        w.account(),
-        &plan.plan_digest,
-        "end of the proof",
-        "stream-flatten-0001",
-        (false, chrono::Utc::now()),
-    )
-    .await
-    .unwrap();
+    // The worker may still be replacing the protective stop after the cancel, so the plan can move
+    // between preview and execute; the API then answers Conflict ("Preview the flatten again"), and
+    // a person would re-preview. Each attempt uses its own idempotency key.
+    for attempt in 1.. {
+        let plan = storage::orders::preview_flatten(&api, w.tenant(), w.account(), None)
+            .await
+            .unwrap();
+        let res = storage::orders::execute_flatten_gated(
+            &api,
+            &storage::decisions::PrincipalCtx {
+                tenant: w.tenant(),
+                user: Some(w.seed.ids.user),
+            },
+            w.account(),
+            &plan.plan_digest,
+            "end of the proof",
+            &format!("stream-flatten-{attempt:04}"),
+            (false, chrono::Utc::now()),
+        )
+        .await;
+        match res {
+            Ok(_) => break,
+            Err(storage::StorageError::Api(e)) if e.code == ErrorCode::Conflict && attempt < 20 => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("flatten attempt {attempt}: {e:?}"),
+        }
+    }
     eventually(
         &w,
         "flatten sent",

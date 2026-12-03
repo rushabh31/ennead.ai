@@ -76,7 +76,7 @@ jobs:
               "CREATE ROLE $role LOGIN PASSWORD 'dev' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE"
           done
           createdb desk_dev
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p brokers --features testkit --locked
 
   python:
