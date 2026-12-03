@@ -378,10 +378,14 @@ def test_missing_exit_policy_is_terms_invalid(desk, api):
 
 @pytest.mark.parametrize(
     ("server", "reason"),
-    [("POLICY_REJECTED", "POLICY_REJECTED"), ("TERMS_MISMATCH", "TERMS_INVALID")],
+    [
+        ((422, "POLICY_REJECTED"), "POLICY_REJECTED"),
+        # the server's real shape for a terms mismatch (storage/src/decisions.rs terms_mismatch)
+        ((422, "VALIDATION", "TERMS_MISMATCH: the proposal differs (quantity)."), "TERMS_INVALID"),
+    ],
 )
 def test_refused_proposal_uses_the_new_abstain_codes(desk, api, server, reason):
-    desk.errors["proposal"] = (422, server)
+    desk.errors["proposal"] = server
     start(desk, api)
     assert [a["reason_code"] for a in desk.abstentions] == [reason]
 

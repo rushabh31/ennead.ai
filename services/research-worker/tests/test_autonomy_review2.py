@@ -36,9 +36,9 @@ def test_a_duplicate_reply_cannot_approve_the_next_gate():
     """B1: the answer to the agent's own question must not carry over to the objection gate."""
     script = {
         "coordinator": [
-            tc("delegate", role="challenger", task="Attack this trade."),
             tc("screen_and_score"),
             tc("size_preview", instrument_id=KITE, strategy_version=EC),
+            tc("delegate", role="challenger", task="Attack this trade."),
             tc(
                 "ask_human",
                 question="Shall I keep researching?",

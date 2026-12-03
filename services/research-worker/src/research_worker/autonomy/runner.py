@@ -24,13 +24,18 @@ from langgraph.types import Command
 from research_worker.api_client import ApiError, InternalApi
 from research_worker.autonomy.backend import ApiBackend, DeskBackend
 from research_worker.autonomy.team import Limits, compiled_team, review, start, watch
-from research_worker.autonomy.turns import TurnModel
+from research_worker.autonomy.turns import ScriptedTurns, TurnModel
 from research_worker.gateway.registry import Gateway
 from research_worker.models import RunContext
 
 log = logging.getLogger(__name__)
 
-# team terminal reason -> internal.v1 abstainRun reason_code
+# a real model's turns take seconds each; the scripted desk keeps the team default
+LIVE_DEADLINE_S = 600.0
+
+# team terminal reason -> internal.v1 abstainRun reason_code. The server has no step or turn
+# limit code (desk-api internal_trading.rs ReasonCode), so those stay DEADLINE; the message
+# keeps the team's own reason.
 ABSTAIN_CODE = {
     "STEP_LIMIT": "DEADLINE",
     "TURN_LIMIT": "DEADLINE",
@@ -43,6 +48,7 @@ ABSTAIN_CODE = {
     "DECLINED_BY_USER": "NO_ELIGIBLE_SCORE",
     "DONE": "NO_ELIGIBLE_SCORE",  # the desk head finished without proposing
     "PROVIDER_OUTAGE": "PROVIDER_OUTAGE",
+    "SCHEMA_FAILURE": "SCHEMA_FAILURE",
     "POLICY_REJECTED": "POLICY_REJECTED",
     "TERMS_INVALID": "TERMS_INVALID",
 }
@@ -64,12 +70,15 @@ def thread_id(ctx: RunContext) -> str:
     return f"{ctx.run_id}:team"
 
 
-def limits_for(ctx: RunContext) -> Limits:
+def limits_for(ctx: RunContext, live: bool = False) -> Limits:
     """Spend is capped by the mandate's per-run model cap, never above the team default."""
     default = Limits()
     cap = Decimal(ctx.mandate.per_run_model_cap)
     # fail closed: a zero (or negative) cap means no model spend at all
-    return Limits(budget=min(cap, default.budget) if cap > 0 else Decimal(0))
+    return Limits(
+        budget=min(cap, default.budget) if cap > 0 else Decimal(0),
+        deadline_s=LIVE_DEADLINE_S if live else default.deadline_s,
+    )
 
 
 def unattended(ctx: RunContext) -> bool:
@@ -87,7 +96,9 @@ def goal_for(ctx: RunContext) -> str:
         f"Research run {ctx.display_id} in the {ctx.environment} account. "
         f"Snapshot {ctx.snapshot.snapshot_id} is frozen; use only what your tools return. "
         f"Mandate authority: {ctx.mandate.authority}. Score the candidates, size the best one, have the "
-        "challenger attack it, then propose one Trade Plan within the sized limits or abstain. "
+        "challenger attack it, then propose one Trade Plan or abstain. You pick the pair and "
+        "argue it (thesis, invalidation, cited releases, reason); the desk fills the size, prices "
+        "and exits from Rust's sizing and the strategy's exit policy. "
         "Until the server can re-size, only the top-ranked pair with its exact sized terms and "
         "the strategy's exit policy can be submitted." + alone
     )
@@ -121,6 +132,7 @@ def run_team(
     run already traded, so a terminal like DONE is normal. `reviewing`: the same for the outcome
     reviewer's wake (`team.review`); it returns the review text the reviewer wrote as `ticket`."""
     wake = watching or reviewing
+    limits = limits_for(ctx, live=not isinstance(model, ScriptedTurns))
     graph = compiled_team(
         model,
         backend or ApiBackend(api, gateway, ctx),
@@ -150,11 +162,11 @@ def run_team(
     else:
         now = clock() if clock else None
         if reviewing:
-            out = graph.invoke(review("Position closed.", limits_for(ctx), now=now), cfg)
+            out = graph.invoke(review("Position closed.", limits, now=now), cfg)
         elif watching:
-            out = graph.invoke(watch("Position opened.", limits_for(ctx), now=now), cfg)
+            out = graph.invoke(watch("Position opened.", limits, now=now), cfg)
         else:
-            out = graph.invoke(start(goal_for(ctx), limits_for(ctx), now=now), cfg)
+            out = graph.invoke(start(goal_for(ctx), limits, now=now), cfg)
 
     commentary = list(out.get("commentary") or [])
     question = waiting(graph, cfg)

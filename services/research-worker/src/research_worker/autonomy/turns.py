@@ -22,6 +22,7 @@ from research_worker.gateway.base import (
     Tariff,
     refusal_billed,
 )
+from research_worker.gateway.providers import parse_wait, provider_error_detail
 from research_worker.gateway.usage import MILLION, cost
 
 EGRESS_ENV = "DESK_ALLOW_MODEL_EGRESS"
@@ -88,6 +89,12 @@ class SpendRefused(ProviderError):
 
     def __init__(self, message: str):
         super().__init__("spend_refused", message, billed=False)
+
+
+class ProviderOverloaded(ProviderTimeout):
+    """A 5xx: the provider failed this call but may serve the next one, so the team may retry."""
+
+    retryable = True
 
 
 class AnthropicTurns:
@@ -172,16 +179,21 @@ class AnthropicTurns:
             raise ProviderError("unreachable", str(e), billed=False) from e  # never reached it
         except httpx.TransportError as e:
             raise ProviderTimeout(f"transport failure: {e}") from e  # may have been billed
+        detail, _ = provider_error_detail(r, auth=r.status_code in (401, 403))
+        if r.status_code == 429:  # turned away before it ran; the provider says when to come back
+            wait = parse_wait(r.headers.get("retry-after"))
+            raise ProviderError("http_429", detail, retryable=True, retry_after=wait, billed=False)
         if 400 <= r.status_code < 500:
             # A 400 can come after generation, so its billing is unknown; 401/403/404/413/429
             # turn the request away before it runs (`refusal_billed`, as the gateway does).
+            # Anthropic has no reply-validation 400 (Groq's `reply_invalid`): it does not check
+            # tool input against the schema, our own validator does.
             raise ProviderError(
-                f"http_{r.status_code}",
-                "the provider refused the request",
-                billed=refusal_billed(r.status_code),
+                f"http_{r.status_code}", detail, billed=refusal_billed(r.status_code)
             )
         if r.status_code >= 500:
-            raise ProviderTimeout(f"provider error {r.status_code}")
+            # 529 overloaded turns the request away before it runs; another 5xx may come after
+            raise ProviderOverloaded(detail, billed=False if r.status_code == 529 else None)
         try:
             data = r.json()
             return from_anthropic(data, self.tariff)

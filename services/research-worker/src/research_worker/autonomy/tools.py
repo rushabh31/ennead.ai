@@ -147,6 +147,7 @@ class Call:
     state: dict[str, Any]
     backend: DeskBackend
     answer: str | None = None
+    unattended: bool = False  # no person answers: a refused question took the safe default
 
     def envelope(self) -> Envelope:
         return Envelope.model_validate(self.state.get("envelope") or {})
@@ -226,7 +227,7 @@ def screen_and_score(c: Call) -> ToolResult:
     ]
     return ToolResult(
         content={"ranking_id": ranking.ranking_id, "pairs": pairs, "top": env.top},
-        updates={"envelope": env.model_dump(mode="json")},
+        updates={"envelope": env.model_dump(mode="json"), **UNCHALLENGED},
     )
 
 
@@ -246,7 +247,14 @@ def size_preview(c: Call) -> ToolResult:
     except PlanRefused as e:
         exits = {"unavailable": str(e)}
     content = {**sizing_facts(s), "exit_policy": exits}
-    return ToolResult(content=content, updates={"envelope": env.model_dump(mode="json")})
+    return ToolResult(
+        content=content, updates={"envelope": env.model_dump(mode="json"), **UNCHALLENGED}
+    )
+
+
+# a new ranking or size is a new trade: the challenger must review it again, and an objection
+# to the old one is cleared with it (never on its own)
+UNCHALLENGED: dict[str, Any] = {"challenged": False, "objection": None}
 
 
 def exit_terms(policy: ExitPolicy, qty: int) -> dict[str, Any] | None:
@@ -373,18 +381,39 @@ def abstain(c: Call) -> ToolResult:
 # --- entry ------------------------------------------------------------------------------
 
 
+# Trade Plan fields the code fills from Rust's sizing and the strategy's exit policy. A model
+# never types them; if it sends them anyway they are dropped unread.
+CODE_TERMS = ("entry_limit", "quantity", "stop", "targets", "trailing_exit", "time_stop_bar")
+AGENT_PLAN_FIELDS = ("thesis", "invalidation", "evidence_refs", "reason")
+PROPOSE_SCHEMA = obj({**PAIR, **{k: PLAN_SCHEMA["properties"][k] for k in AGENT_PLAN_FIELDS}})
+ADMITTED = frozenset(["pending_approval", "approved", "auto_authorized"])  # Rust DecisionStatus
+REFUSED_RUN = frozenset(["Abstained", "Declined"])
+
+
 def propose_plan(c: Call) -> ToolResult:
-    try:
-        plan = TradePlan.model_validate({**c.args, "version": 1})
-    except ValidationError as e:
-        return fail(f"The plan is malformed: {e.errors()[0]['msg']}")
     if not c.state.get("challenged"):
         return fail(
-            "The challenger must review the trade before a plan is proposed: delegate to the "
-            "challenger first."
+            "The challenger must review the trade before a plan is proposed (a new score or size "
+            "voids an earlier review): delegate to the challenger first."
         )
     env = c.envelope()
     env.set_clock(c.backend.current_bar())
+    not_ready = env.not_ready(c.args["instrument_id"], c.args["strategy_version"])
+    if not_ready:
+        return fail(not_ready)
+    s = SizingResult.model_validate(
+        env.sized[f"{c.args['instrument_id']}|{c.args['strategy_version']}"]
+    )
+    exits = exit_terms(c.backend.exit_policy(), s.quantity)
+    if exits is None:
+        return fail(
+            "The sized quantity cannot carry the strategy's exits, so no plan fits: abstain."
+        )
+    terms = {"quantity": s.quantity, "entry_limit": s.limit_price, "stop": s.stop_trigger, **exits}
+    try:  # run_tool already dropped any typed terms; these are Rust's
+        plan = TradePlan.model_validate({**c.args, **terms, "version": 1})
+    except ValidationError as e:
+        return fail(f"The plan is malformed: {e.errors()[0]['msg']}")
     problems = env.check_entry(plan)
     if problems:
         return fail(" ".join(problems))
@@ -427,6 +456,17 @@ def propose_plan(c: Call) -> ToolResult:
         if c.answer is None:
             return ToolResult(content={}, human=g)
         if g.resolve(c.answer) != g.affirmative:
+            if c.unattended:
+                return ToolResult(
+                    content={"proposed": False},
+                    terminal=(
+                        "HARD_OBJECTION",
+                        (
+                            f"Nobody was asked (unattended run); the safe default {g.default} "
+                            f"applied to: {g.question}"
+                        ),
+                    ),
+                )
             return ToolResult(
                 content={"proposed": False},
                 terminal=("DECLINED_BY_USER", f"You declined: {g.question}"),
@@ -441,15 +481,34 @@ def propose_plan(c: Call) -> ToolResult:
         if e.status != 422:
             raise
         # the terms are Rust's, so the agent cannot repair a refusal: end with the desk's code
-        code = {"POLICY_REJECTED": "POLICY_REJECTED", "TERMS_MISMATCH": "TERMS_INVALID"}.get(
-            e.code, "STALE_SNAPSHOT"
+        return ToolResult(
+            content={"proposed": False}, terminal=(submit_refusal(e), f"{e.code}: {e.message}")
         )
-        return ToolResult(content={"proposed": False}, terminal=(code, e.message))
+    status, run_status = decision.get("status"), decision.get("run_status")
+    # 201 does not mean admitted: T1 may refuse an automatic entry and abstain the run. A
+    # missing status (a backend that reports none) is taken as admitted.
+    if (status is not None and status not in ADMITTED) or run_status in REFUSED_RUN:
+        why = decision.get("gate_message") or f"decision {status}, run {run_status}"
+        return ToolResult(
+            content={"proposed": False, **decision},
+            terminal=("POLICY_REJECTED", f"The desk refused the plan at admission: {why}"),
+        )
     return ToolResult(
         content={"proposed": True, **decision},
         updates={"plan": plan.model_dump(mode="json")},
         terminal=("PROPOSED", plan.thesis),
     )
+
+
+def submit_refusal(e: ApiError) -> str:
+    """A 422 on submit as a reason the runner records. Only real staleness is STALE_SNAPSHOT."""
+    if e.code in ("EXPIRED", "REQUOTE_REQUIRED"):
+        return "STALE_SNAPSHOT"
+    if e.code == "BUDGET_EXHAUSTED":
+        return e.code
+    if e.code in ("POLICY_REJECTED", "PAUSED", "LIVE_DISABLED"):  # Rust's admission gates
+        return "POLICY_REJECTED"
+    return "TERMS_INVALID"  # VALIDATION (incl. TERMS_MISMATCH) and anything else: the message says which
 
 
 # --- in the trade -----------------------------------------------------------------------
@@ -622,8 +681,11 @@ TOOLS: dict[str, Tool] = {
         ),
         Tool(
             "propose_plan",
-            "Propose a Trade Plan. It must fit the scored and sized limits.",
-            PLAN_SCHEMA,
+            "Propose a Trade Plan for an eligible pair you sized with size_preview. Give the pair, "
+            "thesis, invalidation, the issuer-release refs you cite and your reason. The code fills "
+            "quantity, entry limit, stop, targets, trailing exit and time stop with the sized terms "
+            "and the strategy's exit policy; only the top-ranked pair can be submitted today.",
+            PROPOSE_SCHEMA,
             frozenset([DESK_HEAD]),
             propose_plan,
         ),
@@ -673,8 +735,10 @@ TOOLS: dict[str, Tool] = {
 }
 
 
-def specs_for(role: str) -> list[dict[str, Any]]:
-    return [t.spec() for t in TOOLS.values() if role in t.roles]
+def specs_for(role: str, unattended: bool = False) -> list[dict[str, Any]]:
+    """Unattended, nobody answers: ask_human would only burn turns on its own default."""
+    skip = {"ask_human"} if unattended else set()
+    return [t.spec() for t in TOOLS.values() if role in t.roles and t.name not in skip]
 
 
 def run_tool(name: str, call: Call) -> ToolResult:
@@ -683,6 +747,8 @@ def run_tool(name: str, call: Call) -> ToolResult:
         return fail(f"There is no tool called {name}.")
     if call.role not in tool.roles:
         return fail(f"The {call.role} is not allowed to use {name}.")
+    if name == "propose_plan":  # numbers the code fills are dropped, never validated or read
+        call.args = {k: v for k, v in call.args.items() if k not in CODE_TERMS}
     errors = sorted(
         Draft202012Validator(tool.schema).iter_errors(call.args), key=lambda e: list(e.path)
     )

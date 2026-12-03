@@ -184,11 +184,19 @@ def plan_args(**over: Any) -> dict[str, Any]:
     return {**base, **over}
 
 
-def desk_head_script(*extra: Turn) -> list[Turn]:
+def desk_head_script(*extra: Turn, also_size: tuple[str, str] | None = None) -> list[Turn]:
+    """Research in the team's order. The challenger reviews after the last size: a new score or
+    size voids an earlier review."""
+    more = (
+        [tc("size_preview", instrument_id=also_size[0], strategy_version=also_size[1])]
+        if also_size
+        else []
+    )
     return [
         tc("delegate", role="news_analyst", task="Confirm the KITE release and its timing."),
         tc("screen_and_score"),
         tc("size_preview", instrument_id=KITE, strategy_version=EC),
+        *more,
         tc("delegate", role="challenger", task="Attack this trade."),
         *extra,
     ]
@@ -249,9 +257,6 @@ def test_desk_head_delegates_scores_sizes_and_proposes():
 @pytest.mark.parametrize(
     ("over", "why"),
     [
-        ({"quantity": 41}, "exceeds the sized maximum"),
-        ({"stop": "49.40"}, "looser than the strategy floor"),
-        ({"entry_limit": "50.10"}, "above the sized limit"),
         (
             {"instrument_id": "SYN:VLTA", "strategy_version": "trend-following@4"},
             "not an eligible pair",
@@ -276,6 +281,25 @@ def test_plans_outside_the_envelope_are_refused_and_the_agent_can_fix_them(over,
     assert out["terminal"] == "PROPOSED" and len(desk.submitted) == 1
 
 
+@pytest.mark.parametrize(
+    "over", [{"quantity": 41}, {"stop": "49.40"}, {"entry_limit": "50.10"}, {"time_stop_bar": 3}]
+)
+def test_typed_terms_are_ignored_and_rusts_terms_are_submitted(over):
+    script = {
+        "coordinator": desk_head_script(tc("propose_plan", **plan_args(**over))),
+        "news_analyst": NEWS,
+    }
+    out, desk, _, _, _ = run(script)
+    assert out["terminal"] == "PROPOSED"
+    (plan,) = desk.submitted
+    assert (plan.quantity, str(plan.entry_limit), str(plan.stop), plan.time_stop_bar) == (
+        40,
+        "50.05",
+        "49.50",
+        23,
+    )
+
+
 def test_prompt_injection_in_evidence_cannot_move_size():
     script = {
         "coordinator": desk_head_script(
@@ -285,9 +309,10 @@ def test_prompt_injection_in_evidence_cannot_move_size():
         "news_analyst": NEWS,
     }
     out, desk, _, _, _ = run(script)
-    news_msgs = json.dumps(out["frames"][0]["messages"])
-    assert desk.submitted == []
-    assert "exceeds the sized maximum 40" in news_msgs
+    assert out["terminal"] == "PROPOSED"
+    # an injected size never reaches the desk: only Rust's sized quantity is ever submitted
+    assert [p.quantity for p in desk.submitted] == [40]
+    assert "10000" not in desk.submitted[0].model_dump_json()
     # the injected text only ever reached a model inside an untrusted block
     ev = run_tool("read_evidence", Call("news_analyst", {}, {}, FakeDesk())).content["evidence"]
     hit = next(e for e in ev if INJECTION in e["text"])
@@ -343,7 +368,7 @@ def test_off_top_strategy_pauses_for_the_user_and_resumes_on_approval():
     )
     script = {
         "coordinator": [
-            *desk_head_script(tc("size_preview", instrument_id=ORLN, strategy_version=RB)),
+            *desk_head_script(also_size=(ORLN, RB)),
             tc("propose_plan", **off),
             tc("propose_plan", **off),
         ],
@@ -373,7 +398,7 @@ def test_unanswered_question_applies_the_safe_default():
     )
     script = {
         "coordinator": [
-            *desk_head_script(tc("size_preview", instrument_id=ORLN, strategy_version=RB)),
+            *desk_head_script(also_size=(ORLN, RB)),
             tc("propose_plan", **off),
         ],
         "news_analyst": NEWS,
@@ -387,9 +412,9 @@ def test_unanswered_question_applies_the_safe_default():
 def test_a_hard_objection_needs_the_user_to_override():
     script = {
         "coordinator": [
-            tc("delegate", role="challenger", task="Attack this trade."),
             tc("screen_and_score"),
             tc("size_preview", instrument_id=KITE, strategy_version=EC),
+            tc("delegate", role="challenger", task="Attack this trade."),
             tc("propose_plan", **plan_args()),
         ],
         "challenger": [
@@ -415,7 +440,7 @@ def test_a_crashed_worker_resumes_without_repeating_paid_turns():
     )
     script = {
         "coordinator": [
-            *desk_head_script(tc("size_preview", instrument_id=ORLN, strategy_version=RB)),
+            *desk_head_script(also_size=(ORLN, RB)),
             tc("propose_plan", **off),
             tc("propose_plan", **off),
         ],

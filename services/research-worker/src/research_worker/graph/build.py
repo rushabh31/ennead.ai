@@ -626,10 +626,13 @@ class Nodes:
             except ApiError as e:
                 if e.status != 422:
                     raise
-                code = {
-                    "POLICY_REJECTED": "POLICY_REJECTED",
-                    "TERMS_MISMATCH": "TERMS_INVALID",
-                }.get(e.code, "STALE_SNAPSHOT")
+                # the server sends a terms mismatch as VALIDATION, "TERMS_MISMATCH: ..."
+                mismatch = e.code == "VALIDATION" and e.message.startswith("TERMS_MISMATCH")
+                code = (
+                    "TERMS_INVALID"
+                    if mismatch
+                    else {"POLICY_REJECTED": "POLICY_REJECTED"}.get(e.code, "STALE_SNAPSHOT")
+                )
                 raise Abstain(code, e.message) from e
         except Abstain as e:
             return {

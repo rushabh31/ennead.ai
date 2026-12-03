@@ -62,7 +62,7 @@ research)
   cd "$root/services/research-worker"
   extra=()
   if [ "$mode" = profile ]; then
-    extra=(DESK_PRICE_TABLE="$here/prices.json" DESK_ALLOW_MODEL_EGRESS=1 DESK_MODEL_KEY_GROQ="$(cat "$sec/model_groq")")
+    extra=(DESK_AUTONOMOUS_TEAM=enabled DESK_PRICE_TABLE="$here/prices.json" DESK_ALLOW_MODEL_EGRESS=1 DESK_MODEL_KEY_GROQ="$(cat "$sec/model_groq")")
     [ -f "$sec/model_anthropic" ] && extra+=(DESK_MODEL_KEY_ANTHROPIC="$(cat "$sec/model_anthropic")")
   fi
   nohup env -u DESK_LIVE_TRADING DESK_FIXTURES_DIR="$root/fixtures" DESK_STRATEGIES_DIR="$root/strategies" \

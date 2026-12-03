@@ -22,6 +22,7 @@ import httpx
 from research_worker.autonomy.turns import (
     EGRESS_ENV,
     EgressDisabled,
+    ProviderOverloaded,
     SpendRefused,
     ToolCall,
     Turn,
@@ -130,7 +131,7 @@ class OpenAITurns:
             raise ProviderError("unreachable", str(e), billed=False) from e  # never reached it
         except httpx.TransportError as e:
             raise ProviderTimeout(f"transport failure: {e}") from e  # may have been billed
-        detail, err = provider_error_detail(r)
+        detail, err = provider_error_detail(r, auth=r.status_code in (401, 403))
         if r.status_code == 400 and err.get("code") in ("json_validate_failed", "tool_use_failed"):
             # the model's own malformed reply: the team shows it to the agent for one repair turn
             wrote = _clean(err.get("failed_generation") or "")  # one line, at most 300 chars
@@ -153,7 +154,8 @@ class OpenAITurns:
                 billed=refusal_billed(r.status_code),
             )
         if r.status_code >= 500:
-            raise ProviderTimeout(f"provider error {r.status_code}")
+            # no OpenAI-compatible 5xx says the request never ran (unlike Anthropic's 529)
+            raise ProviderOverloaded(detail, billed=None)
         try:
             data = json.loads(r.content, parse_float=Decimal)
             turn = from_openai(data, self.tariff, prefix=f"{role}-{step}")

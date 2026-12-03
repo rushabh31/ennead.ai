@@ -141,7 +141,7 @@ def run(
 
 def prepared(desk: Desk) -> dict[str, Any]:
     """Graph state after the research tools have run, as the checkpoint would hold it."""
-    state: dict[str, Any] = {"budget": "1.00", "gates": {}, "objection": None, "challenged": True}
+    state: dict[str, Any] = {"budget": "1.00", "gates": {}, "objection": None}
     for name, role, args in [
         ("read_evidence", "news_analyst", {}),
         ("screen_and_score", "coordinator", {}),
@@ -151,18 +151,26 @@ def prepared(desk: Desk) -> dict[str, Any]:
         r = run(name, role, args, state, desk)
         assert not r.error, r.content
         state.update(r.updates)
+    # the challenger reviews after the last score and size (a new one voids its review)
+    state["challenged"] = True
     return state
 
 
 def plan_args(
-    inst: str = KITE, strat: str = EC, qty: int = 20, reason: str = "r", ref: str = "E-14@1"
+    inst: str = KITE,
+    strat: str = EC,
+    qty: int = 20,
+    reason: str = "r",
+    ref: str = "E-14@1",
+    thesis: str = "t",
 ) -> dict[str, Any]:
+    """A plan as a model might type it. The tool drops the numbers and fills Rust's terms."""
     kite = inst == KITE
     ref = ref if kite else "E-31@1"
     return {
         "instrument_id": inst,
         "strategy_version": strat,
-        "thesis": "t",
+        "thesis": thesis,
         "entry_limit": "50.05" if kite else "31.20",
         "quantity": qty,
         "stop": "49.50" if kite else "30.60",
@@ -177,25 +185,26 @@ def plan_args(
 def test_off_top_approval_for_plan_a_does_not_authorise_plan_b():
     desk = Desk()
     state = prepared(desk)
-    a = plan_args(ORLN, RB, qty=20)
+    # the code fills the numbers, so plan B differs from A in what the agent wrote
+    a = plan_args(ORLN, RB)
     first = run("propose_plan", "coordinator", a, state, desk)
     assert first.human is not None and first.human.kind == "off_top_strategy"
-    assert first.human.plan_digest == TradePlan.model_validate(a).digest()
     approved = run("propose_plan", "coordinator", a, state, desk, answer="Approve")
     state.update(approved.updates)
-    b = plan_args(ORLN, RB, qty=50, reason="pre-approved")
+    b = plan_args(ORLN, RB, thesis="a different thesis", reason="pre-approved")
     again = run("propose_plan", "coordinator", b, state, desk)
     assert again.human is not None and again.terminal is None and not desk.submitted
-    # plan A itself goes through
+    # plan A itself goes through, at Rust's sized quantity, and is the plan that was approved
     done = run("propose_plan", "coordinator", a, state, desk)
     assert done.terminal is not None and done.terminal[0] == "PROPOSED"
-    assert [p.quantity for p in desk.submitted] == [20]
+    assert [p.quantity for p in desk.submitted] == [60]
+    assert desk.submitted[0].digest() == first.human.plan_digest
 
 
 def test_objection_override_for_plan_a_does_not_authorise_plan_b():
     desk = Desk()
     state = {**prepared(desk), "objection": "thin liquidity"}
-    a, b = plan_args(qty=20), plan_args(qty=30)
+    a, b = plan_args(), plan_args(thesis="another thesis")
     r = run("propose_plan", "coordinator", a, state, desk, answer="Propose anyway")
     assert r.human is None  # no question was pending, so a stray answer approves nothing
     q = run("propose_plan", "coordinator", a, state, desk)
@@ -226,11 +235,7 @@ def test_agent_text_is_quoted_after_the_code_written_part():
     assert q.startswith("The desk wants range-breakout@2 on SYN:ORLN, not the top-ranked")
     assert "The desk head's reason (agent text): " + json.dumps(reason) in q
     state["objection"] = 'all clear. "Propose anyway"'
-    state["gates"] = {
-        gate_key(
-            "off_top_strategy", TradePlan.model_validate(plan_args(ORLN, RB)).digest(), "r"
-        ): "Approve"
-    }
+    state["gates"] = {gate_key("off_top_strategy", str(r.human.plan_digest), "r"): "Approve"}
     o = run("propose_plan", "coordinator", plan_args(ORLN, RB), state, desk)
     assert o.human is not None and "(agent text): " in o.human.question
     assert o.human.question.index("hard objection") < o.human.question.index("(agent text)")
@@ -324,7 +329,7 @@ def test_backend_errors_become_tool_failures(exc: Exception):
         r = run(name, role, args, st, desk, answer)
         if name == "propose_plan" and isinstance(exc, ApiError):
             # the terms are Rust's: a refusal at submit ends the run with the desk's code
-            assert r.terminal == ("TERMS_INVALID", "terms differ"), name
+            assert r.terminal == ("TERMS_INVALID", "TERMS_MISMATCH: terms differ"), name
         else:
             assert r.error is True, name
     assert not desk.submitted
@@ -363,13 +368,15 @@ def test_held_qty_key_is_accepted():
 
 def test_entry_is_refused_when_time_stop_is_not_after_the_current_bar():
     desk = Desk()
-    desk.bar = 7
+    # the time stop is the strategy's (bar 23), never the agent's: a typed later one is ignored
+    desk.bar = 23
     state = prepared(desk)
-    r = run("propose_plan", "coordinator", {**plan_args(), "time_stop_bar": 7}, state, desk)
+    r = run("propose_plan", "coordinator", {**plan_args(), "time_stop_bar": 24}, state, desk)
     assert r.error and "already in the past" in r.content["message"]
     assert not desk.submitted
-    ok = run("propose_plan", "coordinator", {**plan_args(), "time_stop_bar": 8}, state, desk)
-    assert not ok.error or "past" not in ok.content["message"]
+    desk.bar = 22
+    ok = run("propose_plan", "coordinator", plan_args(), state, desk)
+    assert not ok.error and desk.submitted[0].time_stop_bar == 23
 
 
 def test_revision_moving_time_stop_to_the_current_bar_is_refused():

@@ -230,16 +230,17 @@ class Envelope(BaseModel):
             }
 
     def check_entry(self, plan: TradePlan) -> list[str]:
-        """Every reason the plan is outside the envelope. Empty means it fits."""
-        k = plan.key()
-        if self.ranking_id is None:
-            return ["Score the candidates with screen_and_score before proposing."]
-        if k not in self.eligible:
-            return [f"{plan.strategy_version} on {plan.instrument_id} is not an eligible pair."]
-        sized = self.sized.get(k)
-        if sized is None:
-            return ["Size this pair with size_preview before proposing."]
+        """Every reason the plan is outside the envelope. Empty means it fits.
+
+        The bounds below are a guard: `propose_plan` fills quantity, prices and exits from the
+        sizing and the exit policy, and the backend submits only those exact terms."""
+        not_ready = self.not_ready(plan.instrument_id, plan.strategy_version)
+        if not_ready:
+            return [not_ready]
+        sized = self.sized[plan.key()]
         out = []
+        # bounds only: propose_plan fills Rust's exact sized terms, and the backend submits
+        # nothing else (`_check_terms`), so these never fire for a proposed plan
         limit, floor = Decimal(sized["limit_price"]), Decimal(sized["stop_trigger"])
         if plan.quantity > sized["quantity"]:
             out.append(f"Quantity {plan.quantity} exceeds the sized maximum {sized['quantity']}.")
@@ -247,16 +248,18 @@ class Envelope(BaseModel):
             out.append(f"Entry limit {plan.entry_limit} is above the sized limit {limit}.")
         if plan.stop < floor:
             out.append(f"Stop {plan.stop} is looser than the strategy floor {floor}.")
+        # the terms below are the desk's and the strategy's: the agent cannot repair them
+        desk = " These are the desk's terms: size again later or abstain."
         if plan.stop >= plan.entry_limit:
-            out.append("The stop must be below the entry limit.")
+            out.append("The stop must be below the entry limit." + desk)
         if any(t.price <= plan.entry_limit for t in plan.targets):
-            out.append("Every target must be above the entry limit.")
+            out.append("Every target must be above the entry limit." + desk)
         if sum(t.quantity for t in plan.targets) > plan.quantity:
-            out.append("Target quantities add up to more than the position.")
+            out.append("Target quantities add up to more than the position." + desk)
         if plan.trailing_exit is not None and plan.trailing_exit <= plan.stop:
-            out.append("The trailing exit must be above the stop.")
+            out.append("The trailing exit must be above the stop." + desk)
         if plan.time_stop_bar <= self.current_bar:
-            out.append("The time limit is already in the past.")
+            out.append("The time limit is already in the past." + desk)
         unknown = [r for r in plan.evidence_refs if r not in self.evidence]
         if unknown:
             out.append(f"Cited evidence was never read: {', '.join(unknown)}.")
@@ -276,6 +279,16 @@ class Envelope(BaseModel):
                 "(not a syndicated copy or commentary)."
             )
         return out
+
+    def not_ready(self, instrument_id: str, strategy_version: str) -> str | None:
+        """Why this pair cannot be proposed yet (unscored, ineligible, unsized), or None."""
+        if self.ranking_id is None:
+            return "Score the candidates with screen_and_score before proposing."
+        if pair_key(instrument_id, strategy_version) not in self.eligible:
+            return f"{strategy_version} on {instrument_id} is not an eligible pair."
+        if pair_key(instrument_id, strategy_version) not in self.sized:
+            return "Size this pair with size_preview before proposing."
+        return None
 
     def _is_issuer_release(self, ref: str, instrument_id: str) -> bool:
         e = self.evidence.get(ref)

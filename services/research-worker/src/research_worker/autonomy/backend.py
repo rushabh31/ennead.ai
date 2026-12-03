@@ -124,6 +124,10 @@ class ApiBackend:
             "decision_id": str(outcome.decision_id),
             "authority": outcome.authority,
             "expires_at": outcome.expires_at.isoformat(),
+            # a 201 can still be a refusal (T1 abstained the run): the tool reads these
+            "status": outcome.status,
+            "run_status": outcome.run_status,
+            "gate_message": outcome.gate_message,
         }
 
     @staticmethod

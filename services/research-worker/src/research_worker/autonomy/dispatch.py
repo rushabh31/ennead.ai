@@ -55,7 +55,6 @@ from research_worker.autonomy import live
 from research_worker.autonomy.backend import ApiBackend
 from research_worker.autonomy.runner import TeamOutcome, run_team, thread_id, waiting
 from research_worker.autonomy.team import compiled_team
-from research_worker.autonomy.tools import exit_terms
 from research_worker.autonomy.turns import (
     ScriptedTurns,
     ToolCall,
@@ -64,7 +63,7 @@ from research_worker.autonomy.turns import (
 )
 from research_worker.config import Settings
 from research_worker.gateway.registry import Gateway
-from research_worker.models import ExitPolicy, RunContext
+from research_worker.models import RunContext
 
 log = logging.getLogger(__name__)
 
@@ -108,22 +107,12 @@ def tool_result(messages: list[dict], name: str) -> dict[str, Any] | None:
     return None
 
 
-def plan_args(
-    inst: str, strat: str, sized: dict[str, Any], policy: ExitPolicy, refs: list[str]
-) -> dict[str, Any] | None:
-    """The sized terms and the strategy's exit policy, as a Trade Plan. None if they cannot fit."""
-    qty = int(sized["max_quantity"])
-    exits = exit_terms(policy, qty)
-    if exits is None:
-        return None
+def plan_args(inst: str, strat: str, refs: list[str]) -> dict[str, Any]:
+    """The desk head's part of a Trade Plan; the tool fills the sized terms and exits."""
     return {
         "instrument_id": inst,
         "strategy_version": strat,
         "thesis": "Top-ranked pair with a confirmed issuer release; sized by the mandate.",
-        "entry_limit": sized["limit_price"],
-        "quantity": qty,
-        "stop": sized["stop_floor"],
-        **exits,
         "invalidation": ["The issuer corrects or retracts the release"],
         "evidence_refs": refs,
         "reason": "Top-ranked pair at the sized terms.",
@@ -175,10 +164,9 @@ def fixture_script(backend: ApiBackend) -> dict[str, list[Any]]:
         refs = [r.strip() for r in found.group(1).split(",") if r.strip()] if found else []
         if pair is None or sized is None or not refs:
             return nothing(step, "No confirmed issuer release or no sized terms for the top pair.")
-        args = plan_args(pair[0], pair[1], sized, backend.exit_policy(), refs)
-        if args is None:
+        if "unavailable" in (sized.get("exit_policy") or {}):
             return nothing(step, "The sized quantity cannot carry the strategy's exits.")
-        return call("coordinator", step, "propose_plan", **args)
+        return call("coordinator", step, "propose_plan", **plan_args(pair[0], pair[1], refs))
 
     def propose_again(messages: list[dict]) -> Turn:
         """After a person approved a gate (an override) the same plan is proposed once more."""

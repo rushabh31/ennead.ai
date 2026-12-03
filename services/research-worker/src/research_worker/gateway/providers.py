@@ -97,11 +97,21 @@ def _clean(text: object) -> str:
     return " ".join(str(text).split())[:MAX_ERROR_TEXT]
 
 
+NAMED_SCHEMAS = frozenset({"properties", "patternProperties", "$defs", "definitions"})
+
+
 def without(schema: Any, keys: tuple[str, ...]) -> Any:
     """The schema without `keys`, for a provider that rejects them. Our own validation of the
     reply (RoleOutput, the team's tool validator) still enforces them."""
     if isinstance(schema, dict):
-        return {k: without(v, keys) for k, v in schema.items() if k not in keys}
+        return {
+            # a map of names to schemas: its keys are names (a property may be called `maximum`)
+            k: {n: without(s, keys) for n, s in v.items()}
+            if k in NAMED_SCHEMAS and isinstance(v, dict)
+            else without(v, keys)
+            for k, v in schema.items()
+            if k not in keys
+        }
     if isinstance(schema, list):
         return [without(v, keys) for v in schema]
     return schema

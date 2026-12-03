@@ -94,7 +94,7 @@ class FakeDesk:
         self.abstentions: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
         self.heartbeats: list[dict[str, Any]] = []
-        self.errors: dict[str, tuple[int, str]] = {}
+        self.errors: dict[str, tuple[int, str] | tuple[int, str, str]] = {}
         self.reserve_error: dict[str, tuple[int, str]] = {}
         self.attempt_error: dict[str, tuple[int, str]] = {}
         self.selected = True
@@ -203,12 +203,12 @@ class FakeDesk:
         return resp()
 
     @staticmethod
-    def error(status: int, code: str) -> httpx.Response:
+    def error(status: int, code: str, message: str | None = None) -> httpx.Response:
         return httpx.Response(
             status,
             json={
                 "code": code,
-                "message": code.lower(),
+                "message": code.lower() if message is None else message,
                 "correlation_id": str(uuid.uuid4()),
                 "retry_class": "none",
             },

@@ -348,7 +348,7 @@ def test_the_agent_sees_a_rejected_reply_and_tries_again_once() -> None:
 
 def test_a_second_rejected_reply_in_a_row_ends_the_run() -> None:
     out, requests = run_http_team(bad_reply)
-    assert len(requests) == 2 and out["terminal"] == "PROVIDER_OUTAGE"
+    assert len(requests) == 2 and out["terminal"] == "SCHEMA_FAILURE"
 
 
 def test_a_challenger_rejected_twice_is_an_objection_and_the_run_goes_on() -> None:

@@ -186,10 +186,11 @@ def plan_args(**over: Any) -> dict[str, Any]:
 
 
 def head_with_challenger(*extra: Turn) -> list[Turn]:
+    """Score and size, then the challenger: a new score or size voids an earlier review."""
     return [
-        tc("delegate", role="challenger", task="Attack this trade."),
         tc("screen_and_score"),
         tc("size_preview", instrument_id=KITE, strategy_version=EC),
+        tc("delegate", role="challenger", task="Attack this trade."),
         *extra,
     ]
 
@@ -576,6 +577,8 @@ def test_an_unattended_team_never_pauses_and_every_question_takes_its_safe_defau
         start("Find a trade.", Limits(), now=0.0), {"configurable": {"thread_id": "u"}}
     )
     assert "__interrupt__" not in out and desk.submitted == []
-    assert out["terminal"] == "DECLINED_BY_USER"
+    # nobody declined: the refusal is the challenger's hard objection, and it says so
+    assert out["terminal"] == "HARD_OBJECTION"
+    assert "Nobody was asked" in out["terminal_message"]
     q = out["questions"][0]
     assert q["kind"] == "override_objection" and q["answer"] == "Stand down" and q["unattended"]
