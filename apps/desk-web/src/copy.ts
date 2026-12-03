@@ -269,6 +269,7 @@ export const copy = {
     notInLiveSymbols: 'not in your live symbols',
     // row 11, 13: empty states
     oppsEmpty: 'The crew has not scanned yet. The first scan runs before the next open.',
+    watchNone: 'Nothing to watch: no candidate showed an edge after costs. Opportunities shows why each was skipped.',
     roomEmpty: 'No run yet. The crew starts one when a watched stock gives a signal.',
     // row 14: new run on a real workspace
     recordedUnavailable: 'This workspace trades real market data only. Recorded sessions are not available.',

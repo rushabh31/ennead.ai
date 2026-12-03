@@ -9,13 +9,17 @@ import { AGlyph, Empty, LinkTo, Notice, Row, agentColor } from '../../ui/primiti
 import { knownEvents, SHORT_ROLE, STATE_WORD } from './data';
 
 export function Watch() {
-  const { runs, candidates, errors } = useStore();
+  const { runs, candidates, errors, summary } = useStore();
   const ui = useUi();
   const { theme } = useTheme();
   const runId = selectRunId(runs, ui);
   const run = runs?.find((r) => r.run_id === runId);
   const { room } = useRun(runId, !!runId, 0);
   const evs = knownEvents(room);
+  // A real desk lists only the candidates the crew watches; skipped ones are explained on
+  // Opportunities (deviation watch-eligible-only). The demo keeps the reference's full list.
+  const real = summary?.workspace_kind === 'real';
+  const watched = candidates?.items.filter((c) => !real || c.state === 'Eligible') ?? [];
   const states: CrewState[] = Array.from({ length: 9 }, (_, i) => room?.crew?.find((c) => c.role === i)?.state ?? 'idle');
   return (
     <section className="card">
@@ -47,8 +51,10 @@ export function Watch() {
         </div>
         {candidates && !candidates.items.length ? (
           <Empty>{copy.deskStatus.oppsEmpty}</Empty>
+        ) : candidates && !watched.length ? (
+          <Empty>{copy.deskStatus.watchNone}</Empty>
         ) : candidates ? (
-          candidates.items.map((c) => (
+          watched.map((c) => (
             <Row
               key={c.sym}
               l={

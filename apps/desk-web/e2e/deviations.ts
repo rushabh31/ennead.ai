@@ -1129,6 +1129,17 @@ export const DEVIATIONS: readonly Deviation[] = [
     covered: 'apps/desk-web/src/__tests__/desk/status.test.tsx',
   },
   {
+    id: 'watch-eligible-only',
+    kind: 'behaviour',
+    routes: ['desk'],
+    book: 'both',
+    where: 'Desk "What the crew is watching" card, Next triggers, on a real workspace',
+    ref: 'Next triggers lists every candidate, skipped ones included.',
+    app: 'Only Eligible candidates are listed; with none, an Empty line says no candidate showed an edge and points to Opportunities.',
+    reason: 'A real scan ranks about a hundred symbols, most of them skipped by the filter: listing them all said the crew watched symbols it does not.',
+    covered: 'apps/desk-web/src/__tests__/desk/watch-eligible.test.tsx',
+  },
+  {
     id: 'status-banners-discovery',
     kind: 'behaviour',
     routes: 'all',
