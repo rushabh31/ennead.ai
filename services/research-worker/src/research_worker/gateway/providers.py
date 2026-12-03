@@ -97,6 +97,30 @@ def _clean(text: object) -> str:
     return " ".join(str(text).split())[:MAX_ERROR_TEXT]
 
 
+def without(schema: Any, keys: tuple[str, ...]) -> Any:
+    """The schema without `keys`, for a provider that rejects them. Our own validation of the
+    reply (RoleOutput, the team's tool validator) still enforces them."""
+    if isinstance(schema, dict):
+        return {k: without(v, keys) for k, v in schema.items() if k not in keys}
+    if isinstance(schema, list):
+        return [without(v, keys) for v in schema]
+    return schema
+
+
+# Anthropic structured outputs refuse these (HTTP 400), as its SDKs document; they strip them too
+ANTHROPIC_UNSUPPORTED = (
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+)
+
+
 def provider_error_detail(response: httpx.Response, *, auth: bool = False) -> tuple[str, dict]:
     """`HTTP 400 invalid_request_error/response_format: <message>` from the provider's error
     body: only its code, type, param and a truncated message. Never the request or any header.
@@ -426,7 +450,8 @@ class AnthropicAdapter(HttpAdapter):
         if effort := _effort(request):
             output["effort"] = effort
         if request.response_schema:
-            output["format"] = {"type": "json_schema", "schema": request.response_schema}
+            schema = without(request.response_schema, ANTHROPIC_UNSUPPORTED)
+            output["format"] = {"type": "json_schema", "schema": schema}
         if output:
             body["output_config"] = output
         return "/v1/messages", body

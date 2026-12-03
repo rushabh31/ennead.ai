@@ -33,6 +33,7 @@ from research_worker.gateway.base import (
     Tariff,
     refusal_billed,
 )
+from research_worker.gateway.providers import _clean, parse_wait, provider_error_detail, without
 from research_worker.gateway.usage import MILLION, cost
 
 # providers whose chat endpoint wants max_completion_tokens (as the gateway's Groq adapter)
@@ -91,7 +92,7 @@ class OpenAITurns:
                     "function": {
                         "name": t["name"],
                         "description": t["description"],
-                        "parameters": t["schema"],
+                        "parameters": loose(t["schema"]),
                     },
                 }
                 for t in tools
@@ -129,13 +130,26 @@ class OpenAITurns:
             raise ProviderError("unreachable", str(e), billed=False) from e  # never reached it
         except httpx.TransportError as e:
             raise ProviderTimeout(f"transport failure: {e}") from e  # may have been billed
+        detail, err = provider_error_detail(r)
+        if r.status_code == 400 and err.get("code") in ("json_validate_failed", "tool_use_failed"):
+            # the model's own malformed reply: the team shows it to the agent for one repair turn
+            wrote = _clean(err.get("failed_generation") or "")  # one line, at most 300 chars
+            raise ProviderError("reply_invalid", f"{detail}. You wrote: {wrote}", billed=None)
+        if r.status_code == 429:  # turned away before it ran; the provider says when to come back
+            h = r.headers
+            wait = parse_wait(
+                h.get("retry-after")
+                or h.get("x-ratelimit-reset-tokens")
+                or h.get("x-ratelimit-reset-requests")
+            )
+            raise ProviderError("http_429", detail, retryable=True, retry_after=wait, billed=False)
         if 400 <= r.status_code < 500:
             # A 400 can come AFTER generation (Groq `tool_use_failed` / `json_validate_failed`), so
             # its billing is unknown; 401/403/404/413/429 turn the request away before it runs
             # (`refusal_billed`, the same rule as the gateway's HTTP adapters).
             raise ProviderError(
                 f"http_{r.status_code}",
-                "the provider refused the request",
+                detail,  # the provider's code and message, never the request or a key
                 billed=refusal_billed(r.status_code),
             )
         if r.status_code >= 500:
@@ -149,6 +163,12 @@ class OpenAITurns:
             # billing is unknown: count the worst case against the local budget, never zero
             turn = replace(turn, cost=min(worst, cap))
         return turn
+
+
+def loose(schema: Any) -> Any:
+    """The schema without length limits, for the provider. Our validator keeps them; a provider
+    that enforces them (Groq) rejects the reply after generating it, which wastes the turn."""
+    return without(schema, ("maxLength", "minLength"))
 
 
 def to_openai(messages: list[dict]) -> list[dict]:

@@ -228,7 +228,7 @@ class Keys(Api):
 
         self.fetched += 1
         return ProviderCredential(
-            provider_type="anthropic", endpoint=self.endpoint, method="vault", key="k"
+            provider_type="anthropic", endpoint=self.endpoint, method="session", key="k"
         )
 
 

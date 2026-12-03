@@ -104,6 +104,13 @@ class FakeDesk:
             strongest_rejection=None,
         )
 
+    def exit_policy(self) -> Any:
+        from conftest import SESSION
+
+        from research_worker.models import ExitPolicy
+
+        return ExitPolicy.model_validate(SESSION["exit_policy"])
+
     def size(self, instrument_id: str, strategy_version: str) -> SizingResult:
         kite = instrument_id == KITE
         return SizingResult(
@@ -552,3 +559,23 @@ def test_malformed_interrupt_reply_applies_the_default(reply):
     out = graph.invoke(Command(resume=reply), cfg)
     assert out["terminal"] == "DECLINED_BY_USER" and desk.submitted == []
     assert out["questions"][0]["answer"] == "Decline" and out["questions"][0]["timed_out"]
+
+
+def test_an_unattended_team_never_pauses_and_every_question_takes_its_safe_default():
+    """Automatic execution (auto_paper): no person in the loop. The challenger's hard objection
+    still blocks the trade: the code's safe default ("Stand down") applies at once."""
+    script = {
+        "coordinator": head_with_challenger(tc("propose_plan", **plan_args())),
+        "challenger": [tc("read_evidence"), Turn(text="HARD objection: stale data")],
+    }
+    desk = FakeDesk()
+    graph = compiled_team(
+        ScriptedTurns(script), desk, InMemorySaver(), clock=lambda: 0.0, unattended=True
+    )
+    out = graph.invoke(
+        start("Find a trade.", Limits(), now=0.0), {"configurable": {"thread_id": "u"}}
+    )
+    assert "__interrupt__" not in out and desk.submitted == []
+    assert out["terminal"] == "DECLINED_BY_USER"
+    q = out["questions"][0]
+    assert q["kind"] == "override_objection" and q["answer"] == "Stand down" and q["unattended"]

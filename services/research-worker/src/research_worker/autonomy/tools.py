@@ -21,6 +21,7 @@ from research_worker.api_client import ApiError
 from research_worker.autonomy.backend import DeskBackend, PlanRefused
 from research_worker.autonomy.plan import PLAN_SCHEMA, Envelope, TradePlan, check_revision
 from research_worker.gateway.base import Abstain
+from research_worker.models import ExitPolicy, SizingResult
 
 DESK_HEAD = "coordinator"
 SPECIALISTS = [
@@ -238,18 +239,59 @@ def size_preview(c: Call) -> ToolResult:
     if s.quantity < 1:
         return fail(s.gate_message or "The mandate allows no position here.")
     env.record_sizing(c.args["instrument_id"], c.args["strategy_version"], s)
-    return ToolResult(
-        content={
-            "max_quantity": s.quantity,
-            "limit_price": str(s.limit_price),
-            "stop_floor": str(s.stop_trigger),
-            "planned_loss_at_stop": str(s.planned_loss_at_stop),
-            "stress_exit_price": str(s.stress_exit_price),
-            "stress_loss": str(s.stress_loss),
-            "binding_limit": s.binding,
-        },
-        updates={"envelope": env.model_dump(mode="json")},
-    )
+    try:  # a plan is accepted only with the strategy's own exits, so the desk head needs them
+        exits: dict[str, Any] = exit_terms(c.backend.exit_policy(), s.quantity) or {
+            "unavailable": "The sized quantity cannot carry the strategy's exits."
+        }
+    except PlanRefused as e:
+        exits = {"unavailable": str(e)}
+    content = {**sizing_facts(s), "exit_policy": exits}
+    return ToolResult(content=content, updates={"envelope": env.model_dump(mode="json")})
+
+
+def exit_terms(policy: ExitPolicy, qty: int) -> dict[str, Any] | None:
+    """The strategy's exit policy as Trade Plan fields for `qty` shares. None if they cannot fit."""
+    first = policy.scale_out
+    if first.quantity > qty:
+        return None
+    targets = [{"price": str(first.trigger_close_gte), "quantity": first.quantity}]
+    if policy.final_target is not None:
+        if qty - first.quantity < 1:
+            return None
+        targets.append(
+            {"price": str(policy.final_target.trigger_close_gte), "quantity": qty - first.quantity}
+        )
+    return {
+        "targets": targets,
+        "trailing_exit": str(policy.trailing_exit.trigger_close_lte),
+        "time_stop_bar": policy.time_stop_bar,
+    }
+
+
+UNITS = (
+    "limit_price, stop_floor and stress_exit_price are per-share prices; planned_loss_at_stop and "
+    "stress_loss are total dollars lost on max_quantity shares. planned_loss_at_stop includes "
+    "assumed slippage per share; stress_loss includes fees and model costs. So both are above "
+    "quantity x price gap by design."
+)
+
+
+def sizing_facts(s: SizingResult) -> dict[str, Any]:
+    return {
+        "max_quantity": s.quantity,
+        "limit_price": str(s.limit_price),
+        "stop_floor": str(s.stop_trigger),
+        "planned_loss_at_stop": str(s.planned_loss_at_stop),
+        "stress_exit_price": str(s.stress_exit_price),
+        "stress_loss": str(s.stress_loss),
+        "binding_limit": s.binding,
+        "units": UNITS,
+    }
+
+
+def cut(text: str, limit: int = 600) -> str:
+    """Cut to the limit, and say so: the reader is told, not left to guess."""
+    return text if len(text) <= limit else text[: limit - 20] + " [cut at 600 chars]"
 
 
 def evaluate_scenario(c: Call) -> ToolResult:
@@ -268,21 +310,25 @@ def evaluate_scenario(c: Call) -> ToolResult:
 def delegate(c: Call) -> ToolResult:
     if c.args["role"] not in SPECIALISTS:
         return fail(f"Delegate to one of: {', '.join(SPECIALISTS)}.")
-    return ToolResult(content={}, delegate={"role": c.args["role"], "task": c.args["task"]})
+    task = c.args["task"]
+    sized = {k: sizing_facts(SizingResult.model_validate(v)) for k, v in c.envelope().sized.items()}
+    if sized:  # the desk head's wording may garble numbers: hand over the tool's own
+        task += f"\n\nSized terms from size_preview, exact: {json.dumps(sized, sort_keys=True)}"
+    return ToolResult(content={}, delegate={"role": c.args["role"], "task": task})
 
 
 def note(c: Call) -> ToolResult:
-    commentary = [*c.state.get("commentary", []), {"role": c.role, "text": c.args["text"]}]
+    commentary = [*c.state.get("commentary", []), {"role": c.role, "text": c.args["text"][:240]}]
     return ToolResult(content={"noted": True}, updates={"commentary": commentary})
 
 
 def finish(c: Call) -> ToolResult:
-    result = {"summary": c.args["summary"]}
+    result = {"summary": cut(c.args["summary"])}
     if "severity" in c.args:
         result["severity"] = c.args["severity"]
     updates: dict[str, Any] = {}
     if c.role == "challenger" and c.args.get("severity") == "hard":
-        updates["objection"] = c.args["summary"]
+        updates["objection"] = result["summary"]
     return ToolResult(content={"finished": True}, finish=result, updates=updates)
 
 
@@ -505,7 +551,8 @@ TOOLS: dict[str, Tool] = {
         ),
         Tool(
             "size_preview",
-            "Size an eligible pair under the mandate: max quantity, limit, stop floor.",
+            "Size an eligible pair under the mandate: max quantity, prices, dollar losses (see units) "
+            "and the strategy's exit policy as Trade Plan targets, trailing exit and time stop.",
             obj(PAIR),
             frozenset([DESK_HEAD, "portfolio_planner"]),
             size_preview,
@@ -532,17 +579,18 @@ TOOLS: dict[str, Tool] = {
         ),
         Tool(
             "note",
-            "Add a plain-language line to the live commentary.",
-            obj({"text": {"type": "string", "maxLength": 240}}),
+            "Add a plain-language line (240 characters at most) to the live commentary.",
+            obj({"text": {"type": "string"}}),  # cut to 240 by the tool
             ALL,
             note,
         ),
         Tool(
             "finish",
-            "End your task and report back. Challenger: give severity none, soft or hard.",
+            "End your task and report back in at most 600 characters. Challenger: give severity "
+            "none, soft or hard.",
             obj(
                 {
-                    "summary": {"type": "string", "maxLength": 600},
+                    "summary": {"type": "string", "minLength": 1},  # cut to 600 by the tool
                     "severity": {"type": "string", "enum": ["none", "soft", "hard"]},
                 },
                 ["summary"],

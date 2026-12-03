@@ -73,6 +73,13 @@ class Desk:
             strongest_rejection=None,
         )
 
+    def exit_policy(self) -> Any:
+        from conftest import SESSION
+
+        from research_worker.models import ExitPolicy
+
+        return ExitPolicy.model_validate(SESSION["exit_policy"])
+
     def size(self, instrument_id: str, strategy_version: str) -> SizingResult:
         self._maybe_raise()
         kite = instrument_id == KITE
@@ -372,3 +379,64 @@ def test_revision_moving_time_stop_to_the_current_bar_is_refused():
     state["plan"] = TradePlan.model_validate({**plan_args(), "version": 1}).model_dump(mode="json")
     r = run("revise_plan", "position_monitor", {**plan_args(), "time_stop_bar": 4}, state, desk)
     assert r.error and "after the current bar 4" in r.content["message"]
+
+
+# --- what the Groq runs of 2026-12-03 showed -------------------------------------------------
+
+
+def test_sizing_says_which_numbers_are_prices_and_which_are_total_dollars() -> None:
+    r = run(
+        "size_preview",
+        "coordinator",
+        {"instrument_id": KITE, "strategy_version": EC},
+        prepared(Desk()),
+        Desk(),
+    )
+    assert "total dollars" in r.content["units"] and r.content["planned_loss_at_stop"] == "25.00"
+
+
+def test_a_delegated_task_carries_the_exact_sized_terms() -> None:
+    desk = Desk()
+    r = run(
+        "delegate",
+        "coordinator",
+        {"role": "challenger", "task": "stop loss $25"},
+        prepared(desk),
+        desk,
+    )
+    task = r.delegate["task"]
+    assert task.startswith("stop loss $25")
+    assert '"planned_loss_at_stop": "25.00"' in task and '"stop_floor": "49.50"' in task
+    assert "total dollars" in task
+
+
+def test_a_long_note_or_report_is_cut_not_refused() -> None:
+    desk = Desk()
+    r = run("note", "technical_analyst", {"text": "x" * 279}, {}, desk)
+    assert not r.error and len(r.updates["commentary"][0]["text"]) == 240
+    r = run("finish", "challenger", {"summary": "y" * 805, "severity": "hard"}, {}, desk)
+    assert not r.error and r.finish["summary"].endswith("[cut at 600 chars]")
+    assert len(r.finish["summary"]) <= 600 and r.updates["objection"] == r.finish["summary"]
+
+
+def test_an_empty_report_is_refused() -> None:
+    r = run("finish", "challenger", {"summary": ""}, {}, Desk())
+    assert r.error
+
+
+def test_sizing_hands_the_desk_head_the_strategys_exits_in_plan_terms() -> None:
+    """Run 8 on Sonnet: no tool gave the exit policy, so the desk head had to ask the person."""
+    from conftest import SESSION
+
+    r = run(
+        "size_preview",
+        "coordinator",
+        {"instrument_id": KITE, "strategy_version": EC},
+        prepared(Desk()),
+        Desk(),
+    )
+    exits = r.content["exit_policy"]
+    policy = SESSION["exit_policy"]
+    assert exits["targets"][0]["price"] == policy["scale_out"]["trigger_close_gte"]
+    assert exits["time_stop_bar"] == policy["time_stop_bar"]
+    assert sum(t["quantity"] for t in exits["targets"]) <= r.content["max_quantity"]

@@ -248,3 +248,19 @@ def test_fixture_setting_uses_fixture_adapter_for_every_provider():
         adapter = adapter_for(make_profile(provider), make_settings(), {})
         assert adapter.provider_type == "fixture"
         assert adapter.validate(make_profile(provider)) == []
+
+
+def test_anthropic_gets_the_role_schema_without_the_limits_it_rejects():
+    """Anthropic structured outputs refuse minimum/maximum/length/item limits (HTTP 400). The
+    gateway's own RoleOutput validation keeps them, as the official SDKs do."""
+    from research_worker.gateway.registry import response_schema
+
+    req = request()
+    req.response_schema = response_schema("challenger")
+    assert '"maximum"' in json.dumps(req.response_schema)  # the role schema carries limits
+    adapter = ADAPTERS["anthropic"].from_settings(make_profile("anthropic"), make_settings())
+    _, body = adapter.build(req)
+    sent = json.dumps(body["output_config"]["format"]["schema"])
+    for word in ("minimum", "maximum", "multipleOf", "minLength", "maxLength", "maxItems"):
+        assert f'"{word}"' not in sent
+    assert '"enum"' in sent  # what Anthropic supports stays

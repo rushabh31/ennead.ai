@@ -28,15 +28,17 @@ def ctx_for(provider: str, **over: Any):
 
 
 class Keys(Api):
-    def __init__(self, ctx, endpoint: str, key: str | None = "k", provider: str = "groq"):
+    def __init__(
+        self, ctx, endpoint: str, key: str | None = "k", provider: str = "groq", method="session"
+    ):
         super().__init__(ctx)
-        self.endpoint, self.key, self.provider = endpoint, key, provider
+        self.endpoint, self.key, self.provider, self.method = endpoint, key, provider, method
         self.fetched = 0
 
     def get_provider_credential(self, tenant_id, provider_id):
         self.fetched += 1
         return ProviderCredential(
-            provider_type=self.provider, endpoint=self.endpoint, method="vault", key=self.key
+            provider_type=self.provider, endpoint=self.endpoint, method=self.method, key=self.key
         )
 
 
@@ -205,3 +207,14 @@ def test_roles_with_the_same_model_name_but_another_provider_row_are_refused(mon
     api = Keys(c.model_copy(update={"profiles": other}), GROQ)
     assert build(api, monkeypatch) is None
     assert api.fetched == 0  # the coordinator's credential is never fetched for it
+
+
+def test_a_vault_key_comes_from_the_mounted_secret_as_in_the_gateway(monkeypatch):
+    """The desk API holds only a vault reference, never the key: the real Groq run fell back."""
+    api = Keys(ctx_for("groq"), GROQ, key=None, method="vault")
+    monkeypatch.delenv("DESK_MODEL_KEY_GROQ", raising=False)
+    assert build(api, monkeypatch) is None
+    monkeypatch.setenv("DESK_MODEL_KEY_GROQ", "mounted")
+    model = build(api, monkeypatch)
+    assert isinstance(model, MeteredTurns)
+    assert model.inner.headers == {"Authorization": "Bearer mounted"}

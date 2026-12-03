@@ -1,4 +1,4 @@
-"""One fixture run on REAL Alpaca paper with Groq research, with the evidence the sign-off needs.
+"""One fixture run on REAL Alpaca paper with Groq (or REAL_RUN_MODEL=anthropic: Claude) research, with the evidence the sign-off needs.
 
 Usage (market must be open; skip the first minutes after 09:30 ET):
     scripts/real-run/fill_run.py [stream|instant] [minutes]
@@ -58,6 +58,13 @@ subprocess.run([STACK, "up"], check=True)
 import desk  # noqa: E402  (reads base_url written by `up`)
 
 print("setup", desk.sign_in())
+KEEP = os.environ.get("REAL_RUN_KEEP") == "1"
+if KEEP:  # a second one-use setup link for a person's browser; the script used the first
+    import hashlib, secrets
+    tok = secrets.token_urlsafe(32)
+    sql(f"INSERT INTO desk.setup_token (token_sha256, tenant_id, user_id, expires_at) SELECT '{hashlib.sha256(tok.encode()).hexdigest()}', tenant_id, user_id, now() + interval '2 hours' FROM desk.setup_token LIMIT 1")
+    open(os.path.join(RUN, "ui_link"), "w").write(f"{desk.BASE}/setup?token={tok}\n")
+    print("UI link (one use) in", os.path.join(RUN, "ui_link"), flush=True)
 conns = desk.call("GET", "/v1/connections")[1]["items"]
 al = [i for i in conns if i["broker"] == "alpaca" and i["environment"] == "paper"][0]["connection_id"]
 desk.call("PUT", f"/v1/connections/{al}", {"environment": "Paper", "alias": "Paper account", "ref": "vault:broker/alpaca", "endpoint": "https://paper-api.alpaca.markets"})
@@ -71,8 +78,13 @@ subprocess.run([STACK, "research", "profile"], check=True)
 time.sleep(5)
 
 # A NEW connection: changing the seeded fixture row's endpoint or credential is refused (409) while profiles use it.
-s, g = desk.call("POST", "/v1/providers", {"name": "Groq real", "type": "Groq", "endpoint": "https://api.groq.com/openai/v1", "method": "vault", "ref": "vault:model/groq", "models": "openai/gpt-oss-120b"})
-check("groq connection created", s == 201, f"{s} {str(g)[:200]}")
+# REAL_RUN_MODEL=anthropic researches with Claude Sonnet 5.5 (key: deploy/secrets/model_anthropic); default Groq.
+PTYPE, ENDPOINT, MODEL = {
+    "groq": ("Groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+    "anthropic": ("Anthropic", "https://api.anthropic.com", "claude-sonnet-5-5"),
+}[os.environ.get("REAL_RUN_MODEL", "groq")]
+s, g = desk.call("POST", "/v1/providers", {"name": f"{PTYPE} real", "type": PTYPE, "endpoint": ENDPOINT, "method": "vault", "ref": f"vault:model/{PTYPE.lower()}", "models": MODEL})
+check(f"{PTYPE} connection created", s == 201, f"{s} {str(g)[:200]}")
 gid = g["id"]
 desk.call("POST", f"/v1/providers/{gid}/probe", {})
 verified = False
@@ -81,7 +93,7 @@ for _ in range(15):
     verified = any(i["id"] == gid and i["verified"] for i in desk.call("GET", "/v1/providers")[1]["items"])
     if verified:
         break
-check("groq connection verified by a real probe", verified)
+check(f"{PTYPE} connection verified by a real probe", verified)
 F = ("provider", "model", "reason", "output", "cap", "day", "timeout", "prompt", "fallback", "tools", "rounds", "retries", "context", "memory")
 profile = lambda pid: [x for x in desk.call("GET", "/v1/model-profiles")[1]["items"] if x["profile_id"] == pid][0]  # noqa: E731
 bad = []
@@ -91,7 +103,7 @@ for it in desk.call("GET", "/v1/model-profiles")[1]["items"]:
         cur = profile(pid)
         src = cur["draft"] or cur["published"]
         body = {k: src[k] for k in F}
-        body.update(provider=gid, model="openai/gpt-oss-120b", reason="low", timeout=60, fallback="")
+        body.update(provider=gid, model=MODEL, reason="low", timeout=60, fallback="")
         desk.call("POST", f"/v1/model-profiles/{pid}/test", body)
         for _ in range(12):
             time.sleep(2)
@@ -104,11 +116,27 @@ for it in desk.call("GET", "/v1/model-profiles")[1]["items"]:
             break
     else:
         bad.append(pid)
-check("all role profiles on Groq", not bad, str(bad))
+check(f"all role profiles on {PTYPE}", not bad, str(bad))
 
-for i in desk.call("GET", f"/v1/accounts/{ACCT}/runs")[1]["items"]:
+for _ in range(60):  # the seed run may still be researching: wait, or its proposal lands in review mid-test
+    items = desk.call("GET", f"/v1/accounts/{ACCT}/runs")[1]["items"]
+    if not any(i["status"] == "Researching" for i in items):
+        break
+    time.sleep(2)
+for i in items:
     if i.get("decision_id") and i["status"] == "Review ready":
         desk.call("POST", f"/v1/decisions/{i['decision_id']}/decline", {"reason": "superseded"})
+check("no seed proposal left waiting for review", not any(i["status"] == "Review ready" for i in desk.call("GET", f"/v1/accounts/{ACCT}/runs")[1]["items"]))
+# REAL_RUN_AUTHORITY=auto_paper: the paper mandate runs with Automatic execution, so nobody approves anything.
+AUTO = os.environ.get("REAL_RUN_AUTHORITY") == "auto_paper"
+if AUTO:
+    m = desk.call("GET", f"/v1/mandates/{MANDATE}")[1]
+    keep = ("name", "capital", "planned_loss", "stress_limit", "daily_loss", "daily_model_budget", "strategy", "policy")
+    body = {**{k: m[k] for k in keep if k in m}, "authority": "auto_paper", "reason": "Unattended team test."}
+    s, dm = desk.call("PATCH", f"/v1/mandates/{MANDATE}", body, {"If-Match": f'"{m["revision"]}"'})
+    check("mandate draft with automatic execution", s == 200, f"{s} {str(dm)[:300]}")
+    s, am = desk.call("POST", f"/v1/mandates/{MANDATE}/activate", {"policy_digest": dm["policy_digest"]}, {"If-Match": f'"{dm["revision"]}"'})
+    check("mandate active with automatic execution", s == 200 and am.get("authority") == "auto_paper", f"{s} {str(am)[:300]}")
 s, r = desk.call("POST", f"/v1/mandates/{MANDATE}/runs", {"fixture": "earnings-session", "variant": "full_team", "pace_mode": pace})
 rid = r["run_id"]
 print("run", r.get("display_id"), "pace", pace)
@@ -118,15 +146,21 @@ for _ in range(150):
     x = desk.call("GET", f"/v1/runs/{rid}")[1]
     if x.get("status") != "Researching":
         break
-check("research reached Review ready", x.get("status") == "Review ready", f"{x.get('status')} {x.get('reason')}")
-if x.get("status") != "Review ready":
-    subprocess.run([STACK, "stop"])
+if AUTO:  # nobody approves: the run must go past research on its own, never wait for review
+    passed = x.get("status") not in ("Researching", "Review ready", "Abstained", "Failed") and x.get("decision_id")
+    check("research went on to execution with no approval", bool(passed), f"{x.get('status')} {x.get('reason')}")
+else:
+    passed = x.get("status") == "Review ready"
+    check("research reached Review ready", passed, f"{x.get('status')} {x.get('reason')}")
+if not passed:
+    KEEP or subprocess.run([STACK, "stop"])  # REAL_RUN_KEEP=1: leave the desk up to look at what went wrong
     sys.exit(1)
 d = desk.call("GET", f"/v1/decisions/{x['decision_id']}")[1]
 p = d["proposal"]
 print("proposal", {k: p.get(k) for k in ("symbol", "quantity", "limit_price", "stop_trigger")})
-s, a = desk.call("POST", f"/v1/decisions/{d['decision_id']}/approve", {"proposal_digest": d["proposal_digest"], "account_id": p["account_id"], "environment": p["environment"], "expires_at": d["expires_at"]})
-print("approve", s)
+if not AUTO:
+  s, a = desk.call("POST", f"/v1/decisions/{d['decision_id']}/approve", {"proposal_digest": d["proposal_digest"], "account_id": p["account_id"], "environment": p["environment"], "expires_at": d["expires_at"]})
+  print("approve", s)
 if not dry and pick[1] is not None and p.get("stop_trigger"):
     check("bid is above the proposal's stop", pick[1] > D(str(p["stop_trigger"])), f"bid {pick[1]} stop {p['stop_trigger']}")
 if dry:
@@ -152,7 +186,7 @@ if dry:
     check("no open critical break", sql("select count(*) from desk.reconciliation_break where status='open' and severity='critical'") == "0", sql("select string_agg(kind,',') from desk.reconciliation_break where status='open' and severity='critical'"))
     print("open warnings:", sql("select coalesce(string_agg(kind||' '||left(details::text,90),'; '),'none') from desk.reconciliation_break where status='open' and severity<>'critical'"))
     check("no API errors", sum(1 for line in open(os.path.join(RUN, "api.log")) if "ERROR" in line) == 0)
-    subprocess.run([STACK, "stop"])
+    KEEP or subprocess.run([STACK, "stop"])  # REAL_RUN_KEEP=1: leave the desk up to look at what went wrong
     print("RESULT:", "PASS" if not fails else "FAIL " + "; ".join(fails))
     sys.exit(1 if fails else 0)
 
@@ -222,10 +256,13 @@ cash1 = D(alpaca.get("account")["cash"])
 gross = D(str(rc.get("gross_realized") or "0")) if isinstance(rc, dict) else D(0)
 fees = D(str(rc.get("broker_fees") or "0")) if isinstance(rc, dict) else D(0)
 check("alpaca cash delta equals desk gross less fees (within a cent)", abs((cash1 - cash0) - (gross - fees)) < D("0.01"), f"alpaca {cash1 - cash0} desk {gross - fees}")
-print("groq usage", sql(f"select provider_type||' '||finality||' x'||count(*)||' ids='||count(provider_request_id) from desk.usage_attempt where run_id='{rid}' group by provider_type, finality"))
+print("model usage", sql(f"select provider_type||' '||finality||' x'||count(*)||' ids='||count(provider_request_id) from desk.usage_attempt where run_id='{rid}' group by provider_type, finality"))
 errs = sum(1 for line in open(os.path.join(RUN, "api.log")) if "ERROR" in line)
 check("no API errors", errs == 0, str(errs))
-subprocess.run([STACK, "stop"])
+if KEEP:
+    print("stack kept up for the UI:", desk.BASE, "(stop it with: scripts/real-run/stack.sh stop)")
+else:
+    KEEP or subprocess.run([STACK, "stop"])  # REAL_RUN_KEEP=1: leave the desk up to look at what went wrong
 print("database kept for inspection:", open(os.path.join(RUN, "db")).read().strip())
 print("RESULT:", "PASS" if not fails else "FAIL " + "; ".join(fails))
 sys.exit(1 if fails else 0)

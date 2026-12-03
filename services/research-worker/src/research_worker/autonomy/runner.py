@@ -72,14 +72,24 @@ def limits_for(ctx: RunContext) -> Limits:
     return Limits(budget=min(cap, default.budget) if cap > 0 else Decimal(0))
 
 
+def unattended(ctx: RunContext) -> bool:
+    """Automatic execution: no person answers the team, so no question pauses a run."""
+    return ctx.mandate.authority == "auto_paper"
+
+
 def goal_for(ctx: RunContext) -> str:
+    alone = (
+        " No person will answer questions: each takes its safe default at once."
+        if unattended(ctx)
+        else ""
+    )
     return (
         f"Research run {ctx.display_id} in the {ctx.environment} account. "
         f"Snapshot {ctx.snapshot.snapshot_id} is frozen; use only what your tools return. "
         f"Mandate authority: {ctx.mandate.authority}. Score the candidates, size the best one, have the "
         "challenger attack it, then propose one Trade Plan within the sized limits or abstain. "
         "Until the server can re-size, only the top-ranked pair with its exact sized terms and "
-        "the strategy's exit policy can be submitted."
+        "the strategy's exit policy can be submitted." + alone
     )
 
 
@@ -116,6 +126,7 @@ def run_team(
         backend or ApiBackend(api, gateway, ctx),
         checkpointer,
         **({"clock": clock} if clock else {}),
+        unattended=unattended(ctx),
     )
     cfg: RunnableConfig = {"configurable": {"thread_id": thread_id(ctx)}}
     saved = graph.get_state(cfg)

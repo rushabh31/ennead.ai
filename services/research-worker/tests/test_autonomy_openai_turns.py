@@ -302,3 +302,100 @@ def test_metered_settles_an_unknown_billing_refusal_pending() -> None:
     with pytest.raises(ProviderError):
         metered(inner, api).next_turn("coordinator", MSGS, [], 0)
     assert api.calls[-1][1].finality == "pending"
+
+
+def bad_reply(request: httpx.Request) -> httpx.Response:
+    err = {
+        "code": "tool_use_failed",
+        "message": "Failed to call a function",
+        "failed_generation": "<|call|>oops",
+    }
+    return httpx.Response(400, json={"error": err})
+
+
+def test_a_reply_the_provider_rejected_carries_what_the_model_wrote() -> None:
+    with pytest.raises(ProviderError) as e:
+        ask(model(bad_reply))
+    assert e.value.kind == "reply_invalid" and e.value.billed is None
+    assert "tool_use_failed" in str(e.value) and "<|call|>oops" in str(e.value)
+
+
+def run_http_team(handler) -> tuple[dict, list[dict]]:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    requests: list[dict] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return handler(request)
+
+    graph = compiled_team(model(record), FakeDesk(), InMemorySaver(), clock=lambda: 0.0)
+    out = graph.invoke(
+        start("Find a trade in the KITE session.", Limits(), now=0.0),
+        {"configurable": {"thread_id": "t-repair"}},
+    )
+    return out, requests
+
+
+def test_the_agent_sees_a_rejected_reply_and_tries_again_once() -> None:
+    abstain = calling("abstain", json.dumps({"reason_code": "NO_TRADE", "message": "stop"}), "c1")
+    replies = iter([bad_reply, lambda r: httpx.Response(200, json=completion(abstain))])
+    out, requests = run_http_team(lambda r: next(replies)(r))
+    assert len(requests) == 2
+    assert "<|call|>oops" in requests[1]["messages"][-1]["content"]
+    assert out.get("terminal") != "PROVIDER_OUTAGE" and "NO_TRADE" in json.dumps(out, default=str)
+
+
+def test_a_second_rejected_reply_in_a_row_ends_the_run() -> None:
+    out, requests = run_http_team(bad_reply)
+    assert len(requests) == 2 and out["terminal"] == "PROVIDER_OUTAGE"
+
+
+def test_a_challenger_rejected_twice_is_an_objection_and_the_run_goes_on() -> None:
+    delegate = calling("delegate", json.dumps({"role": "challenger", "task": "attack it"}), "d1")
+    abstain = calling("abstain", json.dumps({"reason_code": "NO_TRADE", "message": "stop"}), "c1")
+    ok = lambda body: lambda r: httpx.Response(200, json=completion(body))
+    replies = iter([ok(delegate), bad_reply, bad_reply, ok(abstain)])
+    out, requests = run_http_team(lambda r: next(replies)(r))
+    assert len(requests) == 4
+    assert out["terminal"] != "PROVIDER_OUTAGE" and out["challenged"] is True
+    assert "did not reach a verdict" in out["objection"]
+    assert "rejected" in requests[3]["messages"][-1]["content"]  # the desk head is told why
+
+
+def test_length_limits_stay_with_our_validator_and_are_not_sent_to_the_provider() -> None:
+    from research_worker.autonomy.tools import specs_for
+
+    body = model(bad_reply).payload([{"role": "user", "content": "go"}], specs_for("challenger"))
+    assert "maxLength" not in json.dumps(body)
+
+
+def test_an_empty_specialist_reply_is_sent_back_not_passed_up() -> None:
+    delegate = calling("delegate", json.dumps({"role": "challenger", "task": "attack it"}), "d1")
+    abstain = calling("abstain", json.dumps({"reason_code": "NO_TRADE", "message": "stop"}), "c1")
+    ok = lambda body: lambda r: httpx.Response(200, json=completion(body))
+    replies = iter([ok(delegate), ok({"content": ""}), ok({"content": "too risky"}), ok(abstain)])
+    _, requests = run_http_team(lambda r: next(replies)(r))
+    assert len(requests) == 4
+    assert "finish" in requests[2]["messages"][-1]["content"]  # the challenger was nudged
+    assert "too risky" in requests[3]["messages"][-1]["content"]  # its real report went up
+
+
+def test_a_rate_limit_waits_as_the_provider_asks_then_retries_once(monkeypatch) -> None:
+    import research_worker.autonomy.team as team_module
+
+    waits: list[float] = []
+    monkeypatch.setattr(team_module.time, "sleep", waits.append)
+    limited = lambda r: httpx.Response(
+        429,
+        headers={"x-ratelimit-reset-tokens": "7.5s"},
+        json={"error": {"code": "rate_limit_exceeded", "message": "TPM"}},
+    )
+    abstain = calling("abstain", json.dumps({"reason_code": "NO_TRADE", "message": "stop"}), "c1")
+    replies = iter([limited, lambda r: httpx.Response(200, json=completion(abstain))])
+    out, requests = run_http_team(lambda r: next(replies)(r))
+    assert waits == [7.5] and len(requests) == 2
+    assert out.get("terminal") != "PROVIDER_OUTAGE"
+    # a second limit in a row, or a wait too long to sit out, still ends the run
+    out, _ = run_http_team(limited)
+    assert out["terminal"] == "PROVIDER_OUTAGE" and "rate_limit_exceeded" in out["terminal_message"]

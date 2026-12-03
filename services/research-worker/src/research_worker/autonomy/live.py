@@ -22,7 +22,7 @@ from research_worker.autonomy.openai_turns import OpenAITurns
 from research_worker.autonomy.turns import EGRESS_ENV, AnthropicTurns, EgressDisabled, TurnModel
 from research_worker.config import Settings
 from research_worker.gateway.base import Tariff
-from research_worker.gateway.providers import ADAPTERS, LOCAL_HOSTS
+from research_worker.gateway.providers import ADAPTERS, LOCAL_HOSTS, key_for
 from research_worker.gateway.registry import Gateway
 from research_worker.models import ModelProfile, RunContext
 
@@ -99,7 +99,7 @@ def build_live_model(
         if provider == "anthropic"
         else chat_endpoint(provider, credential.endpoint)
     )
-    key = credential.key or ""
+    key = key_for(provider, credential, None) or ""  # the gateway's rule: vault keys are mounted
     if not endpoint or not endpoint.startswith(("https://", "http://")):
         log.warning("run %s: the team model has no usable endpoint", ctx.run_id)
         return None

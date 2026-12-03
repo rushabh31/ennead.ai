@@ -55,6 +55,7 @@ from research_worker.autonomy import live
 from research_worker.autonomy.backend import ApiBackend
 from research_worker.autonomy.runner import TeamOutcome, run_team, thread_id, waiting
 from research_worker.autonomy.team import compiled_team
+from research_worker.autonomy.tools import exit_terms
 from research_worker.autonomy.turns import (
     ScriptedTurns,
     ToolCall,
@@ -112,19 +113,9 @@ def plan_args(
 ) -> dict[str, Any] | None:
     """The sized terms and the strategy's exit policy, as a Trade Plan. None if they cannot fit."""
     qty = int(sized["max_quantity"])
-    first = policy.scale_out
-    if first.quantity > qty:
+    exits = exit_terms(policy, qty)
+    if exits is None:
         return None
-    targets = [{"price": str(first.trigger_close_gte), "quantity": first.quantity}]
-    if policy.final_target is not None:
-        if qty - first.quantity < 1:
-            return None
-        targets.append(
-            {
-                "price": str(policy.final_target.trigger_close_gte),
-                "quantity": qty - first.quantity,
-            }
-        )
     return {
         "instrument_id": inst,
         "strategy_version": strat,
@@ -132,9 +123,7 @@ def plan_args(
         "entry_limit": sized["limit_price"],
         "quantity": qty,
         "stop": sized["stop_floor"],
-        "targets": targets,
-        "trailing_exit": str(policy.trailing_exit.trigger_close_lte),
-        "time_stop_bar": policy.time_stop_bar,
+        **exits,
         "invalidation": ["The issuer corrects or retracts the release"],
         "evidence_refs": refs,
         "reason": "Top-ranked pair at the sized terms.",

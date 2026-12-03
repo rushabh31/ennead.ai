@@ -24,7 +24,7 @@ up)
   echo "http://127.0.0.1:$port" >"$run/base_url"
   nohup env -u DESK_LIVE_TRADING DESK_DATABASE_URL="postgres://desk_api:dev@localhost:5432/$db" \
     DESK_FIXTURES_DIR="$root/fixtures" DESK_STRATEGIES_DIR="$root/strategies" \
-    DESK_SERVICE_TOKEN_FILE="$run/service_token" DESK_ALPACA_CHECK=worker \
+    DESK_SERVICE_TOKEN_FILE="$run/service_token" DESK_ALPACA_CHECK=worker DESK_WEB_DIR="$root/apps/desk-web/dist" \
     "$deskctl" serve --listen "127.0.0.1:$port" >"$run/api.log" 2>&1 &
   echo $! >"$run/api.pid"
   for _ in $(seq 300); do curl -fs "http://127.0.0.1:$port/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -63,6 +63,7 @@ research)
   extra=()
   if [ "$mode" = profile ]; then
     extra=(DESK_PRICE_TABLE="$here/prices.json" DESK_ALLOW_MODEL_EGRESS=1 DESK_MODEL_KEY_GROQ="$(cat "$sec/model_groq")")
+    [ -f "$sec/model_anthropic" ] && extra+=(DESK_MODEL_KEY_ANTHROPIC="$(cat "$sec/model_anthropic")")
   fi
   nohup env -u DESK_LIVE_TRADING DESK_FIXTURES_DIR="$root/fixtures" DESK_STRATEGIES_DIR="$root/strategies" \
     DESK_API_URL="$(cat "$run/base_url")" DESK_SERVICE_TOKEN_FILE="$run/service_token" \

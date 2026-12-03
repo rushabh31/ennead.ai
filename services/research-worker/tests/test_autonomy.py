@@ -103,6 +103,13 @@ class FakeDesk:
             strongest_rejection=None,
         )
 
+    def exit_policy(self) -> Any:
+        from conftest import SESSION
+
+        from research_worker.models import ExitPolicy
+
+        return ExitPolicy.model_validate(SESSION["exit_policy"])
+
     def size(self, instrument_id: str, strategy_version: str) -> SizingResult:
         kite = instrument_id == KITE
         return SizingResult(
