@@ -18,7 +18,7 @@
   "rules": {
     "live_ready": "The first refusal in live_ready_order whose condition fails; null when (a)-(d) all hold. GET /v1/live-access live_ready = (live_ready_refusal == null); blocked_reason = messages[live_ready_refusal].",
     "entry": "live_ready_refusal, else review_required when automatic and authority != auto, else fixture_run when run_source != market, else null.",
-    "exit": "operator_disabled when the flag is off, else null (the account is live). An exit goes to the venue of the intent's own alpaca_live gateway, so the account's current step-1 connection, the steps, the paper proof, revoke, unlock and expiry never block it: a live position is never stranded while the flag is on (fix round 1, R1-1)."
+    "exit": "operator_disabled only in LiveMode::Off (the flag is off and the account has no live exposure), else not_live_account when the account is not live, else null. With the flag off and live exposure the worker runs exits-only (LiveMode::ExitsOnly, user decision D3, 2026-12-01) and the exit routes; every case here has no live exposure, so a flag-off exit row expects operator_disabled. An exit goes to the venue of the intent's own alpaca_live gateway, so the account's current step-1 connection, the steps, the paper proof, revoke, unlock and expiry never block it: a live position is never stranded (fix round 1, R1-1)."
   },
   "messages": {
     "operator_disabled": "Live trading is turned off by the operator. Nothing can be sent to a live broker.",

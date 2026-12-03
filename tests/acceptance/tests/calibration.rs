@@ -233,7 +233,12 @@ async fn live_session(w: &World, connection: ConnectionId) -> Live {
 }
 
 async fn quote(w: &World, connection: ConnectionId) {
-    let now = Utc::now();
+    quote_at(w, connection, Utc::now()).await;
+}
+
+/// A quote stamped `venue_ts` (a venue clock may run slightly ahead of ours).
+async fn quote_at(w: &World, connection: ConnectionId, venue_ts: DateTime<Utc>) {
+    let now = venue_ts;
     let mut t = storage::tx::scoped(&w.pool, w.tenant()).await.unwrap();
     md::record_quotes(
         &mut t,
@@ -558,6 +563,35 @@ async fn close_bar(w: &World, m: &Live, close: Decimal) -> i64 {
 //            -> exits by the strategy's rules -> every fill booked once; the same inputs and seed
 //            give the same digest.
 // ---------------------------------------------------------------------------------------------
+
+/// A quote stamped up to `MAX_FUTURE_SKEW_MS` after the scan's clock passes the staleness check, so
+/// the run must also use it: it is priced from it and its spread is a feature, not a missing quote.
+/// (CI caught this as a race: the poller wrote a quote between the scan's `now` and its read.)
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_quote_slightly_ahead_of_the_scan_clock_still_qualifies(owner: PgPool) {
+    let w = paper_desk(owner).await;
+    let c = w.seed.ids.connections[1];
+    live_session(&w, c).await;
+    let end = write_history(&w, c, History::Edge, 3).await;
+    calibrate::run(&w.pool, None, &repo("strategies"), args(&w, c, end, 28))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    quote_at(&w, c, now + Span::milliseconds(1_000)).await;
+    let port = StoragePort::new(w.pool.clone(), repo("strategies"), false);
+    let scanned = market_scan::scan(&w.pool, w.tenant(), c, ScanMode::Paper, false, &port, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            scanned.evaluated,
+            scanned.started.len(),
+            scanned.errors.len()
+        ),
+        (1, 1, 0),
+        "{scanned:?}"
+    );
+}
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn paper_edge_history_to_booked_fills(owner: PgPool) {

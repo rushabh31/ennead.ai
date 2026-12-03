@@ -402,7 +402,9 @@ async fn evaluate(
         ask: quote.ask,
         bid_size: quote.bid_size.trunc().to_i64().unwrap_or(0),
         ask_size: quote.ask_size.trunc().to_i64().unwrap_or(0),
-        observed_at: quote.venue_ts,
+        // The staleness check above already accepted this quote, including a venue clock up to
+        // MAX_FUTURE_SKEW_MS ahead of ours; the features must see it too, not drop it as future.
+        observed_at: quote.venue_ts.min(now),
         age_ms: (now - quote.venue_ts).num_milliseconds().max(0),
     };
     let feature_set = features::compute_from_bars(

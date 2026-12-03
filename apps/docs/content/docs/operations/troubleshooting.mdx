@@ -21,7 +21,7 @@ deskctl doctor                  # from the host; non-zero exit on any unhealthy 
 |---|---|---|
 | `api` stays `starting`/unhealthy | The `migrate` service has not completed or failed | `docker compose logs migrate`; fix and `docker compose up -d` |
 | `ready: false` | The database is behind this binary | Run `deskctl migrate` (the `migrate` service does this on `up`) |
-| `deskctl migrate` fails "apply migrations" | The database holds a migration this binary does not know (newer database than binary), or a frozen migration was edited | Use the matching release; never edit migrations `0001` to `0008` |
+| `deskctl migrate` fails "apply migrations" | The database holds a migration this binary does not know (newer database than binary), or a frozen migration was edited | Use the matching release; never edit an existing migration |
 | `error: ... is empty` for a secret file | A file in `deploy/secrets/` was truncated | Restore it from your protected copy |
 
 ### doctor

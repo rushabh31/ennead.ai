@@ -73,7 +73,7 @@ Configured in `.claude/settings.json`:
 
 | Hook | Event and matcher | Script | Behaviour |
 |---|---|---|---|
-| Path guard | `PreToolUse`, Edit, Write, MultiEdit and NotebookEdit | `.claude/hooks/guard-paths.sh` | Denies edits to the spec, the sha256-checked Ennead and vector files, secrets and lock files; asks for frozen migrations `0001`-`0006` and dependency manifests |
+| Path guard | `PreToolUse`, Edit, Write, MultiEdit and NotebookEdit | `.claude/hooks/guard-paths.sh` | Denies edits to the spec, the sha256-checked Ennead and vector files, secrets and lock files; asks before editing any existing (frozen) migration and dependency manifests |
 | Formatter | `PostToolUse`, Edit, Write and MultiEdit | `.claude/hooks/format-file.sh` | Runs `rustfmt --edition 2021` on `.rs` files and `ruff format` plus `ruff check --fix` on research-worker `.py` files. Never fails the edit |
 
 See [contributing](/docs/development/contributing) for the full deny/ask table.

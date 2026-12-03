@@ -104,11 +104,11 @@ impl Bucket {
 
 /// Calls the rate limit never holds back (R5-7), matched on exact method and path shape
 /// (`*` is one path segment): only commands that reduce risk (decline, pause, cancel,
-/// cancel-working, flatten and its preview, live revoke, withdrawing a strategy approval: V-10).
-/// Approve and resume add risk and stay limited (lead decision). Each still goes through its own
-/// authorisation; only the per-tenant bucket is skipped, so the desk's own polling can never lock
-/// a person out of them.
-const EXEMPT: [&str; 9] = [
+/// cancel-working, flatten and its preview, live revoke, withdrawing a strategy approval: V-10,
+/// revoking a calibration). Approve and resume add risk and stay limited (lead decision). Each
+/// still goes through its own authorisation; only the per-tenant bucket is skipped, so the desk's
+/// own polling can never lock a person out of them.
+const EXEMPT: [&str; 10] = [
     "/v1/decisions/*/decline",
     "/v1/accounts/*/pause",
     "/v1/accounts/*/orders/cancel-working",
@@ -118,6 +118,7 @@ const EXEMPT: [&str; 9] = [
     "/v1/mandates/*/pause",
     "/v1/live-access/revoke",
     "/v1/strategy-versions/*/withdraw",
+    "/v1/calibrations/*/revoke",
 ];
 
 fn shape_matches(shape: &str, path: &str) -> bool {
@@ -230,6 +231,8 @@ mod platform_tests {
             // V-10: withdrawing a strategy approval only narrows what may go live.
             "/v1/strategy-versions/range-breakout@3/withdraw".to_string(),
             "/v1/strategy-versions/range-breakout%403/withdraw".to_string(),
+            // Revoking a calibration only narrows what may go live (openapi: not held back).
+            format!("/v1/calibrations/{id}/revoke"),
         ] {
             assert!(reduces_risk(&Method::POST, &path), "{path}");
             // A read of the same path is still limited.
@@ -248,6 +251,9 @@ mod platform_tests {
             // Approving a strategy version widens what may go live.
             "/v1/strategy-versions/range-breakout@3/approve".to_string(),
             "/v1/strategy-versions//withdraw".to_string(),
+            // Approving a calibration widens what may go live.
+            format!("/v1/calibrations/{id}/approve"),
+            "/v1/calibrations//revoke".to_string(),
             format!("/v1/decisions/{id}/approve/extra"),
             "/v1/decisions//approve".to_string(),
             format!("/v1/x/accounts/{id}/pause"),

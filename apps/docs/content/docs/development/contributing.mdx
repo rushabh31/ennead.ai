@@ -148,7 +148,7 @@ The hook `.claude/hooks/guard-paths.sh` enforces most of this for Claude Code ed
 | `Cargo.toml` (any), `apps/desk-web/package.json`, `services/research-worker/pyproject.toml`, `rust-toolchain.toml` | ask | Dependency manifests are frozen by the plan |
 | `contracts/**` | allow | The prompt was removed on 2026-11-30 at the user's request. Still follow [contract changes](/docs/development/contract-changes) |
 
-Beyond the hook, `CLAUDE.md` says never to edit migrations `0001`-`0008`, and never to run `cargo clean`, `cargo test --workspace` or `make dev-db` on the shared machine without being asked. The guard hook only prompts for `0001`-`0006`; treat all of the earlier migrations as frozen.
+Beyond the hook, `CLAUDE.md` says never to edit an existing migration (add a new one instead), and never to run `cargo clean`, `cargo test --workspace` or `make dev-db` on the shared machine without being asked. The guard hook asks before any edit to an existing migration file.
 
 <Callout type="warn" title="make dev-db is destructive">
 

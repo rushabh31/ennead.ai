@@ -22,8 +22,8 @@ Agents author a versioned Trade Plan (thesis, entry, stop, targets, conditions t
 
 ## Operating Context
 
-- Modes: historical replay, paper trading. Live trading is disabled.
-- Journey: set up a mandate, configure the agent team, watch opportunities, open the live trade view, approve or decline, follow fills and protection, review the receipt.
+- Modes: historical replay, paper trading, and live trading on Alpaca. Live is off by default and gated: the operator flag `DESK_LIVE_TRADING=enabled` on the API and the worker, the five live-access steps finished with a typed GO LIVE, live authority that has not expired or been revoked, and an Alpaca live connection. With the flag off, a live worker only manages exits for positions already open. The crew starts live runs by itself only when the user chose Automatic execution and a person approved both the strategy version and its calibration; otherwise it only proposes. Alpaca live has never been exercised against the real service.
+- Journey: set up a mandate, configure the agent team, watch the opportunities the crew finds in its daily discovery scan, open the live trade view, approve or decline, follow fills and protection, review the receipt.
 - The user is sometimes asked a question by the agents and must be able to answer from a phone.
 - Money, prices and quantities are always exact decimals supplied by the server. The interface never computes fills or profit.
 
@@ -34,11 +34,11 @@ Agents author a versioned Trade Plan (thesis, entry, stop, targets, conditions t
 - Nine agent roles in a fixed order: coordinator, news analyst, technical analyst, quant researcher, strategy selector, challenger, portfolio planner, position monitor, outcome reviewer.
 - Agent commentary shown to users is the agents' written summaries. Raw model reasoning is never stored or displayed.
 - The paper/live distinction, the pause control, loss limits, order status and protection status must each stay independently visible.
-- Open decision: the product name. The owner wants a new name to replace "Vector Trading Desk" and has not chosen it yet. Use a placeholder that is trivial to swap.
+- Product name: Ennead AI (it replaced "Vector Trading Desk").
 
 ## Brand Commitments
 
-The owner asked for the quality level of an enterprise production product such as Stripe or Robinhood, and for the previous prototype look to be replaced entirely. No name, logo or palette is committed yet.
+The owner asked for the quality level of an enterprise production product such as Stripe or Robinhood, and for the previous prototype look to be replaced entirely. The name is Ennead AI. The look (wordmark, palette, type) is fixed by the Ennead_10 reference (`docs/design/ennead-v10-reference.html`); see DESIGN.md.
 
 ## Evidence on Hand
 

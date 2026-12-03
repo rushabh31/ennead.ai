@@ -11,7 +11,7 @@ The tree currently contains migrations `0001` through `0035`, with **no `0012` a
 
 <Callout type="warn" title="Stale wording in CLAUDE.md">
 
-`CLAUDE.md` and the `new-migration` skill describe `0001`-`0006` as frozen, and `CLAUDE.md` also says not to edit `0001`-`0008`. The path-guard hook only asks before `0001`-`0006`. The repository has since grown to `0035`, so treat every existing migration as immutable. Add a new file instead of editing one.
+Every existing migration is frozen: an install stores each applied file's checksum, and an edited file stops it with "migration N was previously applied but has been modified". `CLAUDE.md`, the `new-migration` skill and the path-guard hook (which asks before any edit to an existing migration) all say so. Add a new file instead of editing one.
 
 </Callout>
 

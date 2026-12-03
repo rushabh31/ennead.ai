@@ -1,12 +1,12 @@
 ---
 name: new-migration
-description: Add a PostgreSQL schema migration (0007 or later) that keeps RLS, role grants, append-only rules and the live-trading lock intact. Use when a table, column, index, function or grant must change.
+description: Add a PostgreSQL schema migration (the next free number) that keeps RLS, role grants, append-only rules and the live-trading lock intact. Use when a table, column, index, function or grant must change.
 disable-model-invocation: true
 ---
 
 # Add a migration
 
-Migrations `0001`–`0006` are frozen. Every change is a new file `db/migrations/NNNN_<snake_name>.sql`, where NNNN is the next free number after `ls db/migrations`.
+Every existing migration is frozen: installs store each applied file's checksum, so changing one breaks them ("migration N was previously applied but has been modified"). Every change is a new file `db/migrations/NNNN_<snake_name>.sql`, where NNNN is the next free number after `ls db/migrations`.
 
 ## Checklist for the SQL
 - [ ] **New private table:** a `tenant_id uuid NOT NULL` column, `ALTER TABLE … ENABLE ROW LEVEL SECURITY; ALTER TABLE … FORCE ROW LEVEL SECURITY;` and `CREATE POLICY tenant_scope … USING (tenant_id = desk.current_tenant()) WITH CHECK (tenant_id = desk.current_tenant())`. This mirrors the RLS loop in `0006_experience_billing.sql`, which covers only the tables listed there, so new tables need their own statements.

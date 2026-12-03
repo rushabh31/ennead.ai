@@ -72,7 +72,7 @@ Migrations live in `db/migrations/` and are embedded in the binary by `storage::
 
 <Callout type="warn" title="Frozen migrations">
 
-Migrations `0001` to `0008` must never be edited. (The wording "0001 to 0006 frozen" in older notes is stale.) The applied set runs `0001` to `0035` with **no `0012` and no `0027`**: those numbers were skipped and are not used. A new migration takes the next number, `0036`, with RLS and grants included. See [New migration](/docs/development/new-migration).
+No existing migration may be edited; a change goes in a new file. The applied set runs `0001` to `0035` with **no `0012` and no `0027`**: those numbers were skipped and are not used. A new migration takes the next number, `0036`, with RLS and grants included. See [New migration](/docs/development/new-migration).
 
 </Callout>
 

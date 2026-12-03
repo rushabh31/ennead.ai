@@ -202,7 +202,7 @@ The shipped stylesheet is a verbatim copy of a fixed reference and is the single
 
 ### Source of truth and retired systems
 
-`apps/desk-web/src/styles/ennead.css` is a **sha256-guarded verbatim copy** of lines 11-515 of `docs/design/ennead-reference.html`. A test (`src/__tests__/ennead-css.test.ts`) fails if it drifts from the reference. **Never edit it.** New states reuse existing classes; anything the stylesheet cannot express is a change to the reference first, not an override. `apps/desk-web/v2` and `src/styles/vector.css` belong to earlier directions ("Vector", then "Departures") and are **retired**. Do not take tokens, classes or copy from them.
+`apps/desk-web/src/styles/ennead10.css` is a **sha256-guarded verbatim copy** of the `<style>` block of `docs/design/ennead-v10-reference.html` (Ennead_10). A test (`src/__tests__/ennead10-css.test.ts`) fails if it drifts from the reference. **Never edit it.** The older references (`ennead-reference.html`, `ennead-v7-reference.html`, `ennead-v8-reference.html`) and stylesheets (`ennead.css`, `ennead7.css`, `ennead8.css`) are kept as history and are not imported. New states reuse existing classes; anything the stylesheet cannot express is a change to the reference first, not an override. `apps/desk-web/v2` and `src/styles/vector.css` belong to earlier directions ("Vector", then "Departures") and are **retired**. Do not take tokens, classes or copy from them.
 
 ## Colors
 
@@ -428,7 +428,7 @@ The decision surface: `.card.callcard` with accent border, glow and a 22px `.ter
 - **Do** honour reduced motion by relying on the stylesheet's global rule.
 
 ### Don't:
-- **Don't** edit `ennead.css` (sha256-guarded), or the reference at `docs/design/ennead-reference.html`.
+- **Don't** edit `ennead10.css` (sha256-guarded), or the reference at `docs/design/ennead-v10-reference.html`.
 - **Don't** import from or imitate `apps/desk-web/v2` or `vector.css` (retired).
 - **Don't** use an agent hue for status, or a status hue for an agent.
 - **Don't** add a second accent, a gradient border, or a new shadow style; use the vocabulary above.

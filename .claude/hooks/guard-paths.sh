@@ -25,8 +25,13 @@ case "$rel" in
     decide deny "Secrets files are off-limits." ;;
   Cargo.lock|apps/desk-web/pnpm-lock.yaml|services/research-worker/uv.lock)
     decide deny "Lock files change only through the package manager, and only when the user asks." ;;
-  db/migrations/000[1-6]_*)
-    decide ask "Migrations 0001-0006 are frozen. New schema changes go in 0007+. Edit anyway?" ;;
+  db/migrations/*.sql)
+    # Every migration already in the repo is frozen: installs store each applied file's checksum.
+    # A new file (the next free number) is allowed without asking.
+    if [ -e "$root/$rel" ]; then
+      decide ask "Existing migrations are frozen (an applied file's checksum must not change). Put the change in a new migration with the next free number. Edit anyway?"
+    fi
+    exit 0 ;;
   contracts/*)
     # 2026-11-30: the user asked for this prompt to be approved automatically ("Make this edit to
     # desk-api.v1.yaml? ... Edit anyway?"). Contract edits no longer ask. To restore the prompt:

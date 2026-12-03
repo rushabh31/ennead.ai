@@ -23,7 +23,7 @@ Look things up in these files; don't guess. If code and contract disagree, repor
 | `services/research-worker` | Python 3.13, LangGraph graph, model gateway (fixture provider by default) |
 | `apps/desk-web` | React 19 + TS + Vite port of the Ennead reference (`docs/design/ennead-v8-reference.html`) |
 | `apps/deskctl` | CLI: serve, worker, migrate, replay, receipt, backup/restore |
-| `db/migrations` | `0001`–`0006` frozen; new changes go in `0007+` |
+| `db/migrations` | Every existing migration (`0001`–`0035`) is frozen; new changes go in the next free number (`0036+`) |
 | `fixtures/`, `strategies/` | Deterministic sessions and strategy manifests (loaded as reference data) |
 | `tests/{contract,acceptance,ui-parity}` | Contract validation, end-to-end acceptance, screenshot parity |
 
@@ -75,14 +75,14 @@ The UI reference is `docs/design/ennead-v10-reference.html` (Ennead_10, supplied
 ## Don't
 - Edit `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `package.json` or `pnpm-lock.yaml` without being asked. Use `--locked` / `--frozen` / `--frozen-lockfile`.
 - Rename or remove frozen public signatures from the plan (adding new items is fine).
-- Edit `docs/requirements/**`, `docs/design/ennead*-reference.html`, migrations `0001`–`0008`, `vector.css` or `ennead*.css`.
+- Edit `docs/requirements/**`, `docs/design/ennead*-reference.html`, any existing migration (add a new one instead), `vector.css` or `ennead*.css`.
 - Run `cargo clean`, `cargo test --workspace` or `make dev-db` on the shared machine without being asked.
 
 ## Workflow and skills
 - **Plan / design / review on Opus. Sonnet subagents implement in parallel**, one ownership slice each (see `ownership.md`). Use `superpowers:subagent-driven-development` to run plan tasks and `superpowers:writing-plans` for new multi-step work.
 - **TDD** (`superpowers:test-driven-development`) for reducers, gates, scorers, ledger and anything with a test vector.
 - **Before saying "done":** run the project `verify` skill (`.claude/skills/verify`), then the `invariants-reviewer` subagent on any change to `crates/`, `services/`, `db/` or UI economics.
-- Project skills: `/contract-change` (edit `contracts/` and propagate), `/new-migration` (`0007+` with RLS and grants).
+- Project skills: `/contract-change` (edit `contracts/` and propagate), `/new-migration` (the next free number, with RLS and grants).
 - Hooks (`.claude/settings.json`) auto-format edited `.rs`/`.py` files and block edits to the spec, `vector.css`, lock files and secrets. They ask before you touch contracts, frozen migrations or manifests.
 
 ## MCP servers (`.mcp.json`)

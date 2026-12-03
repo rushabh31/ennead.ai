@@ -50,7 +50,7 @@ Database tests need PostgreSQL running and `DATABASE_URL` set (see the Makefile)
 - **A model's text never advances a trade.** Agents propose; deterministic Rust decides, sizes and executes.
 - **Live trading stays gated.** Never remove or loosen a live gate. Pull requests that touch live routing get the `live-trading` label and extra review.
 - **Contracts first.** Code conforms to `contracts/`. Change a contract on purpose, in its own commit, and say so in the pull request.
-- Migrations `0001` to `0008`, `docs/requirements/` and the Ennead reference files are frozen. Add a new migration instead.
+- Every existing migration, `docs/requirements/` and the Ennead reference files are frozen. For a schema change, add a new migration with the next free number.
 - Don't edit lock files by hand; dependency updates come through Dependabot or a dedicated pull request.
 
 ## Commits and pull requests
