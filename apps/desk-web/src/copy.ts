@@ -117,8 +117,8 @@ export const copy = {
     degraded: (detail: string) => 'Connection degraded · ' + detail,
   },
   desk: {
-    /** the unchanged head of the signed-out desk, where no session date can be read */
-    sub: 'Friday, November 20, 2026 · Synthetic market session',
+    /** the signed-out desk: no session date can be read, so no demo date is shown either */
+    sub: 'Sign in to see today’s market session',
     candles: 'View candle traces',
     newRun: 'New research run',
     newRunTitle: 'Start research run',

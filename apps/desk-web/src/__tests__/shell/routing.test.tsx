@@ -128,7 +128,7 @@ test('401 shows the setup notice under an unchanged desk head and stops requesti
   mock.failAll(401, 'UNAUTHENTICATED', 'Not signed in');
   await renderApp('orders', mock);
   expect($('#main').innerHTML).toContain('<div class="pagehead"><div><h1>Desk</h1>');
-  expect($('#main .pagehead p').textContent).toBe('Friday, November 20, 2026 · Synthetic market session');
+  expect($('#main .pagehead p').textContent).toBe('Sign in to see today’s market session');
   expect($('#main > :is(.pagehead, .brief) + .notice').textContent).toBe('Open the setup link printed by deskctl init to sign in.');
   expect($('#main').children).toHaveLength(2);
   const count = mock.calls.length;
