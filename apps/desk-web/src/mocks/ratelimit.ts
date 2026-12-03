@@ -25,6 +25,7 @@ export const EXEMPT = [
   '/v1/mandates/*/pause',
   '/v1/live-access/revoke',
   '/v1/strategy-versions/*/withdraw',
+  '/v1/calibrations/*/revoke',
 ] as const;
 
 const shapeMatches = (shape: string, path: string): boolean => {
