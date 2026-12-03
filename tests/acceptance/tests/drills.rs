@@ -560,15 +560,13 @@ async fn t17_07_a_rejected_native_stop_is_shown_uncovered_and_pages() {
     assert_eq!(view["protection"]["uncovered_qty"], 16, "{view}");
     assert_eq!(view["protection"]["confirmed_qty"], 0, "{view}");
     assert!(!events(&desk, &run, "protection.uncovered").await.is_empty());
-    // Only the preauthorized response: the stop and one retry.
-    assert_eq!(
-        desk.count(
-            "SELECT count(*) FROM desk.dispatch_attempt a
-               JOIN desk.order_intent i USING (tenant_id, intent_id) WHERE i.kind = 'protective'"
-        )
-        .await,
-        2
-    );
+    // Only the preauthorized response: the stop and one retry. The break can open before the retry
+    // is dispatched, so wait for it, then check that no third attempt follows.
+    let attempts = "SELECT count(*) FROM desk.dispatch_attempt a
+               JOIN desk.order_intent i USING (tenant_id, intent_id) WHERE i.kind = 'protective'";
+    desk.wait_count(attempts, 2, 20).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(desk.count(attempts).await, 2);
     desk.release_hold().await;
     desk.wait_status(&run, "Closed", 30).await;
     assert_closed_and_balanced(&desk, "25912.00").await;
