@@ -7,5 +7,7 @@ export function baseOptions(): BaseLayoutProps {
     nav: {
       title: <Brand name={appName} />,
     },
+    githubUrl: 'https://github.com/rushabh31/ennead.ai',
+    links: [{ text: 'Docs', url: '/docs', active: 'nested-url' }],
   };
 }

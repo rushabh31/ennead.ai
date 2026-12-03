@@ -3,10 +3,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ennead-banner-hd-dark.gif">
   <source media="(prefers-color-scheme: light)" srcset="assets/ennead-banner-hd-light.gif">
-  <img src="assets/ennead-banner-hd-light.gif" alt="Ennead AI: your autonomous AI trading team. You set the limits, then research, challenge, trade." width="1000">
+  <img src="assets/ennead-banner-hd-light.gif" alt="Ennead AI Agents: your autonomous trading team. You set the limits, then research, challenge, trade." width="1000">
 </picture>
 
 ### Nine agents research every trade. Deterministic code checks, sizes and books it.
+
+**[Website](http://rushabh.info/ennead.ai/)** · **[Docs](http://rushabh.info/ennead.ai/docs/)** · **[Contributing](CONTRIBUTING.md)**
 
 Agents propose. Your limits decide. Every step is on screen and on the record.
 
@@ -16,6 +18,7 @@ Agents propose. Your limits decide. Every step is on screen and on the record.
   <img alt="React" src="https://img.shields.io/badge/React_19-Ennead_UI-5B45E0?logo=react&logoColor=white">
   <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL_16-RLS-336791?logo=postgresql&logoColor=white">
   <img alt="Paper by default" src="https://img.shields.io/badge/trading-paper_by_default-17A672">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-5B45E0"></a>
 </p>
 
 </div>
@@ -153,3 +156,7 @@ make contracts
 ```
 
 The rules every change follows are in [`CLAUDE.md`](CLAUDE.md), and the design system is in [`DESIGN.md`](DESIGN.md).
+
+## License
+
+[MIT](LICENSE). Research software: no outcome is guaranteed, and nothing here is investment advice.

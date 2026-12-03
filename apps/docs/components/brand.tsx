@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { EnneadIcon } from './logo';
 
 // Agent colours from DESIGN.md, in crew order.
 export const agentColors = {
@@ -15,21 +16,14 @@ export const agentColors = {
 
 export type AgentName = keyof typeof agentColors;
 
-export function EnneadMark() {
-  return (
-    <span className="ennead-mark" aria-hidden="true">
-      {Object.values(agentColors).map((c) => (
-        <i key={c} style={{ '--c': c } as CSSProperties} />
-      ))}
-    </span>
-  );
-}
-
 export function Brand({ name }: { name: string }) {
   return (
     <span className="flex items-center gap-2.5">
-      <EnneadMark />
+      <EnneadIcon size={26} />
       <b className="text-[16px] font-bold tracking-[-0.02em]">{name}</b>
+      <span className="rounded-md border border-fd-primary/40 bg-fd-primary/10 px-1.5 py-px text-[10px] font-semibold tracking-[0.12em] text-fd-primary">
+        AI AGENTS
+      </span>
     </span>
   );
 }
