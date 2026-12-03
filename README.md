@@ -119,7 +119,7 @@ Live trading is off unless you follow the live page. Alpaca live has never been 
 
 ## Documentation
 
-The full documentation site is in [`apps/docs`](apps/docs). It is built with Fumadocs, styled in the Ennead theme, and runs to 74 pages: architecture, the agent crew, the trading engine, the ledger, live-trading gates, the API reference, operations and development.
+Read it online at **[rushabh.info/ennead.ai/docs](http://rushabh.info/ennead.ai/docs/)** (published from `main` by GitHub Pages). The source is in [`apps/docs`](apps/docs). It is built with Fumadocs, styled in the Ennead theme, and runs to 74 pages: architecture, the agent crew, the trading engine, the ledger, live-trading gates, the API reference, operations and development.
 
 ```bash
 cd apps/docs && pnpm install --frozen-lockfile && pnpm dev   # http://localhost:3000/docs

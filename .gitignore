@@ -27,3 +27,4 @@ next-env.d.ts
 .dev-logs/
 # simulator runtime state written by the account worker (DESK_SIM_STATE_DIR default)
 var/
+apps/docs/out/

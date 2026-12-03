@@ -17,7 +17,10 @@ export default function Layout({ children }: LayoutProps<'/'>) {
     <html lang="en" className={`${inter.variable} ${jetbrains.variable} font-sans`} suppressHydrationWarning>
       <body className="flex flex-col min-h-screen">
         {/* Light is the default theme, as in the desk itself */}
-        <RootProvider theme={{ defaultTheme: 'light', enableSystem: false }}>{children}</RootProvider>
+        <RootProvider
+          theme={{ defaultTheme: 'light', enableSystem: false }}
+          search={{ options: { type: 'static', api: `${process.env.NEXT_PUBLIC_BASE_PATH ?? ''}/api/search` } }}
+        >{children}</RootProvider>
       </body>
     </html>
   );

@@ -19,7 +19,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   if (!page) notFound();
 
   const MDX = page.data.body;
-  const markdownUrl = `${page.url}.md`;
+  // Static export: the markdown copy is a prebuilt file under /llms.mdx (no server rewrite).
+  const markdownUrl = `${process.env.NEXT_PUBLIC_BASE_PATH ?? ''}/llms.mdx${page.url}.md`;
 
   return (
     <DocsPage toc={page.data.toc} full={page.data.full}>
