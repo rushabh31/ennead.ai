@@ -604,6 +604,70 @@ pub async fn traded_runs(
     Ok(ids.into_iter().map(RunId::from_uuid).collect())
 }
 
+/// The clock's session as the overnight roll reads it (`run_session`), row locked.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClockSession {
+    pub session_start: DateTime<Utc>,
+    pub last_bar: u32,
+    pub terminal: bool,
+    pub hold_overnight: bool,
+}
+
+/// Locks the clock row of a wall-clock run and reads its session; `None` for a simulated clock
+/// (a fixture run never rolls).
+pub(crate) async fn lock_session(
+    tx: &mut Tx<'_>,
+    run: RunId,
+) -> Result<Option<ClockSession>, StorageError> {
+    let row: Option<(DateTime<Utc>, i32, bool, bool)> = sqlx::query_as(
+        "SELECT c.session_start, c.last_bar, c.terminal, r.hold_overnight
+           FROM desk.run_clock c JOIN desk.workflow_run r USING (tenant_id, run_id)
+          WHERE c.tenant_id = desk.current_tenant() AND c.run_id = $1 AND c.clock_kind = 'wall'
+          FOR UPDATE OF c",
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(
+        |(session_start, last_bar, terminal, hold_overnight)| ClockSession {
+            session_start,
+            last_bar: last_bar.unsigned_abs(),
+            terminal,
+            hold_overnight,
+        },
+    ))
+}
+
+/// Overnight-paper design 9: moves a held overnight run's wall clock to a new regular session
+/// (`bar = 0`, the session's own last bar, so a half day is right). Only the roll calls it. Between
+/// sessions nothing moves the clock: `market_tick` rests it at the last bar, and the run stays
+/// open while it holds shares.
+pub(crate) async fn set_session(
+    tx: &mut Tx<'_>,
+    run: RunId,
+    session_start: DateTime<Utc>,
+    last_bar: u32,
+) -> Result<(), StorageError> {
+    let last_bar =
+        i32::try_from(last_bar).map_err(|_| StorageError::Conflict("last_bar".into()))?;
+    let n = sqlx::query(
+        "UPDATE desk.run_clock SET session_start = $2, bar = 0, last_bar = $3, updated_at = now()
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND clock_kind = 'wall'
+            AND NOT terminal",
+    )
+    .bind(run.as_uuid())
+    .bind(session_start)
+    .bind(last_bar)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(StorageError::NotFound("run"))
+    }
+}
+
 /// What the wall-clock driver of a Market run reads after a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarketTick {

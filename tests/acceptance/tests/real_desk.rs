@@ -894,11 +894,11 @@ async fn item1_workspace_real_on_a_demo_database_exits_0_and_changes_nothing(own
 //    second poll the same day writes nothing; the same seed gives the same digest.
 // ---------------------------------------------------------------------------------------------
 
-/// considered: the 45 base symbols plus the four screener names outside it (AAAA, BBBB, CCCC,
+/// considered: the 100 base symbols plus the four screener names outside it (AAAA, BBBB, CCCC,
 /// PNNY; AAPL is in both, counted once). passed_filter: the five with full facts (PNNY fails on price, the other
 /// base symbols have no facts). calibrated: each of the five has a calibrated pair (backfilled
 /// from the venue's bars). with_edge: a seeded walk around 100.00 has none.
-const COUNTS: (i32, i32, i32, i32) = (49, 5, 5, 0);
+const COUNTS: (i32, i32, i32, i32) = (104, 5, 5, 0);
 
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn item2_first_loop_tick_scans_once_with_the_four_counts(owner: PgPool) {
@@ -1220,7 +1220,7 @@ async fn item5_an_excluded_symbol_is_never_watched_or_traded(owner: PgPool) {
 
 type Ohlc = (Decimal, Decimal, Decimal, Decimal);
 const SESSION_MINUTES: i64 = 60;
-const SESSIONS: i64 = 90;
+const SESSIONS: i64 = 180;
 
 fn flat(p: Decimal) -> Ohlc {
     (p, p, p, p)
@@ -1360,7 +1360,6 @@ struct PaperDesk {
     c: ConnectionId,
     router: axum::Router,
     open: DateTime<Utc>,
-    calibration: uuid::Uuid,
     fresh: CancellationToken,
     refresher: tokio::task::JoinHandle<()>,
 }
@@ -1408,7 +1407,7 @@ async fn paper_desk(owner: PgPool, authority: &str) -> PaperDesk {
     .await
     .unwrap();
     t.commit().await.unwrap();
-    let (calibration, _, _) = calibrate_aapl(&w, c).await;
+    calibrate_aapl(&w, c).await;
     let (fresh, refresher) = keep_fresh(&w, c);
     let router = api_router(role_pool(&w.owner, "desk_api").await);
     PaperDesk {
@@ -1416,7 +1415,6 @@ async fn paper_desk(owner: PgPool, authority: &str) -> PaperDesk {
         c,
         router,
         open,
-        calibration,
         fresh,
         refresher,
     }
@@ -1567,7 +1565,7 @@ async fn item4_supported_pair_is_watched_scanned_traded_and_booked(owner: PgPool
     let d = paper_desk(owner, "auto_paper").await;
     assert!(universe(&d.w.owner, d.c).await.is_empty());
 
-    // The day's discovery: AAPL is eligible with the stored calibration; nothing recalibrated.
+    // The day's discovery: AAPL is eligible with a supported calibration.
     let report = d.discover().await;
     assert!(report.scan_id.is_some());
     assert_eq!(
@@ -1581,12 +1579,24 @@ async fn item4_supported_pair_is_watched_scanned_traded_and_booked(owner: PgPool
         .find(|c| c.symbol == "AAPL")
         .unwrap();
     assert_eq!(aapl.state, "eligible", "{aapl:?}");
-    assert_eq!(aapl.calibration_id, Some(d.calibration));
     let status: Value = sqlx::query_scalar("SELECT source_status FROM desk.discovery_scan")
         .fetch_one(&d.w.owner)
         .await
         .unwrap();
-    assert_eq!(status["calibrate"], "ok: nothing due", "{status}");
+    // A paper mandate may run every Market version, so the scan calibrates AAPL for each one it
+    // has not yet covered; the eligible pair stays range-breakout@3, on a fresh calib@2 row.
+    assert!(
+        status["calibrate"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ok:")),
+        "{status}"
+    );
+    assert_eq!(
+        aapl.strategy_version_id.as_deref(),
+        Some(VERSION),
+        "{aapl:?}"
+    );
+    assert!(aapl.calibration_id.is_some(), "{aapl:?}");
     assert_eq!(
         universe(&d.w.owner, d.c).await,
         [("AAPL".to_string(), "discovery".to_string(), true)]

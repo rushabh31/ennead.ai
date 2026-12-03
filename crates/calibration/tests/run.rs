@@ -28,13 +28,27 @@ mod run {
             })
             .collect()
     }
+    static NO_PREV_CLOSES: std::collections::BTreeMap<NaiveDate, Decimal> =
+        std::collections::BTreeMap::new();
+    /// The statistics are tested on the calib@1 window (30 + 60 sessions): the window length is a
+    /// parameter, and these constructed series and the vector were built for it.
+    fn window_30_60() -> MethodParams {
+        MethodParams {
+            selection_sessions: 30,
+            evaluation_sessions: 60,
+            ..MethodParams::default()
+        }
+    }
     fn cost() -> CostModel {
         CostModel {
             half_spread_bp: Decimal::from(3),
             slippage_bp: Decimal::TWO,
             stop_slippage_bp: Decimal::from(5),
             fee_per_execution: Decimal::new(10, 2),
-            half_spread_source: "floor".into(),
+            half_spread_source: "default".into(),
+            half_spread_samples: 0,
+            half_spread_sessions: 0,
+            half_spread_percentile: Decimal::ZERO,
         }
     }
     fn trade(day: i64, x: Decimal) -> Trade {
@@ -76,6 +90,8 @@ mod run {
             cost: cost(),
             feed: "iex",
             universe_size: 1,
+            news: &[],
+            prev_closes: &NO_PREV_CLOSES,
         }
     }
     /// 390 one-minute bars: flat 100.00, a breakout close at bar 10, a winning entry bar 11.
@@ -127,7 +143,7 @@ mod run {
         let s = sessions(90);
         let p = pair(&m, &s, "SPY");
         let bt = backtest_of(90, positive);
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), Some(&bt)).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), Some(&bt)).unwrap();
         assert!(b.support_reasons.is_empty(), "{:?}", b.support_reasons);
         assert!(b.model_support);
         assert_eq!(b.ev_net, Some(Decimal::from(4)));
@@ -140,10 +156,10 @@ mod run {
         assert_eq!((b.selection_from, b.selection_to), (dd(0), dd(29)));
         assert_eq!((b.evaluation_from, b.evaluation_to), (dd(30), dd(89)));
         assert!(b.capacity_ok);
-        assert_eq!(b.method_version, "calib@1");
+        assert_eq!(b.method_version, "calib@2");
         assert_eq!(b.valid_until, s[89].close_at + Duration::days(7));
         // es95 is at least the stop floor, rounded up to the cent
-        let sf = stop_floor(&m, &cost(), &MethodParams::default()).unwrap();
+        let sf = stop_floor(&m, &cost(), &window_30_60()).unwrap();
         assert!(b.es95.unwrap() >= sf);
         assert!(b.stress_ratio.unwrap() >= Decimal::TWO);
         assert_eq!(b.manifest_digest, m.content_digest);
@@ -161,7 +177,7 @@ mod run {
                 Decimal::from(-2)
             }
         });
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), Some(&bt)).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), Some(&bt)).unwrap();
         assert!(!b.model_support);
         assert!(b.support_reasons.contains(&"selection_failed".to_string()));
         assert!(b.ev_net.unwrap() < Decimal::ZERO);
@@ -175,13 +191,13 @@ mod run {
         let p = pair(&m, &s, "SPY");
         // values that do not land on cents
         let bt = backtest_of(90, |i| Decimal::new(300 + (i % 7) * 13 + i, 3));
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), Some(&bt)).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), Some(&bt)).unwrap();
         let lb = b.lower_bound.unwrap();
         let es = b.es95.unwrap();
         assert!(lb.scale() <= 2 && es.scale() <= 2);
         assert!(b.stress_ratio.unwrap().scale() <= 4);
         // es95 never below the (unrounded) stop floor
-        let sf = stop_floor(&m, &cost(), &MethodParams::default()).unwrap();
+        let sf = stop_floor(&m, &cost(), &window_30_60()).unwrap();
         assert!(es >= sf);
         assert_eq!(
             es,
@@ -199,7 +215,7 @@ mod run {
         let bt = backtest_of(90, |i| {
             Decimal::new(100 + (i * 37) % 900, 2) - Decimal::new(250, 2)
         });
-        let params = MethodParams::default();
+        let params = window_30_60();
         let a = assess(&p, &params, 42, 1, &cal(90), Some(&bt)).unwrap();
         let a2 = assess(&p, &params, 42, 1, &cal(90), Some(&bt)).unwrap();
         assert_eq!(a, a2);
@@ -225,7 +241,7 @@ mod run {
         let bt = backtest_of(90, |i| {
             Decimal::new(100 + (i * 37) % 900, 2) - Decimal::new(250, 2)
         });
-        let params = MethodParams::default();
+        let params = window_30_60();
         let one = assess(&p, &params, 42, 1, &cal(90), Some(&bt)).unwrap();
         let ten = assess(&p, &params, 42, 10, &cal(90), Some(&bt)).unwrap();
         assert_eq!((one.family_size, ten.family_size), (1, 10));
@@ -265,7 +281,7 @@ mod run {
             pair(&m, &s, "BBB"),
             pair(&m, &s, "CCC"),
         ];
-        let params = MethodParams::default();
+        let params = window_30_60();
         let first = calibrate(&pairs, &params, 42, 0).unwrap();
         assert!(first.iter().all(|b| b.family_size == 3), "first job m = 3");
         let second = calibrate(&pairs, &params, 42, 3).unwrap();
@@ -287,7 +303,7 @@ mod run {
             close: Decimal::from(100),
             volume: 1000,
         };
-        let params = MethodParams::default();
+        let params = window_30_60();
         let mut s = sessions(90);
         for x in s.iter_mut() {
             x.bars = vec![bar.clone()];
@@ -310,7 +326,7 @@ mod run {
     #[test]
     fn each_support_reason_fires() {
         let m = manifest("trend-following");
-        let params = MethodParams::default();
+        let params = window_30_60();
         let check = |s: &[SessionBars], bt: &Backtest, cal_days: i64, want: &str| {
             let p = pair(&m, s, "SPY");
             let b = assess(&p, &params, 42, 1, &cal(cal_days), Some(bt)).unwrap();
@@ -377,7 +393,7 @@ mod run {
     #[test]
     fn boundary_values_pass() {
         let m = manifest("trend-following");
-        let params = MethodParams::default();
+        let params = window_30_60();
         let s = sessions(90);
         let p = pair(&m, &s, "SPY");
         let mut bt = backtest_of(90, positive);
@@ -408,7 +424,7 @@ mod run {
         m.relative_exit = None;
         let s = sessions(90);
         let p = pair(&m, &s, "SPY");
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), None).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), None).unwrap();
         assert!(!b.model_support);
         assert!(b.support_reasons.contains(&"no_exit_policy".to_string()));
         assert_eq!(
@@ -435,7 +451,7 @@ mod run {
             p10_bar_volume: 10_000,
             median_close: Decimal::from(100),
         };
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), Some(&bt)).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), Some(&bt)).unwrap();
         assert!(!b.model_support);
         assert_eq!(b.sample_size, 0);
         for r in ["too_few_trades", "too_few_sessions", "selection_failed"] {
@@ -450,7 +466,7 @@ mod run {
         let mut s = sessions(90);
         s.swap(5, 6);
         let p = pair(&m, &s, "SPY");
-        let e = calibrate(&[p], &MethodParams::default(), 42, 0).unwrap_err();
+        let e = calibrate(&[p], &window_30_60(), 42, 0).unwrap_err();
         assert!(matches!(e, CalibrationError::Unordered));
     }
 
@@ -461,7 +477,7 @@ mod run {
         let s = sessions(90);
         let out = calibrate(
             &[pair(&m, &s, "SPY"), pair(&m, &s, "QQQ")],
-            &MethodParams::default(),
+            &window_30_60(),
             42,
             0,
         )
@@ -473,7 +489,7 @@ mod run {
         );
         assert!(out.iter().all(|b| !b.model_support && b.family_size == 1));
         // prior family raises m, and is recorded
-        let out = calibrate(&[pair(&m, &s, "SPY")], &MethodParams::default(), 42, 7).unwrap();
+        let out = calibrate(&[pair(&m, &s, "SPY")], &window_30_60(), 42, 7).unwrap();
         assert_eq!(out[0].family_size, 7);
     }
 
@@ -482,7 +498,7 @@ mod run {
         // goes through engine::backtest (package A): flat, quote-less sessions give no signal at all
         let m = manifest("event-continuation-6");
         let s = sessions(90);
-        let out = calibrate(&[pair(&m, &s, "SPY")], &MethodParams::default(), 42, 0).unwrap();
+        let out = calibrate(&[pair(&m, &s, "SPY")], &window_30_60(), 42, 0).unwrap();
         assert!(!out[0].model_support);
         assert_eq!(out[0].sample_size, 0);
     }
@@ -492,12 +508,12 @@ mod run {
         let m = manifest("trend-following");
         for n in [0, 1] {
             let s = sessions(n);
-            let e = calibrate(&[pair(&m, &s, "SPY")], &MethodParams::default(), 42, 0);
+            let e = calibrate(&[pair(&m, &s, "SPY")], &window_30_60(), 42, 0);
             assert!(e.is_err() || m.relative_exit.is_some());
             let bt = backtest_of(n, positive);
             assert!(assess(
                 &pair(&m, &s, "SPY"),
-                &MethodParams::default(),
+                &window_30_60(),
                 42,
                 1,
                 &cal(n),
@@ -532,9 +548,9 @@ mod run {
             }
         });
         bt.trades[0].net_per_reserved = dec("a_loss");
-        let b = assess(&p, &MethodParams::default(), 42, 1, &cal(90), Some(&bt)).unwrap();
+        let b = assess(&p, &window_30_60(), 42, 1, &cal(90), Some(&bt)).unwrap();
         assert_eq!(
-            stop_floor(&m, &p.cost, &MethodParams::default()).unwrap(),
+            stop_floor(&m, &p.cost, &window_30_60()).unwrap(),
             dec("stop_floor")
         );
         assert_eq!(b.ev_net, Some(dec("ev_net")));

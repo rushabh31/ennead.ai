@@ -26,6 +26,11 @@ pub struct Parameter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRules {
     pub regular_session_only: bool,
+    /// Optional (overnight-paper design, L-1): the version may hold a position past the session
+    /// close. Absent (false) is never serialised, so existing manifests keep their bytes. Parsed
+    /// only: no execution path reads it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_overnight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +116,10 @@ pub struct RelativeExitPolicy {
     /// bytes and their fixed trailing level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chandelier: Option<RelativeChandelier>,
+    /// Optional time stop in whole sessions after entry, 1..=10 (overnight-paper design, L-1).
+    /// Absent is never serialised. Parsed and bounded only: no execution path reads it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_stop_after_entry_sessions: Option<u32>,
 }
 
 /// ATR chandelier trail (LeBeau): at each bar close of a held Market position the trailing level
@@ -293,6 +302,43 @@ impl StrategyManifest {
                     return invalid(&format!("relative_exit.{e}"));
                 }
             }
+            if rel
+                .time_stop_after_entry_sessions
+                .is_some_and(|n| !(1..=10).contains(&n))
+            {
+                return invalid("relative_exit.time_stop_after_entry_sessions must be in [1, 10]");
+            }
+        }
+        // Overnight-paper design 3: both fields or neither; a held-overnight version counts its
+        // time stop in sessions only (minutes 0), has no chandelier (it needs minute bars), never
+        // runs on a fixture (the simulator stays intraday), and holds as long as the daily engine
+        // simulates (`max_hold_sessions`, calibration::daily).
+        let sessions = self
+            .relative_exit
+            .as_ref()
+            .and_then(|r| r.time_stop_after_entry_sessions);
+        if self.session_rules.hold_overnight != sessions.is_some() {
+            return invalid(
+                "session_rules.hold_overnight and relative_exit.time_stop_after_entry_sessions go together",
+            );
+        }
+        if let (Some(rel), Some(n)) = (&self.relative_exit, sessions) {
+            if rel.time_stop_after_entry_minutes != 0 {
+                return invalid("an overnight version needs time_stop_after_entry_minutes 0");
+            }
+            if rel.chandelier.is_some() {
+                return invalid("an overnight version cannot have a chandelier");
+            }
+            if self.runs_on(RunSource::Fixture) {
+                return invalid("an overnight version never runs on a fixture");
+            }
+            if self
+                .parameters
+                .get("max_hold_sessions")
+                .is_some_and(|p| p.value != Decimal::from(n))
+            {
+                return invalid("time_stop_after_entry_sessions must equal max_hold_sessions");
+            }
         }
         Ok(())
     }
@@ -407,4 +453,93 @@ pub fn load_manifests_for(
         )));
     }
     Ok(manifests)
+}
+
+#[cfg(test)]
+mod overnight_tests {
+    //! Overnight-paper design 3: the load rules of `hold_overnight` and
+    //! `time_stop_after_entry_sessions`. Manifests are built in memory from the on-disk
+    //! `daily-reversal@1`; nothing under `strategies/` is written.
+    use super::*;
+
+    fn daily_reversal() -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../strategies/market/daily-reversal/manifest.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn check(v: serde_json::Value) -> Result<(), StrategyError> {
+        serde_json::from_value::<StrategyManifest>(v)
+            .unwrap()
+            .check()
+    }
+
+    #[test]
+    fn the_swing_manifest_is_an_overnight_version() {
+        let v = daily_reversal();
+        assert_eq!(v["session_rules"]["hold_overnight"], true);
+        assert_eq!(v["relative_exit"]["time_stop_after_entry_sessions"], 5);
+        assert_eq!(v["relative_exit"]["time_stop_after_entry_minutes"], 0);
+        check(v).unwrap();
+    }
+
+    #[test]
+    fn one_field_without_the_other_is_refused() {
+        let mut v = daily_reversal();
+        v["relative_exit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("time_stop_after_entry_sessions");
+        assert!(check(v).is_err(), "hold_overnight without sessions");
+        let mut v = daily_reversal();
+        v["session_rules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hold_overnight");
+        assert!(check(v).is_err(), "sessions without hold_overnight");
+    }
+
+    #[test]
+    fn minutes_other_than_zero_are_refused() {
+        let mut v = daily_reversal();
+        v["relative_exit"]["time_stop_after_entry_minutes"] = 390.into();
+        assert!(check(v).is_err());
+    }
+
+    #[test]
+    fn a_chandelier_is_refused() {
+        let mut v = daily_reversal();
+        v["relative_exit"]["chandelier"] = serde_json::json!({ "atr_period": 14, "atr_mult": "3" });
+        assert!(check(v).is_err());
+    }
+
+    #[test]
+    fn a_fixture_run_source_is_refused() {
+        let mut v = daily_reversal();
+        v["run_sources"] = serde_json::json!(["fixture", "market"]);
+        assert!(check(v).is_err());
+    }
+
+    #[test]
+    fn sessions_must_match_the_daily_engine_hold() {
+        let mut v = daily_reversal();
+        v["relative_exit"]["time_stop_after_entry_sessions"] = 4.into();
+        assert!(check(v).is_err());
+    }
+
+    #[test]
+    fn a_malformed_value_is_a_load_error_never_a_default() {
+        for bad in [serde_json::json!(0), serde_json::json!(11)] {
+            let mut v = daily_reversal();
+            v["relative_exit"]["time_stop_after_entry_sessions"] = bad;
+            v["parameters"]["max_hold_sessions"]["value"] = "11".into();
+            assert!(check(v).is_err());
+        }
+        let mut v = daily_reversal();
+        v["relative_exit"]["time_stop_after_entry_sessions"] = "5".into();
+        assert!(serde_json::from_value::<StrategyManifest>(v).is_err());
+        let mut v = daily_reversal();
+        v["session_rules"]["hold_overnight"] = "yes".into();
+        assert!(serde_json::from_value::<StrategyManifest>(v).is_err());
+    }
 }

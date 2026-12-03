@@ -182,7 +182,7 @@ async fn desk(owner: PgPool) -> Desk {
            evaluation_to, data_digest, family_size, signals, unfilled, selection_trades,
            sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio,
            model_support, capacity_ok, lambda, reserved_capital, valid_until)
-         VALUES ($1, $2, $3, 'cal-test0001', $4, 'AAPL', $5, 'sha256:m', 'calib@1', '{}',
+         VALUES ($1, $2, $3, 'cal-test0001', $4, 'AAPL', $5, 'sha256:m', 'calib@2', '{}',
            '{\"fee_per_execution\":\"0.50\"}', 42, 'iex', 1, '2026-06-01', '2026-11-28',
            '2026-06-01', '2026-07-10', '2026-07-11', '2026-11-28', 'sha256:d', 1, 90, 5, 30, 60,
            40, 12, 5, 20, 10, 2, true, true, 0.10, 2000, now() + interval '7 days')",

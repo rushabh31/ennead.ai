@@ -43,8 +43,9 @@ pub enum CalibrateAction {
     },
 }
 
-/// Calendar days of history asked for when `--from` is omitted: about 90 sessions plus holidays.
-const DEFAULT_LOOKBACK_DAYS: u64 = 150;
+/// Calendar days of history asked for when `--from` is omitted: about 180 sessions (calib@2) plus
+/// weekends and holidays.
+const DEFAULT_LOOKBACK_DAYS: u64 = 270;
 
 fn dec_or_dash<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "-".into(), |d| d.to_string())
@@ -114,6 +115,9 @@ pub async fn run(cmd: CalibrateCmd) -> anyhow::Result<()> {
     let from = cmd
         .from
         .unwrap_or_else(|| to - chrono::Days::new(DEFAULT_LOOKBACK_DAYS));
+    if !cmd.no_backfill {
+        backfill_news(&cfg, &ctx, &cmd.symbols, from, to).await;
+    }
     let args = account_worker::calibrate::CalibrateArgs {
         tenant: ctx.tenant,
         connection: ctx.connection,
@@ -145,6 +149,50 @@ pub async fn run(cmd: CalibrateCmd) -> anyhow::Result<()> {
     }
     // "No pair has support" is a normal result; only a data or storage error exits non-zero.
     Ok(())
+}
+
+/// News history for the symbols and window about to be calibrated (finding-edge 4.1), a day
+/// before `from` too (pre-open stories count at the open). A failure warns and the calibration
+/// goes on with the news already stored. Alpaca news history has never been exercised against the
+/// real service.
+async fn backfill_news(
+    cfg: &account_worker::WorkerConfig,
+    ctx: &account_worker::calibrate::Context,
+    symbols: &[String],
+    from: NaiveDate,
+    to: NaiveDate,
+) {
+    let run = async {
+        let client = account_worker::news_backfill::alpaca_client(cfg)?;
+        let symbols = if symbols.is_empty() {
+            let mut t = storage::tx::scoped_read(&ctx.pool, ctx.tenant).await?;
+            let u = storage::market_data::universe(&mut t, ctx.connection).await?;
+            t.commit().await?;
+            u.symbols().to_vec()
+        } else {
+            symbols.iter().map(|s| s.trim().to_uppercase()).collect()
+        };
+        let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        account_worker::news_backfill::backfill(
+            &ctx.pool,
+            ctx.tenant,
+            ctx.connection,
+            &client,
+            &symbols,
+            midnight(from - chrono::Days::new(1)),
+            midnight(to + chrono::Days::new(1)),
+        )
+        .await
+    };
+    match run.await {
+        Ok(r) => eprintln!(
+            "news backfill: {} calls, {} items read, {} new rows",
+            r.calls, r.read, r.stored
+        ),
+        Err(e) => eprintln!(
+            "warning: news backfill failed ({e}); calibrating with the news already stored"
+        ),
+    }
 }
 
 #[cfg(test)]

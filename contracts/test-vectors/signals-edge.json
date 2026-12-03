@@ -1,0 +1,472 @@
+{
+ "_doc": "Golden values for finding-edge design 5.2 (docs/superpowers/specs/2026-12-03-finding-edge-design.md): strategy::signals::{intraday_momentum,news_reaction}::signal(manifest, bars, features). Hand-derived; asserted by crates/strategy/tests/{intraday_momentum,news_reaction}.rs. Do not re-derive in a test. `params` are the manifest parameter values (read with market_run::usize_param / dec_param: an absent or malformed value is unsupported_implementation:<implementation>, never a default); `features` are FeatureSet values by name; `bars` are runs [from_bar, to_bar, close] of closed session bars (any volume, open = high = low = close). `expected` is a Signal (side enter_long or hold, reason_codes exactly `reasons`; strength not asserted) or the abstain code (MarketSignalAbstain::code()). Check order: parameters, then features (in the order listed below), then the rules in order; the first failing rule is the only reason. intraday_momentum: parameter min_open_return_bp (decimal); feature open_return_bp; rules: the last bar is bar 359 (closes 15:30 New York) else not_signal_time; open_return_bp > min_open_return_bp else open_return_below_min; a bar with bar <= 149 exists (the price at 12:00 is the close of the last such bar) else no_midday_price; close of bar 359 >= that price else midday_return_negative; enter reason intraday_momentum. news_reaction: parameters max_news_age_min (whole number > 0), min_reaction_bp, min_relative_volume (decimals); features news_age_min, news_reaction_bp, relative_volume; rules: news_age_min <= max_news_age_min else news_too_old; news_reaction_bp >= min_reaction_bp else reaction_below_min; relative_volume >= min_relative_volume else relative_volume_below_min; enter reason news_reaction. The headline stays vendor_reported; it is never relabelled issuer-confirmed.",
+ "intraday_momentum": [
+  {
+   "name": "enters_on_a_strong_open_and_a_rising_afternoon",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["intraday_momentum"]
+   }
+  },
+  {
+   "name": "open_return_equal_to_min_holds",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "10"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["open_return_below_min"]
+   }
+  },
+  {
+   "name": "open_return_just_above_min_enters",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "10.01"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["intraday_momentum"]
+   }
+  },
+  {
+   "name": "flat_afternoon_enters",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 359, "100.00"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["intraday_momentum"]
+   }
+  },
+  {
+   "name": "falling_afternoon_holds",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "99.99"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["midday_return_negative"]
+   }
+  },
+  {
+   "name": "midday_price_is_the_last_close_at_or_before_noon",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 100, "100.00"],
+    [200, 359, "100.10"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["intraday_momentum"]
+   }
+  },
+  {
+   "name": "no_bar_by_noon_holds",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [200, 359, "100.10"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["no_midday_price"]
+   }
+  },
+  {
+   "name": "before_fifteen_thirty_holds",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 358, "100.20"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["not_signal_time"]
+   }
+  },
+  {
+   "name": "after_fifteen_thirty_holds",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 360, "100.20"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["not_signal_time"]
+   }
+  },
+  {
+   "name": "negative_min_is_a_valid_parameter",
+   "params": {
+    "min_open_return_bp": "-20"
+   },
+   "features": {
+    "open_return_bp": "-10"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["intraday_momentum"]
+   }
+  },
+  {
+   "name": "missing_parameter_is_unsupported",
+   "params": {},
+   "features": {
+    "open_return_bp": "25"
+   },
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:intraday_momentum"
+   }
+  },
+  {
+   "name": "missing_feature_is_unavailable",
+   "params": {
+    "min_open_return_bp": "10"
+   },
+   "features": {},
+   "bars": [
+    [0, 149, "100.00"],
+    [150, 359, "100.20"]
+   ],
+   "expected": {
+    "abstain": "feature_unavailable:open_return_bp"
+   }
+  }
+ ],
+ "news_reaction": [
+  {
+   "name": "enters_on_a_fresh_strong_story",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["news_reaction"]
+   }
+  },
+  {
+   "name": "age_at_max_enters",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "15",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["news_reaction"]
+   }
+  },
+  {
+   "name": "age_over_max_holds",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "16",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["news_too_old"]
+   }
+  },
+  {
+   "name": "reaction_at_min_enters",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "30",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["news_reaction"]
+   }
+  },
+  {
+   "name": "reaction_below_min_holds",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "29.99",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["reaction_below_min"]
+   }
+  },
+  {
+   "name": "falling_price_holds",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "-45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["reaction_below_min"]
+   }
+  },
+  {
+   "name": "relative_volume_at_min_enters",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "2"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": ["news_reaction"]
+   }
+  },
+  {
+   "name": "relative_volume_below_min_holds",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "1.99"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["relative_volume_below_min"]
+   }
+  },
+  {
+   "name": "first_failing_rule_is_reported",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "16",
+    "news_reaction_bp": "29.99",
+    "relative_volume": "1.99"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": ["news_too_old"]
+   }
+  },
+  {
+   "name": "missing_relative_volume_is_unavailable",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "abstain": "feature_unavailable:relative_volume"
+   }
+  },
+  {
+   "name": "no_recent_story_is_unavailable",
+   "params": {
+    "max_news_age_min": "15",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {},
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "abstain": "feature_unavailable:news_age_min"
+   }
+  },
+  {
+   "name": "fractional_max_age_is_unsupported",
+   "params": {
+    "max_news_age_min": "15.5",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:news_reaction"
+   }
+  },
+  {
+   "name": "zero_max_age_is_unsupported",
+   "params": {
+    "max_news_age_min": "0",
+    "min_reaction_bp": "30",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:news_reaction"
+   }
+  },
+  {
+   "name": "missing_min_reaction_is_unsupported",
+   "params": {
+    "max_news_age_min": "15",
+    "min_relative_volume": "2"
+   },
+   "features": {
+    "news_age_min": "5",
+    "news_reaction_bp": "45",
+    "relative_volume": "3"
+   },
+   "bars": [
+    [0, 30, "100.00"]
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:news_reaction"
+   }
+  }
+ ]
+}

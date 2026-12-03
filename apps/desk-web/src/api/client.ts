@@ -90,6 +90,7 @@ export const routes: Record<OperationId, readonly [Method, string, true?]> = {
   patchMandate: ['PATCH', '/v1/mandates/{mandateId}'],
   activateMandate: ['POST', '/v1/mandates/{mandateId}/activate', true],
   setMandatePaused: ['POST', '/v1/mandates/{mandateId}/pause'],
+  setMandateExploration: ['POST', '/v1/mandates/{mandateId}/exploration'],
   resetLossLimits: ['POST', '/v1/mandates/{mandateId}/reset-loss-limits', true],
   startRun: ['POST', '/v1/mandates/{mandateId}/runs', true],
   listRuns: ['GET', '/v1/accounts/{accountId}/runs'],

@@ -1,6 +1,6 @@
 {
   "_doc": "Golden values for the market calibration statistics (docs/superpowers/specs/2026-12-01-market-calibration-design.md section 4.6). Hand-derived; asserted by crates/calibration/tests/{stats,run}.rs. Do not re-derive in a test.",
-  "method_version": "calib@1",
+  "method_version": "calib@2",
   "cluster_mean": {
     "series": [
       [

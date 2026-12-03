@@ -991,14 +991,17 @@ fn plan(input: &RoomInput, f: &Facts) -> Option<PlanDto> {
         let price = |l: &PlanLevelDto| l.price.parse::<Decimal>().unwrap_or_default();
         price(b).cmp(&price(a))
     });
-    let out_by = bar_label_et(policy.time_stop_bar);
+    // Overnight (design 5): the session time stop is read first; no calendar here, so it is said
+    // in sessions, never as a guessed date.
+    let out_by = execution::plan::session_time_limit(policy)
+        .unwrap_or_else(|| format!("{} ET", bar_label_et(policy.time_stop_bar)));
     let mut revisions = vec![PlanRevisionDto {
         revision: 1,
         bar: proposed,
         text: match target2 {
             Some(t2) => format!(
                 "Plan v1: buy up to {} shares at a {} limit. Stop {}. Sell {} at {} and the rest \
-                 at {}, or exit the rest on a close at or below {}{}. Out by {out_by} ET.",
+                 at {}, or exit the rest on a close at or below {}{}. Out by {out_by}.",
                 p.quantity,
                 usd(p.limit_price),
                 usd(stop),
@@ -1010,7 +1013,7 @@ fn plan(input: &RoomInput, f: &Facts) -> Option<PlanDto> {
             ),
             None => format!(
                 "Plan v1: buy up to {} shares at a {} limit. Stop {}. Sell {} at {}, then exit \
-                 the rest on a close at or below {}{}. Out by {out_by} ET.",
+                 the rest on a close at or below {}{}. Out by {out_by}.",
                 p.quantity,
                 usd(p.limit_price),
                 usd(stop),
@@ -1042,11 +1045,14 @@ fn plan(input: &RoomInput, f: &Facts) -> Option<PlanDto> {
         "The price trades at or below the {} stop",
         usd(stop)
     ));
-    invalidations.push(format!("It is still open at {out_by} ET"));
+    invalidations.push(match policy.time_stop_session {
+        Some(_) => format!("It is still held at {out_by}"),
+        None => format!("It is still open at {out_by}"),
+    });
     Some(PlanDto {
         revision,
         time_limit_bar: policy.time_stop_bar,
-        time_limit_label: format!("{out_by} ET"),
+        time_limit_label: out_by,
         levels,
         revisions,
         invalidations,
@@ -1645,7 +1651,13 @@ fn risk_now(input: &RoomInput) -> Option<RiskNowDto> {
     let crew_stop = input.extras.crew_stop.unwrap_or(p.stop_trigger);
     let crew_stress = input.extras.crew_stress_exit.unwrap_or(p.stress_exit_price);
     let gap_offset = crew_stop - crew_stress;
-    let gap_price = stop - gap_offset;
+    // An overnight position's gap stress does not follow the stop: a tighter stop never shrinks it
+    // (same rule as risk::negotiate).
+    let gap_price = if p.exit_policy.time_stop_session.is_some() {
+        (stop - gap_offset).min(crew_stress)
+    } else {
+        stop - gap_offset
+    };
     let q = Decimal::from(held);
     Some(RiskNowDto {
         held_qty: held,

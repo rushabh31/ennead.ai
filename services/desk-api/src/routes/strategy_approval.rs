@@ -60,6 +60,16 @@ async fn approve_strategy_version(
     ApiJson(body): ApiJson<ApproveBody>,
 ) -> ApiResult<Json<StrategyApprovalView>> {
     principal.require(APPROVE_SCOPE)?;
+    // Overnight-paper design 10, the API lock point: an overnight version is never live, so it
+    // is never approved for live. Unreadable manifests count as overnight; an id with no manifest
+    // on disk is left to storage (404 when unknown) and to `check_strategy` at the live gate.
+    let overnight = crate::routes::mandates::overnight_manifests(&state).is_none_or(|all| {
+        all.iter()
+            .any(|m| m.strategy_version_id == id && m.session_rules.hold_overnight)
+    });
+    if overnight {
+        return Err(crate::routes::mandates::overnight_refusal().into());
+    }
     let key = key.required()?;
     let view = sa::approve(
         &state.pool,

@@ -3,11 +3,13 @@
 //! Compose stack.
 mod api;
 mod calibrate;
+mod calibrate_daily;
 mod compose;
 mod discover;
 mod init;
 mod live;
 mod migrate;
+mod news_backfill;
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
@@ -138,6 +140,9 @@ enum Command {
     /// Market calibration: replay Market strategies over stored history and store the result.
     /// Writes calibrations only; it never starts a run, approves anything or sends an order.
     Calibrate(calibrate::CalibrateCmd),
+    /// Daily-bar calibration (calib-d@1): backfill adjusted IEX daily bars and calibrate the daily
+    /// strategies. Calibration only; it never starts a run, approves anything or sends an order.
+    CalibrateDaily(calibrate_daily::CalibrateDailyCmd),
     /// Real market data (BE-MARKET): the universe and feed status of an Alpaca connection, and
     /// one ingest poll. Nothing here places an order.
     Market {
@@ -238,6 +243,9 @@ enum MarketAction {
         #[arg(long, value_parser = ["alpaca-paper", "alpaca-live"], default_value = "alpaca-paper")]
         gateway: String,
     },
+    /// Store Alpaca news history for the symbols a calibration replays (one symbol, one week a
+    /// call). Writes news rows only; never starts a run or sends an order.
+    NewsBackfill(news_backfill::NewsBackfillCmd),
 }
 
 #[derive(Subcommand)]
@@ -478,6 +486,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             result?;
         }
         Command::Calibrate(cmd) => calibrate::run(cmd).await?,
+        Command::CalibrateDaily(cmd) => calibrate_daily::run(cmd).await?,
         Command::Market {
             action: MarketAction::PollOnce { gateway },
         } => {
@@ -493,6 +502,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     dry_run,
                 },
         } => discover::run(connection, dry_run).await?,
+        Command::Market {
+            action: MarketAction::NewsBackfill(cmd),
+        } => news_backfill::run(cmd).await?,
         Command::Market { action } => {
             let api = api::Api::connect(&compose).await?;
             let result = match action {
@@ -508,7 +520,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     action: UniverseAction::Show { connection },
                 } => api::show_universe(&api, connection).await,
                 MarketAction::Status { connection } => api::market_status(&api, connection).await,
-                MarketAction::PollOnce { .. } | MarketAction::Discover { .. } => {
+                MarketAction::PollOnce { .. }
+                | MarketAction::Discover { .. }
+                | MarketAction::NewsBackfill(_) => {
                     unreachable!("handled above")
                 }
             };

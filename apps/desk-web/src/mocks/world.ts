@@ -80,6 +80,10 @@ export interface MandateRec {
   status: 'draft' | 'active';
   /** the strategy versions the mandate pins (A §4.1); absent = the world's default for its strategy */
   versions?: string[];
+  /** finding edge 7: the paper-only exploration lane (absent = off) */
+  exploration?: boolean;
+  /** SW2: `policy.overnight_exposure`, paper only (absent = off) */
+  overnight?: boolean;
 }
 
 /** A person's plan change stored on approval (`desk.decision_amendment`), in cents. */

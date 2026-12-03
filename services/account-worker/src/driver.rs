@@ -145,6 +145,33 @@ async fn market_step(ctx: &WorkerCtx, tenant: TenantId, run: RunState) -> anyhow
             return Ok(Step::Done);
         }
         dispatch::drain(ctx, tenant, account).await?;
+        // Overnight-paper design 9: once fills the worker missed are booked (a stop filled
+        // overnight leaves the run flat, and a flat run never rolls), a held overnight run rolls
+        // into every session that opened since its clock's, one row each, so a time stop overdue
+        // after downtime is due at once. Intraday runs roll nothing.
+        let rolled = storage::run_session::roll_due_fenced(
+            &ctx.pool,
+            tenant,
+            account,
+            epoch,
+            run.run_id,
+            ctx.clock.now(),
+        )
+        .await?;
+        let tick = if rolled > 0 {
+            corporate_actions_after_roll(ctx, tenant, run.run_id).await;
+            storage::clock::market_tick_fenced(
+                &ctx.pool,
+                tenant,
+                account,
+                epoch,
+                run.run_id,
+                ctx.clock.now(),
+            )
+            .await?
+        } else {
+            tick
+        };
         let run = storage::clock::run_state(&ctx.pool, tenant, run.run_id).await?;
         supervisor::run_close(ctx, tenant, &run, tick.closed_bar).await?;
         let run = storage::clock::run_state(&ctx.pool, tenant, run.run_id).await?;
@@ -169,6 +196,55 @@ async fn market_step(ctx: &WorkerCtx, tenant: TenantId, run: RunState) -> anyhow
         crate::release(ctx, account).await;
     }
     result
+}
+
+/// How far ahead the read after a roll looks for ex-dates: past the longest hold (10 sessions)
+/// plus one, in calendar days.
+const CORPORATE_ACTION_DAYS: u64 = 16;
+
+/// Overnight-paper design 8: after a roll, the held symbol's corporate actions are read so the
+/// supervisor sees an ex-date before it arrives. Never blocks the step: a failed read is logged,
+/// and the supervisor treats a missing read as a reason to exit before an ex-date, not to hold.
+/// The Alpaca corporate-actions path was never exercised against the real service.
+async fn corporate_actions_after_roll(ctx: &WorkerCtx, tenant: TenantId, run: RunId) {
+    let data = ctx.cfg.alpaca.as_ref().map(|a| {
+        brokers::alpaca_data::AlpacaDataClient::new(
+            brokers::alpaca_data::AlpacaDataConfig::new(
+                brokers::alpaca_data::AlpacaDataVenue::Paper,
+                a.key_id.clone(),
+                a.secret.clone(),
+            ),
+            ctx.clock.clone(),
+        )
+    });
+    let result = match data {
+        Some(Ok(data)) => read_after_roll(&ctx.pool, &data, tenant, run, ctx.clock.now()).await,
+        Some(Err(e)) => Err(e.into()),
+        None => Err(anyhow::anyhow!("no Alpaca paper configuration")),
+    };
+    if let Err(e) = result {
+        tracing::warn!(%run, error = %e, "corporate-action read after the session roll failed");
+    }
+}
+
+/// Reads the corporate actions of `run`'s symbol from its connection, from today (New York)
+/// through today plus [`CORPORATE_ACTION_DAYS`].
+pub(crate) async fn read_after_roll(
+    pool: &sqlx::PgPool,
+    data: &brokers::alpaca_data::AlpacaDataClient,
+    tenant: TenantId,
+    run: RunId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<crate::corporate_actions::ReadReport> {
+    let (connection, symbol) = storage::run_session::market_source(pool, tenant, run)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("run {run} is not a Market run"))?;
+    let today = now
+        .with_timezone(&domain::live::us_eastern_offset(now.date_naive()))
+        .date_naive();
+    let through = today + chrono::Days::new(CORPORATE_ACTION_DAYS);
+    crate::corporate_actions::read_once(pool, data, tenant, connection, &[symbol], now, through)
+        .await
 }
 
 /// Drives one run until its clock ends or the worker shuts down.
@@ -282,5 +358,84 @@ mod tests {
         let (_, processed) = step(&ctx, w.tenant(), run.id, Some(12)).await.unwrap();
         assert_eq!(processed, Some(13));
         assert_eq!(bar(&w, &run).await, 13, "then the clock moves on");
+    }
+
+    /// Overnight-paper design 8 and 9: after a roll the held symbol's corporate actions are read
+    /// from its connection through today plus 16 days; a refused read is an error the caller
+    /// only logs, and it stores nothing.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn after_a_roll_the_held_symbols_corporate_actions_are_read(owner: PgPool) {
+        use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let w = world(owner).await;
+        let run = w.run(2001, 11, "approved").await;
+        // A Market run of AAPL on the paper connection (test setup only; the run source is
+        // frozen by a trigger the owner lifts here).
+        let mut o = w.owner.begin().await.unwrap();
+        for sql in [
+            "SET LOCAL session_replication_role = replica",
+            "UPDATE desk.workflow_run SET run_source = 'market', fixture = NULL,
+                    market_symbol = 'AAPL',
+                    market_connection_id = (SELECT connection_id FROM desk.broker_connection
+                                             WHERE broker = 'alpaca' AND environment = 'paper'
+                                             ORDER BY connection_id LIMIT 1)",
+            "SET LOCAL session_replication_role = origin",
+        ] {
+            sqlx::query(sql).execute(&mut *o).await.unwrap();
+        }
+        o.commit().await.unwrap();
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-03T15:00:00Z".parse().unwrap();
+        let client = |server: &MockServer| {
+            AlpacaDataClient::new(
+                AlpacaDataConfig {
+                    data_url: server.uri(),
+                    trading_url: server.uri(),
+                    allow_loopback_for_tests: true,
+                    ..AlpacaDataConfig::new(AlpacaDataVenue::Paper, "PK".into(), "s".into())
+                },
+                Arc::new(domain::time::FixedClock(now)),
+            )
+            .unwrap()
+        };
+
+        let ok = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/corporate-actions"))
+            .and(query_param("symbols", "AAPL"))
+            .and(query_param("start", "2026-12-03"))
+            .and(query_param("end", "2026-12-19"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "corporate_actions": {"cash_dividends": [
+                    {"symbol": "AAPL", "rate": 0.26, "ex_date": "2026-12-10"}
+                ]},
+                "next_page_token": null
+            })))
+            .expect(1)
+            .mount(&ok)
+            .await;
+        let report = read_after_roll(&w.pool, &client(&ok), w.tenant(), run.id, now)
+            .await
+            .unwrap();
+        assert_eq!((report.symbols_read, report.actions_stored), (1, 1));
+
+        let refused = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&refused)
+            .await;
+        let next = now + chrono::Duration::days(1);
+        assert!(
+            read_after_roll(&w.pool, &client(&refused), w.tenant(), run.id, next)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            w.count("SELECT count(*) FROM desk.corporate_action_read")
+                .await,
+            1,
+            "the refused read stored nothing"
+        );
     }
 }

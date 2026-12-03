@@ -9,6 +9,7 @@ import { trackStream } from '../state/streams';
 import { api, attempt, download, etClock, m, minus, openRun, signOf, sm } from '../screens/book/data';
 import { openDialog } from '../shell/dialog';
 import { EnvPill, Btn, Empty, Notice, Pill, Row, Table } from '../ui/primitives';
+import { EXPLORATION_LABEL } from '../room/RunHead';
 
 type Receipt = Schemas['receipt.v1'];
 
@@ -61,13 +62,27 @@ function ReceiptPill({ r }: { r: Receipt }) {
   return <span className={'pill ' + (r.simulation_label.startsWith('Live') ? 'warn' : 'teal')}>{r.simulation_label}</span>;
 }
 
+/** Finding edge 7 (X-1): an exploration run's receipt is never presented as edge or profit. */
+function LanePill({ r }: { r: Receipt }) {
+  return r.lane === 'exploration' ? <span className="pill warn">{EXPLORATION_LABEL}</span> : null;
+}
+
+/** "2026-12-01": a fill's New York session date, matching etClock's zone. */
+const ET_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+
+/** Overnight-paper design 11: " · 2 sessions held (2026-12-01 to 2026-12-03)"; the dates are the server's, as sent. */
+const heldText = (o: NonNullable<Receipt['overnight']>) =>
+  ' · ' + o.sessions_held + ' sessions held (' + o.entry_date + ' to ' + (o.exit_date ?? 'open') + ')';
+
 function Closed({ r, runId }: { r: Receipt; runId: string }) {
   const fills = r.fills ?? [];
+  const o = r.overnight;
   return (
     <>
       <ReceiptPill r={r} />
+      <LanePill r={r} />
       {isProvisional(r.status) ? <ProvisionalPill /> : null}
-      <Pill>{r.unique_executions + ' unique fills'}</Pill>
+      <Pill>{r.unique_executions + ' unique fills' + (o ? heldText(o) : '')}</Pill>
       <Pill>{r.open_quantity + ' shares held'}</Pill>
       <FinalLater r={r} />
       <div className="receipt-tot">
@@ -114,7 +129,8 @@ function Closed({ r, runId }: { r: Receipt; runId: string }) {
           numCols={[2, 3]}
           rowKeys={fills.map((f) => f.execution_id)}
           rows={fills.map((f) => [
-            etClock(f.venue_time),
+            // an overnight receipt spans sessions: its fill times carry the date
+            (o ? ET_DATE.format(new Date(f.venue_time)) + ' ' : '') + etClock(f.venue_time),
             f.side.toLowerCase() === 'buy' ? 'Buy' : 'Sell',
             <span className="mono">{f.quantity}</span>,
             <span className="mono">{m(f.price)}</span>,
@@ -130,6 +146,7 @@ function Kept({ r, runId }: { r: Receipt; runId: string }) {
   return (
     <>
       <ReceiptPill r={r} />
+      <LanePill r={r} />
       {isProvisional(r.status) ? <ProvisionalPill /> : null}
       <FinalLater r={r} />
       <p>{r.reason || DECLINED}</p>

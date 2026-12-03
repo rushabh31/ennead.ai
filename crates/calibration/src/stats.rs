@@ -2,7 +2,7 @@
 //!
 //! Every value is `Decimal`; there is no clock and no IO. Series are `(session, net_per_reserved)`
 //! pairs in entry-time order; sessions are the unit of independence.
-use crate::types::{CostModel, MethodParams, SessionBars};
+use crate::types::{CostModel, MethodParams, NewsStamp, SessionBars};
 use chrono::NaiveDate;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, MathematicalOps};
@@ -164,7 +164,20 @@ pub fn pair_seed(seed: u64, symbol: &str, strategy_version_id: &str) -> u64 {
     u64::from_str_radix(&hex[..16], 16).expect("sha256 hex is hexadecimal")
 }
 
-/// `sha256:<hex>` of the canonical JSON of the feed and the sessions' bars (the stored data identity).
-pub fn data_digest(feed: &str, sessions: &[SessionBars]) -> String {
-    domain::digest::canonical_digest(&serde_json::json!({ "feed": feed, "sessions": sessions }))
+/// `sha256:<hex>` of the canonical JSON of the feed, the sessions' bars, the news stamps
+/// (`[usable_at, venue_id, cluster_size]` each) and the prior closes: the stored data identity
+/// (finding-edge 4.1).
+pub fn data_digest(
+    feed: &str,
+    sessions: &[SessionBars],
+    news: &[NewsStamp],
+    prev_closes: &BTreeMap<NaiveDate, Decimal>,
+) -> String {
+    let news: Vec<_> = news
+        .iter()
+        .map(|n| serde_json::json!([n.usable_at, n.venue_id, n.cluster_size]))
+        .collect();
+    domain::digest::canonical_digest(&serde_json::json!({
+        "feed": feed, "sessions": sessions, "news": news, "prev_closes": prev_closes,
+    }))
 }

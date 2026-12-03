@@ -1,0 +1,264 @@
+{
+ "_doc": "Golden values for finding-edge design 4.1 and 4.3 (docs/superpowers/specs/2026-12-03-finding-edge-design.md): features::context::add_context and usable_at. Hand-derived; asserted by crates/features/tests/context.rs. Do not re-derive in a test. Session open_at = 2026-11-20T14:30:00Z; bars are runs [from_bar, to_bar, close, volume] (each bar: start = open_at + bar minutes, open = high = low = close); only bars with start + 1 min <= window_end count. Instrument and snapshot ids are free; each value is appended as computation_id features:<instrument>:<name>, in the order prev_close (unit USD), open_return_bp (bp), news_age_min (min), news_cluster_size (count), news_reaction_bp (bp), relative_volume (ratio); bp and ratio values are rounded half-even to 2 dp. `expected` lists exactly the features appended (any other is left out). Rules: prev_close = ctx.prev_close. open_return_bp = (close of the last bar with bar <= 29, i.e. the price at 10:00 New York) / prev_close - 1, x 10000; only once a bar with bar >= 29 has closed. News: stamps with usable_at <= window_end; the newest (tie: larger cluster_size, then smallest venue_id); news_age_min = whole minutes window_end - usable_at (floor), all four news features left out when it is over 30. news_reaction_bp = last close / reference - 1, x 10000; reference = close of the last bar closed by usable_at (start + 1 min <= usable_at), else prev_close, else left out. relative_volume = mean volume of bars with start >= usable_at / mean volume of the bars closed by usable_at; left out when either set is empty or the prior mean is 0. usable_at(published_at) = published_at + 120 s rounded up to the next whole minute (a bar close); received_at never enters, so a backfilled row replays like a live one. Alpaca news history was never exercised against the real service.",
+ "add_context": [
+  {
+   "name": "open_return_and_prev_close",
+   "note": "",
+   "prev_close": "100.00",
+   "bars": [
+    [0, 0, "100.10", 1000],
+    [29, 29, "100.50", 1000],
+    [31, 31, "101.00", 1000]
+   ],
+   "window_end": "2026-11-20T15:02:00Z",
+   "news": [],
+   "expected": {
+    "prev_close": "100.00",
+    "open_return_bp": "50.00"
+   }
+  },
+  {
+   "name": "open_return_needs_minute_thirty",
+   "note": "no closed bar at or after bar 29 yet",
+   "prev_close": "100.00",
+   "bars": [
+    [0, 28, "100.50", 1000]
+   ],
+   "window_end": "2026-11-20T14:59:00Z",
+   "news": [],
+   "expected": {
+    "prev_close": "100.00"
+   }
+  },
+  {
+   "name": "open_return_uses_the_last_close_at_or_before_ten",
+   "note": "bar 29 missing: bar 27 is the 10:00 price",
+   "prev_close": "100.00",
+   "bars": [
+    [0, 0, "100.10", 1000],
+    [27, 27, "99.00", 1000],
+    [35, 35, "102.00", 1000]
+   ],
+   "window_end": "2026-11-20T15:06:00Z",
+   "news": [],
+   "expected": {
+    "prev_close": "100.00",
+    "open_return_bp": "-100.00"
+   }
+  },
+  {
+   "name": "no_prev_close",
+   "note": "prev_close and open_return_bp left out",
+   "prev_close": null,
+   "bars": [
+    [0, 31, "100.50", 1000]
+   ],
+   "window_end": "2026-11-20T15:02:00Z",
+   "news": [],
+   "expected": {}
+  },
+  {
+   "name": "story_features",
+   "note": "",
+   "prev_close": null,
+   "bars": [
+    [0, 9, "100.00", 1000],
+    [10, 14, "101.00", 4000]
+   ],
+   "window_end": "2026-11-20T14:45:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:40:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 3
+    }
+   ],
+   "expected": {
+    "news_age_min": "5",
+    "news_cluster_size": "3",
+    "news_reaction_bp": "100.00",
+    "relative_volume": "4.00"
+   }
+  },
+  {
+   "name": "story_not_yet_usable",
+   "note": "usable_at after window_end: invisible",
+   "prev_close": null,
+   "bars": [
+    [0, 9, "100.00", 1000],
+    [10, 14, "101.00", 4000]
+   ],
+   "window_end": "2026-11-20T14:45:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:46:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 3
+    }
+   ],
+   "expected": {}
+  },
+  {
+   "name": "story_thirty_minutes_old_is_kept",
+   "note": "",
+   "prev_close": null,
+   "bars": [
+    [0, 14, "100.00", 1000],
+    [15, 44, "100.50", 1500]
+   ],
+   "window_end": "2026-11-20T15:15:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:45:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 2
+    }
+   ],
+   "expected": {
+    "news_age_min": "30",
+    "news_cluster_size": "2",
+    "news_reaction_bp": "50.00",
+    "relative_volume": "1.50"
+   }
+  },
+  {
+   "name": "story_thirty_one_minutes_old_is_dropped",
+   "note": "",
+   "prev_close": null,
+   "bars": [
+    [0, 14, "100.00", 1000],
+    [15, 44, "100.50", 1500]
+   ],
+   "window_end": "2026-11-20T15:15:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:44:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 2
+    }
+   ],
+   "expected": {}
+  },
+  {
+   "name": "newest_story_wins_then_larger_cluster",
+   "note": "newest usable_at; tie: larger cluster_size, then smallest venue_id",
+   "prev_close": null,
+   "bars": [
+    [0, 9, "100.00", 1000],
+    [10, 14, "101.00", 4000]
+   ],
+   "window_end": "2026-11-20T14:45:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:35:00Z",
+     "venue_id": "n-0",
+     "cluster_size": 4
+    },
+    {
+     "usable_at": "2026-11-20T14:40:00Z",
+     "venue_id": "n-b",
+     "cluster_size": 1
+    },
+    {
+     "usable_at": "2026-11-20T14:40:00Z",
+     "venue_id": "n-a",
+     "cluster_size": 2
+    }
+   ],
+   "expected": {
+    "news_age_min": "5",
+    "news_cluster_size": "2",
+    "news_reaction_bp": "100.00",
+    "relative_volume": "4.00"
+   }
+  },
+  {
+   "name": "pre_open_story_reacts_from_prev_close",
+   "note": "no bar closed by usable_at: reference is prev_close; no prior bars: relative_volume left out",
+   "prev_close": "100.00",
+   "bars": [
+    [0, 9, "100.40", 1000]
+   ],
+   "window_end": "2026-11-20T14:40:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:20:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 1
+    }
+   ],
+   "expected": {
+    "prev_close": "100.00",
+    "news_age_min": "20",
+    "news_cluster_size": "1",
+    "news_reaction_bp": "40.00"
+   }
+  },
+  {
+   "name": "rounding_half_even_two_dp",
+   "note": "",
+   "prev_close": null,
+   "bars": [
+    [0, 2, "100.00", 3000],
+    [3, 4, "100.00", 7000],
+    [5, 5, "100.0333", 7000]
+   ],
+   "window_end": "2026-11-20T14:36:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:33:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 1
+    }
+   ],
+   "expected": {
+    "news_age_min": "3",
+    "news_cluster_size": "1",
+    "news_reaction_bp": "3.33",
+    "relative_volume": "2.33"
+   }
+  },
+  {
+   "name": "bars_after_window_end_are_ignored",
+   "note": "",
+   "prev_close": null,
+   "bars": [
+    [0, 9, "100.00", 1000],
+    [10, 14, "101.00", 4000],
+    [15, 15, "200.00", 99999]
+   ],
+   "window_end": "2026-11-20T14:45:00Z",
+   "news": [
+    {
+     "usable_at": "2026-11-20T14:40:00Z",
+     "venue_id": "n-1",
+     "cluster_size": 3
+    }
+   ],
+   "expected": {
+    "news_age_min": "5",
+    "news_cluster_size": "3",
+    "news_reaction_bp": "100.00",
+    "relative_volume": "4.00"
+   }
+  }
+ ],
+ "usable_at": [
+  {
+   "published_at": "2026-11-20T14:45:10Z",
+   "usable_at": "2026-11-20T14:48:00Z"
+  },
+  {
+   "published_at": "2026-11-20T14:45:00Z",
+   "usable_at": "2026-11-20T14:47:00Z"
+  },
+  {
+   "published_at": "2026-11-20T14:44:59Z",
+   "usable_at": "2026-11-20T14:47:00Z"
+  },
+  {
+   "published_at": "2026-11-20T14:45:00.001Z",
+   "usable_at": "2026-11-20T14:48:00Z"
+  }
+ ]
+}

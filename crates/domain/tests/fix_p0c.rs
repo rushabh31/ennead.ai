@@ -53,7 +53,13 @@ fn new_gate_codes_round_trip_with_exact_messages() {
 
 #[test]
 fn new_gate_codes_are_appended_in_evaluation_order() {
-    let tail: Vec<&str> = GateCode::ALL.iter().skip(10).map(|g| g.as_str()).collect();
+    // Finding edge 7 (0037) appends EXPLORATION_NOT_PAPER after this wave.
+    let tail: Vec<&str> = GateCode::ALL
+        .iter()
+        .skip(10)
+        .take(NEW_GATES.len())
+        .map(|g| g.as_str())
+        .collect();
     assert_eq!(tail, NEW_GATES.map(|(code, _)| code));
 }
 

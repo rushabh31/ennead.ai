@@ -2,7 +2,9 @@
 //! supervision and reconciliation.
 mod booking;
 pub mod calibrate; // market calibration D (stub by P0)
+pub mod calibrate_daily; // finding edge SW1 (stub by P0)
 pub mod calibration_monitor; // market calibration G (stub by P0)
+pub mod corporate_actions; // overnight paper N-C (stub by N-P0)
 pub mod discovery; // real desk P0 (D)
 mod dispatch;
 pub mod driver;
@@ -12,6 +14,7 @@ mod guards;
 pub mod ingest; // BE-MARKET
 pub mod lease;
 pub mod market_scan; // market calibration I (stub by P0)
+pub mod news_backfill; // finding edge N (stub by P0)
 mod obs;
 pub mod reconcile;
 mod settle;
@@ -3942,7 +3945,7 @@ mod tests {
                evaluation_to, data_digest, family_size, signals, unfilled, selection_trades,
                sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio,
                model_support, capacity_ok, lambda, reserved_capital, valid_until)
-             VALUES ($1, $2, $3, 'cal-test', $4, 'AAPL', $5, $6, 'calib@1', '{}', '{}', 42, 'iex', 3,
+             VALUES ($1, $2, $3, 'cal-test', $4, 'AAPL', $5, $6, 'calib@2', '{}', '{}', 42, 'iex', 3,
                current_date - 120, current_date, current_date - 120, current_date - 90,
                current_date - 89, current_date, 'sha256:aa', 1, 120, 4, 20, 84, 31, 4.5, 1.2, 18, 9,
                2.5, true, true, 0.1, 2000, timestamptz '2100-01-01')",

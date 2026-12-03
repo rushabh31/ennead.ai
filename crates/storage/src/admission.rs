@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use domain::enums::{Environment, GateCode, RunStatus, RunVariant};
 use domain::error::{ApiError, ErrorCode, RetryClass, Violation};
 use domain::events::EventType;
-use domain::ids::{AccountId, DecisionId, IntentId};
+use domain::ids::{AccountId, DecisionId, IntentId, RunId};
 use domain::live::RunSource;
 use domain::money::fmt2;
 use futures::FutureExt;
@@ -217,6 +217,33 @@ fn request_hash(
     idempotency::request_hash(&body)
 }
 
+/// Whether a decision would hold overnight (overnight-paper design 10). Any carrier says so: the
+/// run's `hold_overnight` (0039), the proposal's session time stop, or the pinned version's
+/// manifest. Fails closed: a missing run or version row, or a malformed flag, counts as overnight.
+pub(crate) async fn holds_overnight(
+    tx: &mut Tx<'_>,
+    run: RunId,
+    proposal: &domain::proposal::Proposal,
+) -> Result<bool, StorageError> {
+    if proposal.exit_policy.time_stop_session.is_some() {
+        return Ok(true);
+    }
+    let intraday: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT r.hold_overnight
+                AND COALESCE(v.manifest#>'{session_rules,hold_overnight}', 'false'::jsonb)
+                    = 'false'::jsonb
+                AND v.manifest#>'{relative_exit,time_stop_after_entry_sessions}' IS NULL
+           FROM desk.workflow_run r
+           JOIN desk.strategy_version v ON v.strategy_version_id = $2
+          WHERE r.tenant_id = desk.current_tenant() AND r.run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .bind(&proposal.strategy_version)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(intraday != Some(true))
+}
+
 async fn accept_in_tx(
     tx: &mut Tx<'_>,
     p: &PrincipalCtx,
@@ -235,6 +262,24 @@ async fn accept_in_tx(
 
     let head = decisions::load_decision(tx, id, false).await?;
     let live = input.environment == Environment::Live || head.environment == Environment::Live;
+    // Finding edge 7 (X-1): an exploration run never opens live risk, whatever the live gate
+    // would say (checked first, so the refusal names the lane).
+    if live && exploration::run_is_exploration(tx, head.run_id).await? {
+        let gate = GateCode::ExplorationNotPaper;
+        return Err(StorageError::Api(ApiError::policy(
+            gate,
+            gate.message(None, None),
+        )));
+    }
+    // Overnight-paper design 10 (T1 lock point): an overnight hold never opens live risk, before
+    // any other live condition or reservation is read.
+    if live && holds_overnight(tx, head.run_id, &head.proposal).await? {
+        let gate = GateCode::OvernightNotPaper;
+        return Err(StorageError::Api(ApiError::policy(
+            gate,
+            gate.message(None, None),
+        )));
+    }
     if live && !gate.operator_enabled {
         return Err(live_disabled());
     }
@@ -353,6 +398,27 @@ async fn accept_in_tx(
         trace::append(tx, p.tenant, ev).await?;
         return Ok(Committed::Expired);
     }
+    // Finding edge 7 (X-1): an exploration entry is paper only and within the lane's limits,
+    // read under the admission lock (T1 gate EXPLORATION_NOT_PAPER). Fails closed.
+    let exploring = exploration::run_is_exploration(tx, d.run_id).await?;
+    let explored = if exploring {
+        let facts = exploration::facts(tx, d.mandate_id, gate.now, Some(d.run_id)).await?;
+        let notional = rust_decimal::Decimal::from(d.proposal.quantity) * d.proposal.limit_price;
+        let refusal = if live || d.environment != Environment::Paper {
+            Some("Exploration runs only on a paper account.".to_string())
+        } else {
+            exploration::refusal(&facts, Some(notional))
+        };
+        if let Some(message) = refusal {
+            return Err(StorageError::Api(ApiError::policy(
+                GateCode::ExplorationNotPaper,
+                message,
+            )));
+        }
+        Some(facts)
+    } else {
+        None
+    };
     let mandate = decisions::current_mandate_at(tx, d.mandate_id, d.run_id, Some(gate.now)).await?;
     // Ennead_8 steps 8-9 (A §4.3): a plan override only on a person's approval of an
     // approval-required decision, and only on the grid (in memory; nothing is written).
@@ -457,6 +523,40 @@ async fn accept_in_tx(
     let manifest = decisions::load_manifest(tx, &d.proposal.strategy_version).await?;
     // The venue of the account's connection (SC-3); only that gateway's worker sends the order.
     let gateway = connections::gateway_for_account(tx, d.account_id, d.environment).await?;
+    if let Some(facts) = explored {
+        if gateway == domain::enums::GatewayKind::AlpacaLive {
+            return Err(StorageError::Api(ApiError::policy(
+                GateCode::ExplorationNotPaper,
+                "Exploration runs only on a paper account.".to_string(),
+            )));
+        }
+        // The entry that reaches the limit turns the lane off (it still goes out).
+        if facts.entries_total + 1 >= exploration::ENTRIES_LIMIT {
+            // Switched off by the desk, not a person: no `changed_by`, and an activity row.
+            let name: String = sqlx::query_scalar(
+                "UPDATE desk.mandate SET exploration = false, exploration_changed_by = NULL,
+                        exploration_changed_at = $2
+                  WHERE tenant_id = desk.current_tenant() AND mandate_id = $1
+                  RETURNING (SELECT v.name FROM desk.mandate_version v
+                              WHERE v.tenant_id = mandate.tenant_id
+                                AND v.mandate_id = mandate.mandate_id
+                                AND v.revision = mandate.current_revision)",
+            )
+            .bind(d.mandate_id.as_uuid())
+            .bind(gate.now)
+            .fetch_one(&mut **tx)
+            .await?;
+            crate::activity::log(
+                tx,
+                p.tenant,
+                "Risk",
+                &format!("{name} · Exploration off: entry limit reached"),
+                gate.now,
+                Some(d.environment),
+            )
+            .await?;
+        }
+    }
     if run.is_market() && gateway == domain::enums::GatewayKind::Simulator {
         return Err(api(
             ErrorCode::PolicyRejected,
@@ -838,5 +938,255 @@ async fn accept_inner(
     match committed {
         Committed::Disposition(d) => Ok(d),
         Committed::Expired => Err(expired()),
+    }
+}
+
+/// The paper-only exploration lane (finding edge 7, owner decision X-1). The limits live here, in
+/// Rust, and T1 enforces them under the admission lock; the scan only asks them first so it does
+/// not start runs T1 would refuse. Nothing here widens a gate: an exploration entry still passes
+/// every other check (spread, freshness, stop, stress, mandate limits, the two expiries).
+pub mod exploration {
+    use crate::tx::Tx;
+    use crate::StorageError;
+    use chrono::{DateTime, Utc};
+    use domain::enums::Environment;
+    use domain::ids::{AccountId, MandateId, RunId};
+    use rust_decimal::Decimal;
+
+    /// `workflow_run.lane` of an exploration run (0037).
+    pub const LANE: &str = "exploration";
+    /// Notional (quantity x entry limit) of one exploration entry, at most.
+    pub const NOTIONAL_CAP: Decimal = Decimal::from_parts(20_000, 0, 0, false, 2);
+    /// Exploration entries per account in total; the lane turns itself off at this count.
+    pub const ENTRIES_LIMIT: u32 = 20;
+    /// The typed confirmation that turns the lane on.
+    pub const CONFIRMATION: &str = "EXPLORE PAPER";
+
+    /// What the limits read, at one instant.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Facts {
+        pub environment: Environment,
+        /// `desk.mandate.exploration`.
+        pub enabled: bool,
+        /// Other exploration runs of the account holding a working entry or a position.
+        pub open_positions: u32,
+        /// Exploration entries of the account whose run started on this New York date.
+        pub entries_today: u32,
+        /// Exploration entries of the account, ever.
+        pub entries_total: u32,
+    }
+
+    /// Why an exploration entry may not go out, or `None`. `notional` is checked when known
+    /// (T1); the scan asks without it. Pure.
+    pub fn refusal(f: &Facts, notional: Option<Decimal>) -> Option<String> {
+        if f.environment != Environment::Paper {
+            return Some("Exploration runs only on a paper account.".into());
+        }
+        if !f.enabled {
+            return Some("Exploration is off for this mandate.".into());
+        }
+        if f.entries_total >= ENTRIES_LIMIT {
+            return Some(format!(
+                "Exploration used its {ENTRIES_LIMIT} entries and turned itself off."
+            ));
+        }
+        if f.open_positions >= 1 {
+            return Some("An exploration position is already open.".into());
+        }
+        if f.entries_today >= 1 {
+            return Some("Exploration already entered once today.".into());
+        }
+        match notional {
+            Some(n) if n > NOTIONAL_CAP => Some(format!(
+                "An exploration entry is at most {} notional; this one is {}.",
+                domain::money::fmt2(NOTIONAL_CAP),
+                domain::money::fmt2(n)
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether `run` is in the exploration lane.
+    pub async fn run_is_exploration(tx: &mut Tx<'_>, run: RunId) -> Result<bool, StorageError> {
+        let lane: Option<String> = sqlx::query_scalar(
+            "SELECT lane FROM desk.workflow_run
+              WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+        )
+        .bind(run.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(lane.as_deref() == Some(LANE))
+    }
+
+    /// Whether `mandate` has the lane switched on.
+    pub async fn enabled(tx: &mut Tx<'_>, mandate: MandateId) -> Result<bool, StorageError> {
+        let on: Option<bool> = sqlx::query_scalar(
+            "SELECT exploration FROM desk.mandate
+              WHERE tenant_id = desk.current_tenant() AND mandate_id = $1",
+        )
+        .bind(mandate.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(on.unwrap_or(false))
+    }
+
+    /// Exploration entries of the account: entry intents of exploration runs that are working or
+    /// filled anything (an entry that died unfilled is not an entry).
+    const ENTRY: &str = "EXISTS (SELECT 1 FROM desk.order_intent i
+                          WHERE i.tenant_id = r.tenant_id AND i.run_id = r.run_id
+                            AND i.kind = 'entry'
+                            AND NOT (i.state IN ('rejected','expired','canceled')
+                                     AND i.filled_qty = 0))";
+
+    pub async fn entries_total(tx: &mut Tx<'_>, account: AccountId) -> Result<u32, StorageError> {
+        let sql = format!(
+            "SELECT count(*) FROM desk.workflow_run r
+              WHERE r.tenant_id = desk.current_tenant() AND r.account_id = $1
+                AND r.lane = 'exploration' AND {ENTRY}"
+        );
+        let n: i64 = sqlx::query_scalar(&sql)
+            .bind(account.as_uuid())
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// The facts for `mandate` at `now` (wall clock), not counting `exclude_run`.
+    pub async fn facts(
+        tx: &mut Tx<'_>,
+        mandate: MandateId,
+        now: DateTime<Utc>,
+        exclude_run: Option<RunId>,
+    ) -> Result<Facts, StorageError> {
+        let (account, environment, enabled): (uuid::Uuid, String, bool) = sqlx::query_as(
+            "SELECT account_id, environment::text, exploration FROM desk.mandate
+              WHERE tenant_id = desk.current_tenant() AND mandate_id = $1",
+        )
+        .bind(mandate.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StorageError::NotFound("mandate"))?;
+        let sql = format!(
+            "SELECT
+               count(*) FILTER (WHERE r.status IN ('Accepted','Partial fill','Open','Exiting')),
+               count(*) FILTER (WHERE {ENTRY}
+                 AND (r.created_at AT TIME ZONE 'America/New_York')::date
+                   = ($2::timestamptz AT TIME ZONE 'America/New_York')::date)
+               FROM desk.workflow_run r
+              WHERE r.tenant_id = desk.current_tenant() AND r.account_id = $1
+                AND r.lane = 'exploration' AND ($3::uuid IS NULL OR r.run_id <> $3)"
+        );
+        let (open, today): (i64, i64) = sqlx::query_as(&sql)
+            .bind(account)
+            .bind(now)
+            .bind(exclude_run.map(|r| r.as_uuid()))
+            .fetch_one(&mut **tx)
+            .await?;
+        let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+        Ok(Facts {
+            environment: environment.parse()?,
+            enabled,
+            open_positions: count(open),
+            entries_today: count(today),
+            entries_total: entries_total(tx, AccountId::from_uuid(account)).await?,
+        })
+    }
+
+    /// The lane of an order intent (0037 stamps it from the run), for the worker's send-time
+    /// refusal. An unknown intent reads as exploration: failing closed.
+    pub async fn intent_is_exploration(
+        pool: &sqlx::PgPool,
+        tenant: domain::ids::TenantId,
+        intent: domain::ids::IntentId,
+    ) -> Result<bool, StorageError> {
+        let mut t = crate::tx::scoped_read(pool, tenant).await?;
+        let lane: Option<String> = sqlx::query_scalar(
+            "SELECT lane FROM desk.order_intent
+              WHERE tenant_id = desk.current_tenant() AND intent_id = $1",
+        )
+        .bind(intent.as_uuid())
+        .fetch_optional(&mut *t)
+        .await?;
+        Ok(lane.as_deref() != Some("standard"))
+    }
+
+    /// `order_intent.hold_overnight` (0039 stamps it from the run), for the worker's send-time
+    /// refusal. An unknown intent reads as overnight: failing closed. Alpaca paper overnight
+    /// holds were never exercised against the real service.
+    pub async fn intent_holds_overnight(
+        pool: &sqlx::PgPool,
+        tenant: domain::ids::TenantId,
+        intent: domain::ids::IntentId,
+    ) -> Result<bool, StorageError> {
+        let mut t = crate::tx::scoped_read(pool, tenant).await?;
+        let overnight: Option<bool> = sqlx::query_scalar(
+            "SELECT hold_overnight FROM desk.order_intent
+              WHERE tenant_id = desk.current_tenant() AND intent_id = $1",
+        )
+        .bind(intent.as_uuid())
+        .fetch_optional(&mut *t)
+        .await?;
+        Ok(overnight.unwrap_or(true))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn ok() -> Facts {
+            Facts {
+                environment: Environment::Paper,
+                enabled: true,
+                open_positions: 0,
+                entries_today: 0,
+                entries_total: 0,
+            }
+        }
+        fn d(s: &str) -> Option<Decimal> {
+            Some(domain::money::parse_decimal(s).unwrap())
+        }
+
+        #[test]
+        fn limits_at_each_boundary() {
+            assert_eq!(refusal(&ok(), None), None);
+            assert_eq!(refusal(&ok(), d("200.00")), None);
+            assert!(refusal(&ok(), d("200.01")).is_some());
+            let live = Facts {
+                environment: Environment::Live,
+                ..ok()
+            };
+            assert!(refusal(&live, d("1.00")).is_some());
+            let off = Facts {
+                enabled: false,
+                ..ok()
+            };
+            assert!(refusal(&off, None).is_some());
+            // The 20th entry passes (19 used), the 21st does not (20 used).
+            let nineteen = Facts {
+                entries_total: 19,
+                ..ok()
+            };
+            assert_eq!(refusal(&nineteen, d("200.00")), None);
+            let twenty = Facts {
+                entries_total: 20,
+                ..ok()
+            };
+            assert!(refusal(&twenty, None).is_some());
+            let open = Facts {
+                open_positions: 1,
+                ..ok()
+            };
+            assert!(refusal(&open, None).is_some());
+            let today = Facts {
+                entries_today: 1,
+                ..ok()
+            };
+            assert!(refusal(&today, None).is_some());
+        }
+
+        #[test]
+        fn the_cap_is_two_hundred() {
+            assert_eq!(domain::money::fmt2(NOTIONAL_CAP), "200.00");
+        }
     }
 }

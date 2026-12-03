@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000ec",
+  "strategy_version_id": "news-reaction@1",
+  "name": "News reaction",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "news_reaction",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "atr",
+    "news_age_min",
+    "news_reaction_bp",
+    "relative_volume"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "max_news_age_min": {
+      "value": "15",
+      "min": "1",
+      "max": "30",
+      "unit": "minutes"
+    },
+    "min_reaction_bp": {
+      "value": "30",
+      "min": "0",
+      "max": "500",
+      "unit": "bp"
+    },
+    "min_relative_volume": {
+      "value": "2",
+      "min": "1.0",
+      "max": "10.0",
+      "unit": "ratio"
+    }
+  },
+  "warmup_bars": 5,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "99.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "101.00",
+      "quantity": 250
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_close_lte": "99.40"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 150,
+    "final_target": {
+      "trigger_close_gte": "102.50"
+    }
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-100.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "100.00",
+      "fraction_of_filled": "0.5"
+    },
+    "trailing_exit": {
+      "after_scale_out": false,
+      "trigger_offset_bp": "-60.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 120,
+    "final_target": {
+      "trigger_offset_bp": "250.00"
+    },
+    "chandelier": {
+      "atr_period": 14,
+      "atr_mult": "3"
+    }
+  },
+  "evidence_policy": {
+    "news_verification": "vendor_reported"
+  },
+  "notes": "Finding-edge design 5.2, for Market runs only. Unvalidated: not backtested, not paper tested, no calibration artifact, so with the production scoring source (no calibration) it abstains with NO_MODEL_SUPPORT like every Market version until a person approves this version and its calibration. Entry, long only: the newest usable clustered story about the symbol is at most 15 minutes old (usable from published_at + 120 s, rounded up to the next bar close), the close has moved at least +30 bp since the bar before the story became usable, and volume since the story is at least 2x the same minutes' average over prior bars of the session. Parameters are fixed defaults, not fitted or searched per symbol. Evidence is weak: large-cap news is priced within seconds and the desk sees it one to two minutes late. Accepts vendor-reported news (Alpaca headlines) as evidence and never relabels a headline as issuer-confirmed. Exits (technical, relative to the average entry, same geometry as opening-range-breakout@1): native stop -100.00 bp; a chandelier trail of 3 x ATR(14) below the highest close since entry, starting at -60.00 bp, raised at every bar close and never lowered; scale out 0.5 of the shares at +100.00 bp; Target 2 sells the rest at +250.00 bp; time stop 120 minutes after entry; flat before the session close. exit_policy holds reference geometry at an entry of 100.00 only; a Market run resolves relative_exit from its own fills. Alpaca news history was never exercised against the real service. Never run against real Alpaca.",
+  "signature": "unsigned-local",
+  "content_digest": "sha256:578f16f85a26c9b4c720786b5e5cc48a4f71618a7950f56b286623626b8d59ee"
+}

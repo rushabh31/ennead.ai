@@ -184,6 +184,7 @@ pub async fn live_account(tx: &mut Tx<'_>) -> Result<AccountId, StorageError> {
 }
 
 /// Step 2: closed paper runs of this tenant whose latest receipt is final, reconciled and flat.
+/// Exploration-lane runs never count.
 pub async fn paper_proof(tx: &mut Tx<'_>) -> Result<PaperProof, StorageError> {
     let (count, net): (i64, Option<Decimal>) = sqlx::query_as(
         "SELECT count(*), sum((r.body->>'net_contribution')::numeric)
@@ -193,6 +194,8 @@ pub async fn paper_proof(tx: &mut Tx<'_>) -> Result<PaperProof, StorageError> {
                  WHERE rr.tenant_id = w.tenant_id AND rr.run_id = w.run_id
                  ORDER BY revision DESC LIMIT 1) r ON true
           WHERE w.tenant_id = desk.current_tenant() AND w.environment = 'paper'
+            -- Finding edge 7 (X-1): an exploration run is never evidence.
+            AND w.lane = 'standard'
             AND w.status = 'Closed' AND r.status = 'final' AND r.trade_id IS NOT NULL
             AND r.body->>'reconciled_at' IS NOT NULL
             AND coalesce((r.body->>'open_quantity')::numeric, 0) = 0
@@ -748,9 +751,15 @@ fn strategy_refusal() -> StorageError {
 /// `event-continuation@5` or `@3`) is never live, whatever its review state. This adds no path
 /// around the live gate (a)-(d), which `check_entry` applies separately.
 pub async fn check_strategy(tx: &mut Tx<'_>, strategy_version: &str) -> Result<(), StorageError> {
+    // Overnight-paper design 10: a version that may hold overnight is never live, whatever its
+    // approval. Fail closed: any `hold_overnight` other than an absent key or literal `false`, or
+    // a session time stop, counts as overnight.
     let row: Option<(String, Option<String>, String, bool)> = sqlx::query_as(
         "SELECT status, manifest->>'reviewer', content_digest,
                 COALESCE((manifest->'run_sources') ? 'market', false)
+                AND COALESCE(manifest#>'{session_rules,hold_overnight}', 'false'::jsonb)
+                    = 'false'::jsonb
+                AND manifest#>'{relative_exit,time_stop_after_entry_sessions}' IS NULL
            FROM desk.strategy_version
           WHERE strategy_version_id = $1",
     )

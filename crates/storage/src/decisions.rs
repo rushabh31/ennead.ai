@@ -618,6 +618,92 @@ struct PolicyFacts {
     /// Market runs: the newest ingested quote of each proposed symbol (R3-4: the terms are
     /// checked against where the market is now, not only against the run's snapshot).
     quotes: Vec<market::source::MarketQuote>,
+    /// Overnight-paper design 6/8: read for a Market run whose snapshot holds overnight; `None`
+    /// otherwise (an overnight proposal without them is refused: fails closed).
+    overnight: Option<OvernightFacts>,
+}
+
+/// What an overnight entry needs from the venue and the corporate-action source.
+#[derive(Debug, Clone)]
+struct OvernightFacts {
+    /// The account's gateway rests a native `gtc` stop (Alpaca paper; never the simulator).
+    venue_holds: bool,
+    /// `storage::corporate_actions::entry_gate` over the planned hold plus one session; a
+    /// calendar too short to name that session refuses.
+    corporate: Option<GateCode>,
+}
+
+/// Overnight-paper design 6: the venue rests a plain native stop good-till-cancelled. Only Alpaca
+/// (paper) offers it today; the simulator and Robinhood do not.
+pub(crate) fn venue_holds_overnight(c: &brokers::Capabilities) -> bool {
+    c.native_stop && c.time_in_force.iter().any(|t| t == "gtc")
+}
+
+#[cfg(test)]
+mod overnight_venue_tests {
+    use super::venue_holds_overnight;
+    use brokers::capabilities_for;
+    use domain::enums::{Environment, GatewayKind};
+
+    #[test]
+    fn only_a_venue_with_a_native_gtc_stop_holds_overnight() {
+        let holds = |g| venue_holds_overnight(&capabilities_for(g, Environment::Paper));
+        assert!(holds(GatewayKind::AlpacaPaper));
+        assert!(!holds(GatewayKind::Simulator));
+        assert!(!holds(GatewayKind::RobinhoodMcp));
+    }
+}
+
+/// [`OvernightFacts`] of a Market run that holds `hold` sessions (design 6, 8). Alpaca paper
+/// overnight, `gtc` stops and corporate actions were never exercised against the real service.
+async fn overnight_facts(
+    tx: &mut Tx<'_>,
+    row: &RunRow,
+    symbol: &str,
+    hold: u32,
+) -> Result<OvernightFacts, StorageError> {
+    let venue_holds =
+        match connections::gateway_for_account(tx, row.account_id, row.environment).await {
+            Ok(g) => {
+                row.environment == Environment::Paper
+                    && venue_holds_overnight(&brokers::capabilities_for(g, row.environment))
+            }
+            Err(StorageError::Api(_)) => false,
+            Err(e) => return Err(e),
+        };
+    let (connection, today): (Option<Uuid>, chrono::NaiveDate) = sqlx::query_as(
+        "SELECT market_connection_id, ($2::timestamptz AT TIME ZONE 'America/New_York')::date
+           FROM desk.workflow_run WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(row.run_id.as_uuid())
+    .bind(row.session_start)
+    .fetch_one(&mut **tx)
+    .await?;
+    let Some(connection) = connection.map(domain::ids::ConnectionId::from_uuid) else {
+        return Ok(OvernightFacts {
+            venue_holds,
+            corporate: Some(GateCode::CorporateAction),
+        });
+    };
+    // The last allowed session of the hold plus one: the (hold + 1)th session after today.
+    let ahead = crate::market_data::sessions_between(
+        tx,
+        connection,
+        today + Duration::days(1),
+        today + Duration::days(40),
+    )
+    .await?;
+    let corporate = match ahead.get(hold as usize) {
+        Some(through) => {
+            crate::corporate_actions::entry_gate(tx, connection, symbol, today, through.date)
+                .await?
+        }
+        None => Some(GateCode::CorporateAction),
+    };
+    Ok(OvernightFacts {
+        venue_holds,
+        corporate,
+    })
 }
 
 /// Where the policy facts of a run's proposal come from.
@@ -721,6 +807,13 @@ pub(crate) async fn current_mandate_at(
     } else {
         FactsSource::Fixture(row.session()?)
     };
+    let overnight = match &source {
+        FactsSource::Market(t) => match t.hold_sessions {
+            Some(hold) => Some(overnight_facts(tx, &row, &t.symbol, hold).await?),
+            None => None,
+        },
+        FactsSource::Fixture(_) => None,
+    };
     let facts = PolicyFacts {
         now,
         simulated: row.simulated,
@@ -731,6 +824,7 @@ pub(crate) async fn current_mandate_at(
         guards: crate::guards::current(tx, row.account_id).await?,
         market: Vec::new(),
         quotes: Vec::new(),
+        overnight,
     };
     let mut current = CurrentMandate { state, facts };
     // The symbols of the run's decisions; a proposal being submitted adds its own.
@@ -1053,6 +1147,17 @@ fn policy_context(
         // the mandate allows, an entry whose time stop, counted from the minute it is evaluated
         // at, would pass the last full bar is refused. The proposal's time stop is clamped to the
         // close bar, so reaching it means the unclamped one passed the last full bar.
+        // Overnight-paper design 3/6: an overnight version holds by design, so the mandate's
+        // `overnight_exposure` (set by pinning it on a paper mandate) and a venue that rests a
+        // native `gtc` stop decide. Live never holds overnight.
+        FactsSource::Market(t)
+            if t.hold_sessions.is_some() || p.exit_policy.time_stop_session.is_some() =>
+        {
+            policy.overnight_exposure = policy.overnight_exposure
+                && m.environment == Environment::Paper
+                && facts.overnight.as_ref().is_some_and(|o| o.venue_holds);
+            true
+        }
         FactsSource::Market(t) => {
             policy.overnight_exposure = false;
             let drift = u32::try_from(
@@ -1167,9 +1272,40 @@ pub(crate) fn gate_live(
     e: &Exposure<'_>,
     live_ready: bool,
 ) -> Option<(GateCode, String)> {
-    risk::evaluate_gates(&gate_context(m, authority, e, live_ready))
+    overnight_not_paper(m, e.proposal)
+        .or_else(|| risk::evaluate_gates(&gate_context(m, authority, e, live_ready)))
         .or_else(|| risk::evaluate_policy(&policy_context(m, e.proposal, e.priced_at)))
         .or_else(|| market_price_moved(m, e.proposal))
+        .or_else(|| corporate_action(m, e.proposal))
+}
+
+/// Whether `p` holds overnight: its session time stop, or the Market snapshot's hold.
+fn overnight(m: &CurrentMandate, p: &Proposal) -> bool {
+    p.exit_policy.time_stop_session.is_some()
+        || matches!(&m.facts.source, FactsSource::Market(t) if t.hold_sessions.is_some())
+}
+
+/// Overnight-paper design 10: an overnight entry on anything but paper is `OVERNIGHT_NOT_PAPER`,
+/// ahead of every other gate (live readiness included).
+fn overnight_not_paper(m: &CurrentMandate, p: &Proposal) -> Option<(GateCode, String)> {
+    (overnight(m, p) && (m.environment != Environment::Paper || p.environment != m.environment))
+        .then(|| {
+            let g = GateCode::OvernightNotPaper;
+            (g, g.message(None, None))
+        })
+}
+
+/// Overnight-paper design 8 (owner decision ON-1): never hold through an ex-date; an unread or
+/// stale source refuses. Missing facts refuse.
+fn corporate_action(m: &CurrentMandate, p: &Proposal) -> Option<(GateCode, String)> {
+    if !overnight(m, p) {
+        return None;
+    }
+    m.facts
+        .overnight
+        .as_ref()
+        .map_or(Some(GateCode::CorporateAction), |o| o.corporate)
+        .map(|g| (g, g.message(None, None)))
 }
 
 /// The mandate gate input of [`gate_live`] (also the base of a plan negotiation's issues).

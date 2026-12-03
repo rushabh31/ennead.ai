@@ -31,6 +31,9 @@ pub enum Binding {
     Liquidity,
     Exposure,
     Ceiling,
+    /// Overnight-paper design 7: `floor(stress_limit / (expected entry - gap stress exit))` in
+    /// whole lots (`risk::gap::stress_cap_qty`, slice N-B). Only an overnight version reports it.
+    Stress,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +71,15 @@ fn whole_shares(amount: Decimal, per_share: Decimal) -> i64 {
 
 /// numeric.json#sizing
 pub fn size_long(i: &SizingInput) -> Result<SizingResult, RiskError> {
+    size_long_capped(i, None)
+}
+
+/// [`size_long`] with an overnight version's gap-stress cap (`risk::gap::stress_cap_qty`). The cap
+/// comes last in the binding precedence; `None` (every intraday version) sizes exactly as before.
+pub fn size_long_capped(
+    i: &SizingInput,
+    stress_cap_qty: Option<i64>,
+) -> Result<SizingResult, RiskError> {
     let money = |v: Option<Decimal>| v.ok_or(RiskError::ZeroSize);
     if i.stop_trigger >= i.entry_limit {
         return Err(RiskError::InvalidStop);
@@ -92,6 +104,7 @@ pub fn size_long(i: &SizingInput) -> Result<SizingResult, RiskError> {
         (i.liquidity_cap_qty, Binding::Liquidity),
         (i.exposure_cap_qty, Binding::Exposure),
         (i.sizing_ceiling_qty, Binding::Ceiling),
+        (stress_cap_qty.unwrap_or(i64::MAX), Binding::Stress),
     ];
     // `min_by_key` keeps the first of equal caps, which is the binding precedence.
     let (cap, binding) = caps

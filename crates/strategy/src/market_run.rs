@@ -77,7 +77,7 @@ impl MarketSignalAbstain {
     }
 }
 
-fn usize_param(manifest: &StrategyManifest, name: &str) -> Option<usize> {
+pub(crate) fn usize_param(manifest: &StrategyManifest, name: &str) -> Option<usize> {
     manifest
         .parameters
         .get(name)
@@ -86,7 +86,7 @@ fn usize_param(manifest: &StrategyManifest, name: &str) -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
-fn dec_param(manifest: &StrategyManifest, name: &str) -> Option<rust_decimal::Decimal> {
+pub(crate) fn dec_param(manifest: &StrategyManifest, name: &str) -> Option<rust_decimal::Decimal> {
     manifest.parameters.get(name).map(|p| p.value)
 }
 
@@ -223,6 +223,11 @@ pub fn market_signal(
             },
             false,
         ),
+        // Finding-edge signals: each module reads its own parameters and context features.
+        "intraday_momentum" => crate::signals::intraday_momentum::signal(manifest, bars, features)?,
+        "news_reaction" => crate::signals::news_reaction::signal(manifest, bars, features)?,
+        "daily_reversal" => crate::signals::daily_reversal::signal(manifest, bars, features)?,
+        "relative_strength" => crate::signals::relative_strength::signal(manifest, bars, features)?,
         _ => return Err(unsupported()),
     };
     if signal.side == SignalSide::EnterLong {

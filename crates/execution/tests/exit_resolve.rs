@@ -211,6 +211,19 @@ fn every_market_manifest_relative_exit_parses_and_resolves_to_the_fixture_geomet
             seen += 1;
             continue;
         }
+        if v["relative_exit"]["protective_stop"]["offset_bp"] != "-105.94" {
+            // Finding-edge versions (intraday momentum, the daily swing pair) carry their own
+            // levels, not the fixture's: they resolve coherently around the 50.03 anchor.
+            let p = &resolved;
+            assert!(
+                p.protective_stop.trigger < dec!(50.03)
+                    && dec!(50.03) < p.scale_out.trigger_close_gte,
+                "{}",
+                path.display()
+            );
+            seen += 1;
+            continue;
+        }
         let mut expected = fixture_exit_policy();
         expected.protective_stop.native_required = v["relative_exit"]["protective_stop"]
             ["native_required"]

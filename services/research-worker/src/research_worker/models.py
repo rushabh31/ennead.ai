@@ -339,6 +339,8 @@ class ExitPolicy(Model):
     time_stop_bar: int = Field(ge=0, le=389)
     # Omitted (not null) when absent, so a policy without Target 2 digests as before in Rust.
     final_target: FinalTarget | None = _omittable()
+    # Overnight-paper design 5: sessions after the entry session; omitted on every intraday policy.
+    time_stop_session: int | None = Field(default=None, exclude_if=_absent, ge=1, le=10)
 
 
 class RunnerUp(Model):
@@ -730,7 +732,7 @@ class SizingResult(Model):
     stress_exit_price: DecimalStr
     stress_loss: DecimalStr
     expected_model_cost: DecimalStr
-    binding: Literal["cash", "planned_loss", "liquidity", "exposure", "ceiling"]
+    binding: Literal["cash", "planned_loss", "liquidity", "exposure", "ceiling", "stress"]
     components: SizingComponents
     gate_message: str | None
 

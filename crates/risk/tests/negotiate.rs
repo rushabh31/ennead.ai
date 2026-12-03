@@ -548,3 +548,29 @@ fn negotiate_gap_offset_matches_vector_on_every_grid_point() {
         );
     }
 }
+
+#[test]
+fn negotiate_overnight_gap_stress_exit_stays_fixed_when_the_stop_tightens() {
+    // An overnight proposal (`time_stop_session` present): the crew stress exit is the gap exit
+    // (stop 49.50, gap exit 44.00, 40 shares). A tighter stop never lowers the stress loss; a
+    // wider one only lowers the exit further, by the stop's own move.
+    let mut fx = Fx::new(true);
+    fx.p.exit_policy.time_stop_session = Some(5);
+    fx.p.stress_exit_price = dec!(44.00);
+    fx.p.stress_loss = dec!(250.00);
+    fx.g.mandate.stress_limit = dec!(400.00);
+    let q = Decimal::from(fx.p.quantity);
+    let input = fx.input();
+    let tighter = point(&input, dec!(49.70), None).unwrap();
+    assert_eq!(
+        (tighter.stress_exit_price, tighter.stress_loss),
+        (dec!(44.00), dec!(250.00))
+    );
+    let wider = point(&input, dec!(49.40), None).unwrap();
+    assert_eq!(wider.stress_exit_price, dec!(43.90));
+    assert_eq!(wider.stress_loss, dec!(250.00) + q * dec!(0.10));
+    // Intraday (field absent) is unchanged: the exit follows the stop.
+    let fx = Fx::new(true);
+    let intraday = point(&fx.input(), dec!(49.70), None).unwrap();
+    assert_eq!(intraday.stress_exit_price, dec!(49.10));
+}

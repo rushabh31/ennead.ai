@@ -33,20 +33,21 @@ mod stats {
     }
 
     #[test]
-    fn split_takes_the_last_ninety_sessions() {
+    fn split_takes_the_last_one_hundred_eighty_sessions() {
+        // calib@2 (finding-edge 5.1, Q6): 60 selection + 120 evaluation sessions.
         let p = MethodParams::default();
-        let all: Vec<NaiveDate> = (0..100).map(d).collect();
+        let all: Vec<NaiveDate> = (0..200).map(d).collect();
         let s = split(&all, &p).unwrap();
-        assert_eq!(s.selection.len(), 30);
-        assert_eq!(s.evaluation.len(), 60);
-        assert_eq!(s.selection[0], d(10));
-        assert_eq!(*s.evaluation.last().unwrap(), d(99));
+        assert_eq!(s.selection.len(), 60);
+        assert_eq!(s.evaluation.len(), 120);
+        assert_eq!(s.selection[0], d(20));
+        assert_eq!(*s.evaluation.last().unwrap(), d(199));
         assert_eq!(
             s.selection.last().unwrap().succ_opt().unwrap(),
             s.evaluation[0]
         );
-        assert!(split(&all[..89], &p).is_none());
-        assert!(split(&all[..90], &p).is_some());
+        assert!(split(&all[..179], &p).is_none());
+        assert!(split(&all[..180], &p).is_some());
         let mut bad = all.clone();
         bad.swap(3, 4);
         assert!(split(&bad, &p).is_none());
@@ -125,7 +126,10 @@ mod stats {
             slippage_bp: Decimal::TWO,
             stop_slippage_bp: dec(&s["cost"]["stop_slippage_bp"]),
             fee_per_execution: dec(&s["cost"]["fee_per_execution"]),
-            half_spread_source: "floor".into(),
+            half_spread_source: "default".into(),
+            half_spread_samples: 0,
+            half_spread_sessions: 0,
+            half_spread_percentile: Decimal::ZERO,
         };
         assert_eq!(
             stop_floor(&m, &cost, &MethodParams::default()).unwrap(),
@@ -203,19 +207,38 @@ mod stats {
     }
 
     #[test]
-    fn data_digest_binds_feed_and_bars() {
-        use calibration::SessionBars;
+    fn data_digest_binds_feed_bars_news_and_prior_closes() {
+        use calibration::{NewsStamp, SessionBars};
         use chrono::{TimeZone, Utc};
+        use std::collections::BTreeMap;
         let s = |bars| SessionBars {
             date: d(0),
             open_at: Utc.with_ymd_and_hms(2026, 1, 1, 14, 30, 0).unwrap(),
             close_at: Utc.with_ymd_and_hms(2026, 1, 1, 21, 0, 0).unwrap(),
             bars,
         };
-        let a = data_digest("iex", &[s(vec![])]);
-        assert_eq!(a, data_digest("iex", &[s(vec![])]));
-        assert_ne!(a, data_digest("sip", &[s(vec![])]));
+        let none = BTreeMap::new();
+        let a = data_digest("iex", &[s(vec![])], &[], &none);
+        assert_eq!(a, data_digest("iex", &[s(vec![])], &[], &none));
+        assert_ne!(a, data_digest("sip", &[s(vec![])], &[], &none));
         assert!(a.starts_with("sha256:"));
+        // spec 4.1: news and prior closes are part of the data identity
+        let stamp = |size| NewsStamp {
+            usable_at: Utc.with_ymd_and_hms(2026, 1, 1, 15, 0, 0).unwrap(),
+            venue_id: "n1".into(),
+            cluster_size: size,
+        };
+        let with_news = data_digest("iex", &[s(vec![])], &[stamp(1)], &none);
+        assert_ne!(a, with_news);
+        assert_ne!(
+            with_news,
+            data_digest("iex", &[s(vec![])], &[stamp(2)], &none)
+        );
+        let closes = BTreeMap::from([(d(0), Decimal::from(100))]);
+        let with_close = data_digest("iex", &[s(vec![])], &[], &closes);
+        assert_ne!(a, with_close);
+        let other = BTreeMap::from([(d(0), Decimal::from(101))]);
+        assert_ne!(with_close, data_digest("iex", &[s(vec![])], &[], &other));
     }
 
     // ---- false-positive rate -------------------------------------------------------------------

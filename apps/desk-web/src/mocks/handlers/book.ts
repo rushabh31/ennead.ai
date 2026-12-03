@@ -29,8 +29,9 @@ export function book(w: World): Record<string, Handler> {
       revision: m.revision, active_revision: m.activeRevision, status: m.status, paused: m.paused, strategy_version_ids: w.versionsOf(m),
       // A §4.1: the fixtures the mandate's pins can run (the new-run dialog maps "Earnings session" to the t2 fixture when listed)
       runnable_fixtures: w.runnableFixtures(m),
-      policy_digest: digest(m.revision + 300), policy: { ...DEFAULT_POLICY },
+      policy_digest: digest(m.revision + 300), policy: { ...DEFAULT_POLICY, overnight_exposure: Boolean(m.overnight) },
       allocation: { available: fmt(m.capital - reserved), reserved: fmt(reserved) },
+      exploration: { enabled: Boolean(m.exploration), entries_used: 0, entries_limit: 20, notional_cap: '200.00' },
       preview: {
         freeze_event: `New entries freeze when realized plus marked loss for the session reaches $${fmt(m.dayLoss)} or the account is paused.`,
         reset: 'Loss limits reset at 16:00 ET.',
@@ -58,6 +59,10 @@ export function book(w: World): Record<string, Handler> {
   }
   const apply = (m: MandateRec, input: any) => {
     const c = validate(input);
+    // SW2 (desk-api mandates.rs `overnight_input`): a live mandate never holds overnight; paper keeps the person's value
+    const overnight = input.policy ? Boolean(input.policy.overnight_exposure) : Boolean(m.overnight);
+    if (overnight && m.env !== 'paper') throw new Failure(403, 'FORBIDDEN', 'Overnight holds run only on a paper account.', { gate: 'OVERNIGHT_NOT_PAPER' });
+    m.overnight = overnight;
     Object.assign(m, {
       name: String(input.name).trim(), capital: c.capital, loss: c.loss, stress: c.stress, dayLoss: c.dayLoss, budget: c.budget,
       strategy: input.strategy ?? m.strategy, authority: input.authority ?? m.authority,
@@ -208,6 +213,18 @@ export function book(w: World): Record<string, Handler> {
       const m = w.mandate(p.mandateId!);
       m.paused = Boolean(body.paused);
       w.log('Risk', m.name + ' · ' + (m.paused ? 'Paused new entries' : 'Resumed entries'));
+      return mandateView(m);
+    },
+    // finding edge 7 (desk-api `set_exploration`): paper only (403 on live), typed confirmation to turn it on
+    setMandateExploration: (p, body) => {
+      const m = w.mandate(p.mandateId!);
+      if (body.enabled && m.env !== 'paper')
+        throw new Failure(403, 'FORBIDDEN', 'Exploration runs only on a paper account, within its limits.');
+      if (body.enabled && body.confirmation !== 'EXPLORE PAPER') throw new Failure(422, 'VALIDATION', 'Type EXPLORE PAPER to turn exploration on.');
+      if (Boolean(m.exploration) !== Boolean(body.enabled)) {
+        m.exploration = Boolean(body.enabled);
+        w.log('Risk', m.name + ' · ' + (m.exploration ? 'Exploration on' : 'Exploration off'));
+      }
       return mandateView(m);
     },
     resetLossLimits: (p, body) => {

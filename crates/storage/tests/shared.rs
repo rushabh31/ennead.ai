@@ -207,8 +207,19 @@ async fn reference_load_is_idempotent(pool: PgPool) {
     let first = storage::reference::load(&pool, &f, &s).await.unwrap();
     // Four fixture versions (event-continuation@5 since Ennead_8) plus the four market-only
     // versions (strategies/market/, BE-STRAT; event-continuation@6 since Ennead_8) plus the seven
-    // TA-library Market versions (ema-crossover ... squeeze-breakout).
-    assert_eq!(first.strategies, 15);
+    // TA-library Market versions (ema-crossover ... squeeze-breakout), plus each finding-edge
+    // version once its slice (S1, S2, SW1) has written the manifest.
+    let pending = [
+        "daily-reversal",
+        "intraday-momentum",
+        "news-reaction",
+        "relative-strength",
+    ]
+    .iter()
+    .filter(|d| s.join("market").join(d).join("manifest.json").exists())
+    .count();
+    let versions = 15 + pending as i64;
+    assert_eq!(first.strategies as i64, versions);
     assert_eq!(first.evidence, 5);
     // 24 marks per fixture session (earnings, earnings-session-t2, wide-spread).
     assert_eq!(first.marks, 72);
@@ -216,7 +227,7 @@ async fn reference_load_is_idempotent(pool: PgPool) {
     assert_eq!((again.strategies, again.evidence, again.marks), (0, 0, 0));
     assert_eq!(
         count(&pool, "SELECT count(*) FROM desk.strategy_version").await,
-        15
+        versions
     );
     let fixture_only = format!(
         "SELECT count(*) FROM desk.strategy_version WHERE {}",

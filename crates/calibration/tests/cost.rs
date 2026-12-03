@@ -1,0 +1,104 @@
+//! Slice A: the measured cost rule (finding-edge design 3.2, 3.3). Golden values come from
+//! contracts/test-vectors/cost-model.json; they are asserted, never re-derived here.
+mod cost {
+    use calibration::cost::{cost_model, discovery_spread_bp, SampleSource, SpreadSample};
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use serde_json::Value;
+    use std::str::FromStr;
+
+    fn vector() -> Value {
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/test-vectors/cost-model.json"
+        );
+        serde_json::from_str(&std::fs::read_to_string(p).expect("vector file"))
+            .expect("vector json")
+    }
+    fn dec(v: &Value) -> Decimal {
+        Decimal::from_str(v.as_str().expect("string")).expect("decimal")
+    }
+    fn samples(v: &Value) -> Vec<SpreadSample> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| SpreadSample {
+                session: NaiveDate::parse_from_str(s[0].as_str().unwrap(), "%Y-%m-%d").unwrap(),
+                instant_min: s[1].as_u64().unwrap() as u16,
+                half_spread_bp: dec(&s[2]),
+                source: serde_json::from_value::<SampleSource>(s[3].clone()).unwrap(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cost_model_matches_the_vector() {
+        let v = vector();
+        let cases = v["cost_model"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let m = cost_model(
+                &samples(&c["samples"]),
+                dec(&c["median_close"]),
+                dec(&c["fee_per_execution"]),
+            );
+            let e = &c["expected"];
+            assert_eq!(m.half_spread_bp, dec(&e["half_spread_bp"]), "{name}");
+            assert_eq!(m.slippage_bp, dec(&e["slippage_bp"]), "{name}");
+            assert_eq!(m.stop_slippage_bp, dec(&e["stop_slippage_bp"]), "{name}");
+            assert_eq!(m.fee_per_execution, dec(&e["fee_per_execution"]), "{name}");
+            assert_eq!(
+                m.half_spread_source,
+                e["half_spread_source"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                u64::from(m.half_spread_samples),
+                e["half_spread_samples"].as_u64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                u64::from(m.half_spread_sessions),
+                e["half_spread_sessions"].as_u64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                m.half_spread_percentile,
+                dec(&e["half_spread_percentile"]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_spread_matches_the_vector() {
+        let v = vector();
+        let cases = v["discovery_spread"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let got = discovery_spread_bp(&samples(&c["samples"]));
+            let want = match &c["expected_spread_bp"] {
+                Value::Null => None,
+                x => Some(dec(x)),
+            };
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_zero_close_does_not_panic() {
+        let s: Vec<SpreadSample> = (0..60)
+            .map(|i| SpreadSample {
+                session: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()
+                    + chrono::Duration::days(i / 5),
+                instant_min: 575,
+                half_spread_bp: Decimal::ONE,
+                source: SampleSource::HistoryIex,
+            })
+            .collect();
+        let m = cost_model(&s, Decimal::ZERO, Decimal::ONE);
+        assert_eq!(m.half_spread_bp, Decimal::ONE);
+    }
+}

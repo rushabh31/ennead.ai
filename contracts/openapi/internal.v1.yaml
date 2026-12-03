@@ -571,7 +571,7 @@ components:
         stress_exit_price: { type: string }
         stress_loss: { type: string }
         expected_model_cost: { type: string }
-        binding: { type: string, enum: [cash, planned_loss, liquidity, exposure, ceiling] }
+        binding: { type: string, enum: [cash, planned_loss, liquidity, exposure, ceiling, stress] }
         components: { type: object, properties: { cash_max: { type: integer }, loss_max: { type: integer }, liquidity_max: { type: integer }, exposure_max: { type: integer } } }
         gate_message: { type: [string, 'null'] }
     NodeResult:

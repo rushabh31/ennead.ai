@@ -2,31 +2,38 @@
 //! window, replay every (symbol, Market strategy version) pair through the pure `calibration`
 //! crate and store one digested calibration per pair.
 //!
+//! Finding-edge (slice D): the job also samples historical quotes into `desk.spread_sample` and
+//! builds the measured cost model from them (`calibration::cost`, design 3.1, 3.2), and feeds the
+//! engine the stored news as stamps and each session's prior close (4.1, 4.3). Alpaca historical
+//! quotes and news history have never been exercised against the real service; a refused or
+//! failing sampler degrades to stored quotes or the 3 bp default, as before.
+//!
 //! This code only reads the venue (the data client is GET-only), writes `desk.calibration_bar`,
 //! `desk.market_session` and `desk.calibration` as the `desk_worker` role, and never touches
 //! `desk.market_observation`. A calibration is evidence from past data: it supplies a score and
 //! never relaxes a live condition.
 use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue, DataFeed};
-use calibration::{CalibrationBody, CostModel, MethodParams, PairData, SessionBars};
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
+use brokers::alpaca_quotes::QuoteHistory;
+use calibration::cost::{SampleSource, SpreadSample};
+use calibration::{CalibrationBody, CostModel, MethodParams, NewsStamp, PairData, SessionBars};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use domain::enums::GatewayKind;
 use domain::ids::{ConnectionId, TenantId};
 use market::TradingSession;
 use rust_decimal::Decimal;
 use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use storage::calibration as cal;
 use storage::market_data as md;
+use storage::spread;
 use storage::tx;
 
 /// The backfill asks for at most this many symbols at a time (design 5).
 const SYMBOLS_PER_REQUEST: usize = 20;
-/// Stored quotes needed before their median half-spread replaces the floor (design 4.3).
-const MIN_QUOTES_FOR_SPREAD: i64 = 500;
-const HALF_SPREAD_FLOOR_BP: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
-const SLIPPAGE_BP: Decimal = Decimal::from_parts(2, 0, 0, false, 0);
-const STOP_SLIPPAGE_BP: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
+/// A spread sample reads the quotes of `[T, T + 60 s)` (3.1).
+const SAMPLE_SECS: i64 = 60;
 /// A stored session whose last bar starts this close to the close counts as already fetched.
 const COMPLETE_TAIL_MINUTES: i64 = 30;
 /// `valid_days` is capped at four weeks (design 6.2).
@@ -78,24 +85,188 @@ pub fn us_eastern_offset(date: NaiveDate) -> FixedOffset {
     domain::live::us_eastern_offset(date)
 }
 
-/// The cost model of design 4.3 for one pair.
-pub fn cost_model(
-    stored_half_spread: Option<(Decimal, i64)>,
+/// The instant `instant_min` minutes after New York midnight on the session's date, when its
+/// sample window `[T, T + 60 s)` lies inside the regular session (an early close drops the later
+/// instants).
+pub fn sample_instant(session: &TradingSession, instant_min: u16) -> Option<DateTime<Utc>> {
+    let midnight = us_eastern_offset(session.date)
+        .from_local_datetime(&session.date.and_hms_opt(0, 0, 0)?)
+        .single()?
+        .with_timezone(&Utc);
+    let t = midnight + Duration::minutes(i64::from(instant_min));
+    (t >= session.open_at && t + Duration::seconds(SAMPLE_SECS) <= session.close_at).then_some(t)
+}
+
+/// The sessions sampled for a calibration (3.1): every 5th session of the window plus the last 5.
+pub fn sampled_sessions(window: &[TradingSession]) -> Vec<&TradingSession> {
+    let n = window.len();
+    window
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 5 == 0 || i + 5 >= n)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// The measured cost model of one pair (3.2) from the stored `history` samples and the `stored`
+/// fallback: only samples of a window session at an instant inside its regular session, history of
+/// the job's feed only, one sample per (session, instant) with history first and stored quotes
+/// filling the gaps.
+pub fn measured_cost(
+    history: &[SpreadSample],
+    stored: &[SpreadSample],
+    window: &[TradingSession],
+    feed: &str,
+    median_close: Decimal,
     fee_per_execution: Decimal,
 ) -> CostModel {
-    let (half_spread_bp, source) = match stored_half_spread {
-        Some((bp, n)) if n >= MIN_QUOTES_FOR_SPREAD => {
-            (bp.max(HALF_SPREAD_FLOOR_BP), "stored_quotes")
-        }
-        _ => (HALF_SPREAD_FLOOR_BP, "floor"),
+    let own = if feed == "sip" {
+        SampleSource::HistorySip
+    } else {
+        SampleSource::HistoryIex
     };
-    CostModel {
-        half_spread_bp,
-        slippage_bp: SLIPPAGE_BP,
-        stop_slippage_bp: STOP_SLIPPAGE_BP,
-        fee_per_execution,
-        half_spread_source: source.to_owned(),
+    let by_date: BTreeMap<NaiveDate, &TradingSession> =
+        window.iter().map(|s| (s.date, s)).collect();
+    let mut picked: BTreeMap<(NaiveDate, u16), SpreadSample> = BTreeMap::new();
+    let history = history.iter().filter(|s| s.source == own);
+    let stored = stored
+        .iter()
+        .filter(|s| s.source == SampleSource::StoredIex);
+    for s in history.chain(stored) {
+        let regular = by_date
+            .get(&s.session)
+            .is_some_and(|w| sample_instant(w, s.instant_min).is_some());
+        if regular {
+            picked
+                .entry((s.session, s.instant_min))
+                .or_insert_with(|| s.clone());
+        }
     }
+    let samples: Vec<SpreadSample> = picked.into_values().collect();
+    calibration::cost::cost_model(&samples, median_close, fee_per_execution)
+}
+
+/// The median close of the bars (mean of the middle two on an even count); zero when none.
+pub fn median_close(sessions: &[SessionBars]) -> Decimal {
+    let mut closes: Vec<Decimal> = sessions
+        .iter()
+        .flat_map(|s| s.bars.iter().map(|b| b.close))
+        .collect();
+    closes.sort();
+    let n = closes.len();
+    match n {
+        0 => Decimal::ZERO,
+        _ if n % 2 == 1 => closes[n / 2],
+        _ => (closes[n / 2 - 1] + closes[n / 2]) / Decimal::TWO,
+    }
+}
+
+/// The news stamps of one symbol (4.1). One rule for the calibration and the live Market run:
+/// `storage::market_runs::news_stamps`.
+pub fn news_stamps(
+    items: &[market::NewsItem],
+    symbol: &str,
+    now: DateTime<Utc>,
+    delay_secs: u32,
+) -> anyhow::Result<Vec<NewsStamp>> {
+    Ok(storage::market_runs::news_stamps(
+        items, symbol, now, delay_secs,
+    )?)
+}
+
+/// `prev_closes` of the engine: for each session after the first, the last bar close of the
+/// calendar session right before it. A prior session without bars gives no entry; nothing reaches
+/// further back.
+pub fn prev_closes(calendar: &[SessionBars]) -> BTreeMap<NaiveDate, Decimal> {
+    calendar
+        .windows(2)
+        .filter_map(|w| Some((w[1].date, w[0].bars.last()?.close)))
+        .collect()
+}
+
+/// Samples the historical quotes of the sampled sessions at the six instants and stores them
+/// (`source = history`). (session, instant) keys already stored are not asked again. The first
+/// refusal (`Ok(None)`: the plan does not serve the feed) or error stops the sampling for the job:
+/// the calibration then uses what is stored, else the default. Never exercised against the real
+/// Alpaca service.
+/// shortcut: a window with no valid quote stores nothing, so it is asked again on the next run.
+async fn sample_spreads(
+    pool: &PgPool,
+    sampler: &dyn QuoteHistory,
+    args: &CalibrateArgs,
+    feed: &str,
+    window: &[TradingSession],
+    symbols: &[String],
+) -> anyhow::Result<u64> {
+    let (Some(first), Some(last)) = (window.first(), window.last()) else {
+        return Ok(0);
+    };
+    if !matches!(feed, "iex" | "sip") {
+        return Ok(0);
+    }
+    let own = if feed == "sip" {
+        SampleSource::HistorySip
+    } else {
+        SampleSource::HistoryIex
+    };
+    let mut stored = 0;
+    for symbol in symbols {
+        let have: BTreeSet<(NaiveDate, u16)> = {
+            let mut t = tx::scoped_read(pool, args.tenant).await?;
+            let s = spread::samples(&mut t, args.connection, symbol, first.date, last.date).await?;
+            t.commit().await?;
+            s.into_iter()
+                .filter(|s| s.source == own)
+                .map(|s| (s.session, s.instant_min))
+                .collect()
+        };
+        let mut rows = Vec::new();
+        let mut refused = false;
+        'sessions: for session in sampled_sessions(window) {
+            for &instant in &spread::SAMPLE_INSTANTS {
+                let Some(at) = sample_instant(session, instant) else {
+                    continue;
+                };
+                if have.contains(&(session.date, instant)) {
+                    continue;
+                }
+                match sampler.sample(symbol, at, feed).await {
+                    Ok(Some(q)) => {
+                        if let Some(bp) = q.half_spread_bp {
+                            rows.push(spread::SpreadSampleRow {
+                                symbol: symbol.clone(),
+                                session_date: session.date,
+                                instant_min: instant,
+                                sampled_at: at,
+                                half_spread_bp: bp,
+                                quotes: q.quotes,
+                                source: "history".into(),
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!(%symbol, feed, "historical quotes not served; using stored samples");
+                        refused = true;
+                        break 'sessions;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%symbol, feed, error = %e, "historical quotes failed; using stored samples");
+                        refused = true;
+                        break 'sessions;
+                    }
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let mut t = tx::scoped(pool, args.tenant).await?;
+            stored += spread::record_samples(&mut t, args.connection, feed, &rows).await?;
+            t.commit().await?;
+        }
+        if refused {
+            break;
+        }
+    }
+    Ok(stored)
 }
 
 /// `(lower_bound - lambda * es95) / reserved_capital * 10000`, the scorer's formula
@@ -229,6 +400,13 @@ pub async fn run(
         }
         picked
     };
+    // Daily-bar versions belong to `calibrate_daily`; replayed on minute bars they are noise.
+    let manifests: Vec<_> = manifests
+        .into_iter()
+        .filter(|m| {
+            !crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str())
+        })
+        .collect();
     if manifests.is_empty() {
         anyhow::bail!("no Market strategy version to calibrate");
     }
@@ -266,12 +444,16 @@ pub async fn run(
             anyhow::anyhow!("backfill needs a data client (or pass --no-backfill)")
         })?;
         backfill_sessions(pool, data, &args, now).await?;
-        let sessions = stored_sessions(pool, &args, now, window_len).await?;
+        // One session more than the window: its last close is the first session's prior close.
+        let sessions = stored_sessions(pool, &args, now, window_len + 1).await?;
         report.bars_stored = backfill_bars(pool, data, &args, &feed, &sessions, &symbols).await?;
+        let window = &sessions[sessions.len().saturating_sub(window_len)..];
+        sample_spreads(pool, data, &args, &feed, window, &symbols).await?;
     }
 
-    // The data window: the last complete sessions ending at --to.
-    let sessions = stored_sessions(pool, &args, now, window_len).await?;
+    // The data window: the last complete sessions ending at --to, and the session before it.
+    let mut sessions = stored_sessions(pool, &args, now, window_len + 1).await?;
+    let prior = (sessions.len() > window_len).then(|| sessions.remove(0));
     let (Some(first), Some(last)) = (sessions.first(), sessions.last()) else {
         anyhow::bail!(
             "no stored session between {} and {}: backfill first (omit --no-backfill)",
@@ -303,46 +485,71 @@ pub async fn run(
         return Ok(report);
     }
     let (window_from, window_to) = (first.open_at, last.close_at);
+    let bars_from = prior.as_ref().map_or(window_from, |p| p.open_at);
     let data_to = last.date;
 
-    // Per symbol: session bars and the half-spread; then one pair per (symbol, version).
+    // News of the window (a day before it too: pre-open stories count at the open), as known now:
+    // a backfilled row replays from `published_at + delay`, never from `received_at`.
+    let news_items = {
+        let mut t = tx::scoped_read(pool, args.tenant).await?;
+        let items = md::news_between(
+            &mut t,
+            args.connection,
+            window_from - Duration::days(1),
+            window_to,
+            now,
+        )
+        .await?;
+        t.commit().await?;
+        items
+    };
+
+    // Per symbol: session bars, prior closes, news stamps and the spread samples; then one pair
+    // per (symbol, version).
     struct SymbolData {
         symbol: String,
         sessions: Vec<SessionBars>,
-        stored_spread: Option<(Decimal, i64)>,
+        prev_closes: BTreeMap<NaiveDate, Decimal>,
+        news: Vec<NewsStamp>,
+        history: Vec<SpreadSample>,
+        stored: Vec<SpreadSample>,
+        median_close: Decimal,
     }
     let mut per_symbol = Vec::with_capacity(symbols.len());
     for symbol in &symbols {
         let mut t = tx::scoped_read(pool, args.tenant).await?;
-        let bars = cal::bars_between(
-            &mut t,
-            args.connection,
-            symbol,
-            &feed,
-            window_from,
-            window_to,
-        )
-        .await?;
-        let stored_spread =
-            cal::median_half_spread_bp(&mut t, args.connection, symbol, window_from, window_to)
+        let bars =
+            cal::bars_between(&mut t, args.connection, symbol, &feed, bars_from, window_to).await?;
+        let history =
+            spread::samples(&mut t, args.connection, symbol, first.date, last.date).await?;
+        let stored =
+            spread::stored_quote_samples(&mut t, args.connection, symbol, first.date, last.date)
                 .await?;
         t.commit().await?;
-        let mut session_bars = Vec::with_capacity(sessions.len());
-        for s in &sessions {
+        let mut calendar = Vec::with_capacity(sessions.len() + 1);
+        for s in prior.iter().chain(&sessions) {
             let bars = market::session::session_bars(&bars, symbol, s, now)
                 .map_err(|e| anyhow::anyhow!("{symbol} {}: {e}", s.date))?;
-            session_bars.push(SessionBars {
+            calendar.push(SessionBars {
                 date: s.date,
                 open_at: s.open_at,
                 close_at: s.close_at,
                 bars,
             });
         }
-        session_bars = own_sessions(session_bars);
+        let prev_closes = prev_closes(&calendar);
+        if prior.is_some() {
+            calendar.remove(0);
+        }
+        let session_bars = own_sessions(calendar);
         per_symbol.push(SymbolData {
             symbol: symbol.clone(),
+            median_close: median_close(&session_bars),
             sessions: session_bars,
-            stored_spread,
+            prev_closes,
+            news: news_stamps(&news_items, symbol, now, params.news_usable_delay_secs)?,
+            history,
+            stored,
         });
     }
     let mut pairs = Vec::new();
@@ -352,9 +559,18 @@ pub async fn run(
                 symbol: &sd.symbol,
                 manifest: m,
                 sessions: &sd.sessions,
-                cost: cost_model(sd.stored_spread, m.cost_assumptions.fee_per_execution),
+                cost: measured_cost(
+                    &sd.history,
+                    &sd.stored,
+                    &sessions,
+                    &feed,
+                    sd.median_close,
+                    m.cost_assumptions.fee_per_execution,
+                ),
                 feed: &feed,
                 universe_size,
+                news: &sd.news,
+                prev_closes: &sd.prev_closes,
             });
         }
     }

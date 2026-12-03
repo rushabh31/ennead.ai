@@ -3,6 +3,7 @@ pub mod exit_resolve;
 pub mod exits;
 pub mod flatten;
 pub mod order;
+pub mod overnight; // overnight paper N-A (stub by N-P0)
 pub mod protection;
 
 pub use exit_resolve::{

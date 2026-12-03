@@ -1,4 +1,5 @@
 //! Owner: task A. Sizing and policy gates. Depends only on `domain`.
+pub mod gap; // overnight paper N-B (stub by N-P0)
 pub mod gates;
 pub mod negotiate;
 pub mod policy;

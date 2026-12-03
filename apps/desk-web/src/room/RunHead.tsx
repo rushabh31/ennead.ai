@@ -15,6 +15,9 @@ interface Props {
   onFlatten: () => void;
 }
 
+/** Finding edge 7 (X-1): an exploration run trades without model support; never presented as edge or profit. */
+export const EXPLORATION_LABEL = 'Exploration: no edge shown';
+
 export function RunHead({ d, sh, known, held, replay, playing, canFlatten, onFlatten }: Props) {
   const last = Math.min(sh, d.bars.length - 1);
   const close = d.bars[last]!.close;
@@ -59,6 +62,7 @@ export function RunHead({ d, sh, known, held, replay, playing, canFlatten, onFla
               </span>
             ) : null}
             {status}
+            {d.snap.run.lane === 'exploration' ? <Pill cl="warn">{EXPLORATION_LABEL}</Pill> : null}
           </div>
           <small>
             {[

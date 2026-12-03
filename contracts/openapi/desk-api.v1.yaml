@@ -221,7 +221,14 @@ paths:
       tags: [mandates]
       operationId: patchMandate
       x-owner: D
-      description: Inserts a new draft revision. Already-issued approvals stay bound to old terms; pending decisions of this mandate become ineligible when the new revision is activated (approve returns 409 REQUOTE_REQUIRED).
+      description: |
+        Inserts a new draft revision. Already-issued approvals stay bound to old terms; pending decisions of this mandate become ineligible when the new revision is activated (approve returns 409 REQUOTE_REQUIRED).
+        Overnight-paper design 3 and 10 (owner decision 2026-12-03): on a paper mandate the submitted
+        policy.overnight_exposure is kept (a save without policy keeps the stored value), and the server also sets it to
+        true when the saved revision pins a version whose manifest holds overnight (session_rules.hold_overnight); the
+        person's switch or the pin is the consent. On a live mandate a
+        revision with overnight_exposure true, or one that pins an overnight version, is refused 403 FORBIDDEN (gate
+        OVERNIGHT_NOT_PAPER). A manifest that cannot be read counts as overnight.
       parameters: [ { $ref: '#/components/parameters/MandateId' }, { $ref: '#/components/parameters/IfMatch' } ]
       requestBody: { required: true, content: { application/json: { schema: { unevaluatedProperties: false, allOf: [ { $ref: '#/components/schemas/MandateFields' }, { type: object, properties: { reason: { type: string } } } ] } } } }
       responses:
@@ -252,6 +259,27 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [paused], additionalProperties: false, properties: { paused: { type: boolean }, reason: { type: string, default: 'User request' } } } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+
+  /v1/mandates/{mandateId}/exploration:
+    post:
+      tags: [mandates]
+      operationId: setMandateExploration
+      x-owner: X
+      description: |
+        Finding edge 7 (owner decision X-1). A person (scope mandate:activate) turns the paper-only exploration lane on
+        with the typed confirmation 'EXPLORE PAPER', or off (no confirmation). Turning off is always allowed. Turning on
+        is refused 403 FORBIDDEN (gate EXPLORATION_NOT_PAPER) for a live mandate, and 409 CONFLICT once the account has
+        used its 20 exploration entries; 422 VALIDATION without the exact confirmation; 403 for a principal that is
+        not a person. Setting the current value again changes nothing. Writes activity '<name> · Exploration on' |
+        '<name> · Exploration off' (kind Risk). Agents, the research worker and /internal/v1 can never set it.
+      parameters: [ { $ref: '#/components/parameters/MandateId' } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MandateExplorationRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Mandate' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
 
   /v1/mandates/{mandateId}/reset-loss-limits:
     post:
@@ -777,6 +805,9 @@ paths:
         unchanged version records nothing new. Same Idempotency-Key + body returns the original response; another body
         is 409 IDEMPOTENCY_CONFLICT. Works with the operator flag on or off. Never unlocks live and never sends an
         order. Activity 'Strategy <id> approved for live entries' (kind Live).
+        Overnight-paper design 10: a version whose manifest holds overnight (session_rules.hold_overnight) is never live,
+        whatever its approval state; approving one is refused 403 FORBIDDEN (gate OVERNIGHT_NOT_PAPER), and a manifest that
+        cannot be read counts as overnight.
       parameters: [ { $ref: '#/components/parameters/StrategyVersionId' }, { $ref: '#/components/parameters/IdempotencyKeyRequired' } ]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/StrategyApproveInput' } } } }
       responses:
@@ -855,6 +886,7 @@ paths:
         digest), family_grown (more lineages hold a selection-passed, unexpired calibration for the same data_to than
         the family_size this calibration was corrected for; recalibrate) or paper_record (fewer closed paper trades of this calibration than paper_trades_required, a failing
         verdict over them, or a calibration of the same symbol and strategy version suspended in the last 45 days).
+        A calibration of a version that holds overnight (paper only) is refused 403 FORBIDDEN (gate OVERNIGHT_NOT_PAPER).
         An approval does not carry over to a later calibration. Same Idempotency-Key + body returns the original
         response; another body is 409 IDEMPOTENCY_CONFLICT. Approval never unlocks live, never changes limits or
         authority and never sends an order; every live condition still applies at submission, T1 and send. Activity
@@ -1654,7 +1686,7 @@ components:
         trailing_distance: { $ref: '#/components/schemas/Decimal', default: '0.00' }
         max_gross_exposure: { $ref: '#/components/schemas/Decimal', default: '2050.00' }
         max_issuer_concentration_pct: { $ref: '#/components/schemas/Decimal', default: '100' }
-        overnight_exposure: { type: boolean, default: false }
+        overnight_exposure: { type: boolean, default: false, description: 'Overnight-paper design 3 (owner decision 2026-12-03): paper only; the person sets it, and pinning an overnight version also sets it; a live mandate with it is refused 403 OVERNIGHT_NOT_PAPER.' }
         leverage_cap: { $ref: '#/components/schemas/Decimal', default: '1' }
         drawdown_limit: { $ref: '#/components/schemas/Decimal', default: '200.00' }
         consecutive_loss_cooldown: { type: integer, default: 3 }
@@ -1688,6 +1720,31 @@ components:
         strategy: { type: string, enum: ['Event continuation', 'Range breakout', 'Trend following'], description: 'Maps to event-continuation@5 | range-breakout@2 | trend-following@4 for a new or edited mandate. An existing mandate keeps the version it pinned (for example event-continuation@3) until it is edited.' }
         authority: { $ref: '../schemas/defs.v1.json#/$defs/Authority' }
         policy: { $ref: '#/components/schemas/MandatePolicy' }
+    MandateExploration:
+      type: object
+      description: >-
+        Finding edge 7 (owner decision X-1). The paper-only exploration lane of this mandate. Optional (absent on
+        older servers); absent means off. While `enabled`, the market scan may start a run for the best-ranked
+        eligible pair without model support (the entry still comes from the strategy's deterministic signal). Limits,
+        enforced at T1 (gate EXPLORATION_NOT_PAPER): paper only, one open exploration position, one exploration entry a
+        day, notional at most `notional_cap`, `entries_limit` entries in total per account, then the lane turns itself
+        off. Exploration runs, orders and receipts carry lane = exploration and are never evidence (not counted toward
+        a calibration's closed paper trades, the calibration monitor or live-access step 2). Expected result: small
+        paper losses; no edge is shown.
+      required: [enabled, entries_used, entries_limit, notional_cap]
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        entries_used: { type: integer, minimum: 0, description: Exploration entries of the mandate's account so far. }
+        entries_limit: { type: integer, const: 20 }
+        notional_cap: { $ref: '../schemas/defs.v1.json#/$defs/Decimal', examples: ['200.00'] }
+    MandateExplorationRequest:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        confirmation: { type: string, description: "Required to turn the lane on: exactly 'EXPLORE PAPER'. Not needed to turn it off." }
     Mandate:
       unevaluatedProperties: false
       allOf:
@@ -1705,6 +1762,7 @@ components:
             policy_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
             strategy_version_ids: { type: array, items: { type: string } }
             follow_discovery: { type: boolean, description: "Real desk 5.6. Whether the mandate trades the symbols eligible in its connection's newest discovery scan (desk.mandate_discovery). Optional (absent on older servers); absent means false." }
+            exploration: { $ref: '#/components/schemas/MandateExploration' }
             runnable_fixtures: { type: array, items: { $ref: '../schemas/defs.v1.json#/$defs/FixtureId' }, description: "Ennead_8. Fixtures whose primary pair this mandate's pinned strategies may run (domain::policy::fixture_strategies_for: a pinned version may run an older version of the same strategy, never a newer one). A @3 mandate lists earnings-session and wide-spread-session; a @5 mandate lists all three. Optional (absent on older servers)." }
             allocation: { type: object, properties: { available: { $ref: '#/components/schemas/Decimal' }, reserved: { $ref: '#/components/schemas/Decimal' } } }
             preview:
@@ -1769,6 +1827,7 @@ components:
             - { type: 'null' }
         run_source: { type: string, enum: [fixture, market], description: "Present for a market run (getRun, listRuns and the startRun response); absent means fixture." }
         market_symbol: { type: string, description: "Market runs: the real symbol traded." }
+        lane: { type: string, const: exploration, description: "Finding edge 7. Present only on a run of the paper-only exploration lane (never evidence; label 'Exploration: no edge shown'); absent means the standard lane." }
         created_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
         decision_id: { type: [string, 'null'], format: uuid }
         reason: { type: [string, 'null'] }
@@ -2770,7 +2829,7 @@ components:
         strategy::score_pair's formula for display; the browser does no arithmetic. paper_trades_required comes from
         DESK_CALIBRATION_PAPER_TRADES (default 10, floor 10: a lower value reads as 10). A calibration is evidence from past data and does not
         promise a profit; it only supplies a score: every live condition still applies and fails closed.
-      required: [calibration_id, label, digest, symbol, strategy_version_id, manifest_digest, method_version, feed, universe_size, seed, seed_overridden, data_from, data_to, selection_from, selection_to, evaluation_from, evaluation_to, data_digest, family_size, signals, unfilled, selection_trades, sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio, score_bp, lambda, reserved_capital, model_support, support_reasons, capacity_ok, status, valid_until, created_at, approval, suspension, paper_trades, live_trades, paper_trades_required, approve_phrase]
+      required: [calibration_id, label, digest, symbol, strategy_version_id, manifest_digest, method_version, feed, universe_size, seed, seed_overridden, data_from, data_to, selection_from, selection_to, evaluation_from, evaluation_to, data_digest, family_size, signals, unfilled, selection_trades, sample_size, trade_sessions, cost_model, ev_net, lower_bound, es95, stdev, stress_ratio, score_bp, lambda, reserved_capital, model_support, support_reasons, capacity_ok, status, valid_until, created_at, approval, suspension, paper_trades, live_trades, paper_trades_required, approve_phrase]
       additionalProperties: false
       properties:
         calibration_id: { type: string, format: uuid }
@@ -2779,7 +2838,7 @@ components:
         symbol: { type: string }
         strategy_version_id: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' }
         manifest_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
-        method_version: { type: string, examples: ['calib@1'] }
+        method_version: { type: string, examples: ['calib@2'], description: "calib@2 since 2026-12-03 (measured spread, 60 + 120 sessions); older calib@1 rows stay as history." }
         feed: { type: string, enum: [iex, sip] }
         universe_size: { type: integer, minimum: 1 }
         seed: { type: integer, minimum: 0 }
@@ -2797,6 +2856,7 @@ components:
         selection_trades: { type: integer, minimum: 0 }
         sample_size: { type: integer, minimum: 0, description: Trades of the evaluation window. }
         trade_sessions: { type: integer, minimum: 0 }
+        cost_model: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/CalibrationCostModel' } ], description: The stored cost model; null when the stored row lacks one. }
         ev_net: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
         lower_bound: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
         es95: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Decimal' } ] }
@@ -2817,6 +2877,23 @@ components:
         live_trades: { type: integer, minimum: 0 }
         paper_trades_required: { type: integer, minimum: 10 }
         approve_phrase: { type: string, pattern: '^APPROVE CALIBRATION cal-[0-9a-f]{8}$' }
+    CalibrationCostModel:
+      type: object
+      description: |
+        The cost model the calibration replayed with (finding-edge design 3.2). half_spread_source is 'history_sip',
+        'history_iex', 'stored_iex' or 'default' for calib@2 ('floor' or 'stored_quotes' on calib@1 rows, which also lack
+        the three sample fields). Alpaca historical quotes were never exercised against the real service.
+      required: [half_spread_bp, slippage_bp, stop_slippage_bp, fee_per_execution, half_spread_source]
+      additionalProperties: false
+      properties:
+        half_spread_bp: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        slippage_bp: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        stop_slippage_bp: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        fee_per_execution: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
+        half_spread_source: { type: string, enum: [history_sip, history_iex, stored_iex, default, floor, stored_quotes] }
+        half_spread_samples: { type: integer, minimum: 0 }
+        half_spread_sessions: { type: integer, minimum: 0 }
+        half_spread_percentile: { $ref: '../schemas/defs.v1.json#/$defs/Decimal' }
     CalibrationList:
       type: object
       required: [items]

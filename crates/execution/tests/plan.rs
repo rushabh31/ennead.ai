@@ -21,6 +21,7 @@ fn exit(stop: Decimal, target: Decimal, trail: Decimal, bar: u32) -> ExitPolicy 
         review_after_entry_bars: 2,
         time_stop_bar: bar,
         final_target: None,
+        time_stop_session: None,
     }
 }
 

@@ -5,6 +5,7 @@ use domain::time::bar_time;
 use rust_decimal::{Decimal, MathematicalOps, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
+pub mod context;
 pub mod stats;
 pub mod ta;
 

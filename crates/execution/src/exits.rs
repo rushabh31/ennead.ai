@@ -112,6 +112,7 @@ mod tests {
             final_target: t2.then(|| FinalTarget {
                 trigger_close_gte: dec!(51.10),
             }),
+            time_stop_session: None,
         }
     }
 

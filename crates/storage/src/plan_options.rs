@@ -98,7 +98,7 @@ pub(crate) async fn negotiation(
         &Exposure::from(d),
         d.environment == Environment::Live,
     );
-    let (recent_lows, entry_ref, time_limit_label) = match run.fixture {
+    let (recent_lows, entry_ref, mut time_limit_label) = match run.fixture {
         Some(_) => {
             let fx = run.session()?;
             let proposal_bar =
@@ -134,6 +134,10 @@ pub(crate) async fn negotiation(
             (Vec::new(), p.limit_price, format!("{label} ET"))
         }
     };
+    // Overnight (design 5): the session time stop is read first; its bar only marks the entry close.
+    if let Some(label) = execution::plan::session_time_limit(&p.exit_policy) {
+        time_limit_label = label;
+    }
     Ok(Negotiation {
         gate_ctx,
         recent_lows,

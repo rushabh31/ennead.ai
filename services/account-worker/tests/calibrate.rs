@@ -1,7 +1,8 @@
 //! Market calibration package D: the backfill and the calibrate job against a local mock of the
 //! Alpaca data host (no real service is ever called) and a fresh database as the worker role.
 use account_worker::calibrate::{
-    cost_model, own_sessions, run, score_bp, us_eastern_offset, CalibrateArgs, CalibrateReport,
+    measured_cost, median_close, news_stamps, own_sessions, prev_closes, run, sample_instant,
+    sampled_sessions, score_bp, us_eastern_offset, CalibrateArgs, CalibrateReport,
 };
 use brokers::alpaca_data::{AlpacaDataClient, AlpacaDataConfig, AlpacaDataVenue};
 use chrono::NaiveDate;
@@ -16,7 +17,7 @@ use storage::market_data as md;
 use storage::testkit::{role_pool, seeded};
 use storage::tx;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn d(s: &str) -> NaiveDate {
     s.parse().unwrap()
@@ -46,39 +47,237 @@ fn the_us_eastern_offset_follows_the_dst_rule() {
     assert_eq!(hours("2027-01-15"), -5);
 }
 
+fn session(date: &str, close_h: u32) -> market::TradingSession {
+    use chrono::TimeZone;
+    let day = d(date);
+    let off = us_eastern_offset(day);
+    let at = |h, m| {
+        off.from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    market::TradingSession {
+        date: day,
+        open_at: at(9, 30),
+        close_at: at(close_h, 0),
+    }
+}
+
 #[test]
-fn the_cost_model_uses_the_floor_until_enough_quotes_exist() {
-    let fee = dec!(0.00);
-    let floor = cost_model(None, fee);
-    assert_eq!(floor.half_spread_bp, dec!(3));
-    assert_eq!(floor.half_spread_source, "floor");
+fn sample_instants_lie_inside_the_regular_session() {
+    let full = session("2026-11-23", 16);
     assert_eq!(
-        (floor.slippage_bp, floor.stop_slippage_bp),
-        (dec!(2), dec!(5))
+        sample_instant(&full, 575).unwrap().to_rfc3339(),
+        "2026-11-23T14:35:00+00:00"
     );
-    // Fewer than 500 quotes: the floor, even for a wide median.
+    // 15:55 + 60 s still ends by the 16:00 close
+    assert!(sample_instant(&full, 955).is_some());
+    // an early close (13:00) drops the afternoon instants
+    let early = session("2026-11-27", 13);
+    assert!(sample_instant(&early, 720).is_some());
+    assert!(sample_instant(&early, 810).is_none());
+    assert!(sample_instant(&early, 955).is_none());
+}
+
+#[test]
+fn every_fifth_session_and_the_last_five_are_sampled() {
+    let window: Vec<_> = (0..12)
+        .map(|i| session(&(d("2026-11-02") + chrono::Days::new(i)).to_string(), 16))
+        .collect();
+    let picked: Vec<usize> = sampled_sessions(&window)
+        .iter()
+        .map(|s| window.iter().position(|w| w.date == s.date).unwrap())
+        .collect();
+    assert_eq!(picked, [0, 5, 7, 8, 9, 10, 11]);
+}
+
+fn sample(
+    day: NaiveDate,
+    instant: u16,
+    bp: rust_decimal::Decimal,
+    source: calibration::cost::SampleSource,
+) -> calibration::cost::SpreadSample {
+    calibration::cost::SpreadSample {
+        session: day,
+        instant_min: instant,
+        half_spread_bp: bp,
+        source,
+    }
+}
+
+#[test]
+fn the_cost_model_takes_measured_samples_of_the_feed_and_window_only() {
+    use calibration::cost::SampleSource::*;
+    let window: Vec<_> = (0..14)
+        .map(|i| session(&(d("2026-11-02") + chrono::Days::new(i)).to_string(), 16))
+        .collect();
+    let instants = [575u16, 630, 720, 810, 900];
+    let grid = |bp, src| -> Vec<_> {
+        window
+            .iter()
+            .flat_map(|w| instants.map(|m| sample(w.date, m, bp, src)))
+            .collect()
+    };
+    // 70 history samples over 14 sessions: measured, p75 rounded up
+    let m = measured_cost(
+        &grid(dec!(1.234), HistoryIex),
+        &[],
+        &window,
+        "iex",
+        dec!(100),
+        dec!(0.10),
+    );
+    assert_eq!(m.half_spread_source, "history_iex");
+    assert_eq!(m.half_spread_bp, dec!(1.24));
+    assert_eq!((m.half_spread_samples, m.half_spread_sessions), (70, 14));
+    assert_eq!(m.fee_per_execution, dec!(0.10));
+    // sip history on an iex job does not count; stored quotes are the fallback
+    let s = measured_cost(
+        &grid(dec!(1), HistorySip),
+        &grid(dec!(4.5), StoredIex),
+        &window,
+        "iex",
+        dec!(100),
+        dec!(0),
+    );
     assert_eq!(
-        cost_model(Some((dec!(9), 499)), fee).half_spread_source,
-        "floor"
+        (s.half_spread_source.as_str(), s.half_spread_bp),
+        ("stored_iex", dec!(4.5))
+    );
+    // history first: a stored sample of the same (session, instant) never double counts
+    let both = measured_cost(
+        &grid(dec!(1), HistoryIex),
+        &grid(dec!(9), StoredIex),
+        &window,
+        "iex",
+        dec!(100),
+        dec!(0),
     );
     assert_eq!(
-        cost_model(Some((dec!(9), 499)), fee).half_spread_bp,
-        dec!(3)
+        (both.half_spread_samples, both.half_spread_bp),
+        (70, dec!(1))
     );
-    // 500 quotes: the median when it is above the floor, the floor when it is below.
-    let wide = cost_model(Some((dec!(9), 500)), dec!(0.35));
+    // samples outside the window or the regular session are dropped: too few left, the default
+    let late: Vec<_> = window
+        .iter()
+        .flat_map(|w| [sample(w.date, 990, dec!(1), HistoryIex)])
+        .collect();
+    let mut outside = grid(dec!(1), HistoryIex);
+    for x in &mut outside {
+        x.session = x.session + chrono::Days::new(100);
+    }
+    outside.extend(late);
+    let def = measured_cost(&outside, &[], &window, "iex", dec!(100), dec!(0));
     assert_eq!(
         (
-            wide.half_spread_bp,
-            wide.half_spread_source.as_str(),
-            wide.fee_per_execution
+            def.half_spread_source.as_str(),
+            def.half_spread_bp,
+            def.half_spread_samples
         ),
-        (dec!(9), "stored_quotes", dec!(0.35))
+        ("default", dec!(3), 0)
     );
+}
+
+fn news(id: &str, published: &str, headline: &str) -> market::NewsItem {
+    let t: chrono::DateTime<chrono::Utc> = published.parse().unwrap();
+    market::NewsItem {
+        venue_id: id.into(),
+        published_at: t,
+        updated_at: t,
+        // backfilled today: never decides when a story is usable
+        received_at: "2026-12-03T00:00:00Z".parse().unwrap(),
+        headline: headline.into(),
+        source: "benzinga".into(),
+        url: None,
+        symbols: vec!["AAPL".into()],
+        verification: market::news::Verification::VendorReported,
+    }
+}
+
+#[test]
+fn news_stamps_are_clustered_delayed_and_never_count_later_items() {
+    let items = [
+        news(
+            "b",
+            "2026-11-20T15:10:30Z",
+            "Apple beats estimates on iPhone sales",
+        ),
+        news(
+            "a",
+            "2026-11-20T15:00:30Z",
+            "Apple beats estimates on iPhone sales",
+        ),
+        news(
+            "c",
+            "2026-11-20T15:01:00Z",
+            "Apple beats estimates on iPhone sales again",
+        ),
+        news(
+            "z",
+            "2026-11-20T18:00:00Z",
+            "Apple names a new chief financial officer",
+        ),
+    ];
+    let now = "2026-12-03T12:00:00Z".parse().unwrap();
+    let stamps = news_stamps(&items, "AAPL", now, 120).unwrap();
+    let got: Vec<_> = stamps
+        .iter()
+        .map(|s| {
+            (
+                s.usable_at.to_rfc3339(),
+                s.venue_id.as_str(),
+                s.cluster_size,
+            )
+        })
+        .collect();
+    // a: 15:00:30 + 120 s, rounded up to 15:03; c (15:01 + 2 min = 15:03) is usable with it,
+    // b (usable 15:13) is not, so it does not count yet
     assert_eq!(
-        cost_model(Some((dec!(1.5), 900)), fee).half_spread_bp,
-        dec!(3)
+        got,
+        [
+            ("2026-11-20T15:03:00+00:00".to_string(), "a", 2),
+            ("2026-11-20T18:02:00+00:00".to_string(), "z", 1),
+        ]
     );
+    // another symbol's news is not this symbol's
+    assert!(news_stamps(&items, "MSFT", now, 120).unwrap().is_empty());
+}
+
+#[test]
+fn a_prior_close_comes_only_from_the_session_right_before() {
+    use calibration::SessionBars;
+    let bar = |c| market::Bar {
+        bar: 0,
+        start: "2026-11-20T14:30:00Z".parse().unwrap(),
+        open: c,
+        high: c,
+        low: c,
+        close: c,
+        volume: 1,
+    };
+    let s = |date: &str, bars| {
+        let t = session(date, 16);
+        SessionBars {
+            date: t.date,
+            open_at: t.open_at,
+            close_at: t.close_at,
+            bars,
+        }
+    };
+    let cal = [
+        s("2026-11-18", vec![bar(dec!(99)), bar(dec!(100))]),
+        s("2026-11-19", vec![]),
+        s("2026-11-20", vec![bar(dec!(101))]),
+        s("2026-11-23", vec![bar(dec!(102))]),
+    ];
+    let p = prev_closes(&cal);
+    // the 20th's prior session has no bars: no entry, never the 18th's close
+    assert_eq!(
+        p.into_iter().collect::<Vec<_>>(),
+        [(d("2026-11-19"), dec!(100)), (d("2026-11-23"), dec!(101))]
+    );
+    assert_eq!(median_close(&cal), dec!(100.5));
+    assert_eq!(median_close(&[]), dec!(0));
 }
 
 fn body(lower: Option<&str>, es: Option<&str>) -> calibration::CalibrationBody {
@@ -95,6 +294,9 @@ fn body(lower: Option<&str>, es: Option<&str>) -> calibration::CalibrationBody {
             stop_slippage_bp: dec!(5),
             fee_per_execution: dec!(0),
             half_spread_source: "floor".into(),
+            half_spread_samples: 0,
+            half_spread_sessions: 0,
+            half_spread_percentile: rust_decimal::Decimal::ZERO,
         },
         lambda: p.lambda,
         reserved_capital: p.reserved_capital,
@@ -545,4 +747,172 @@ fn a_symbol_is_given_only_the_sessions_it_has_bars_for() {
     // fewer than two sessions with bars: nothing is dropped (the pure job reports too little data)
     let all = own_sessions(vec![sess(0, true), sess(1, false), sess(2, false)]);
     assert_eq!(all.len(), 3);
+}
+
+/// Historical quotes for any window: one quote a second after `start`, bid 190.00 / ask 190.10.
+struct Quotes;
+impl Respond for Quotes {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let start = req
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "start")
+            .map(|(_, v)| v.parse::<chrono::DateTime<chrono::Utc>>().unwrap())
+            .unwrap();
+        let t = (start + chrono::Duration::seconds(1)).to_rfc3339();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "quotes": [{"t": t, "bp": 190.00, "bs": 1, "ap": 190.10, "as": 1, "c": ["R"]}],
+            "symbol": "AAPL", "next_page_token": null
+        }))
+    }
+}
+
+async fn quote_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v2/stocks/AAPL/quotes")
+        .count()
+}
+
+async fn cost_models(owner: &PgPool) -> Vec<(String, serde_json::Value, String)> {
+    sqlx::query_as(
+        "SELECT method_version, cost_model, data_digest FROM desk.calibration
+          ORDER BY method_version, strategy_version_id",
+    )
+    .fetch_all(owner)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn served_quotes_measure_the_cost_and_a_calib1_row_is_superseded_not_updated(owner: PgPool) {
+    let s = setup(owner).await;
+    // an older calib@1 row of the same pair
+    let mut old = body(None, None);
+    old.method_version = "calib@1".into();
+    let mut t = tx::scoped(&s.worker, s.args.tenant).await.unwrap();
+    storage::calibration::insert(&mut t, s.args.connection, &old)
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    let before = cost_models(&s.owner).await;
+
+    let server = MockServer::start().await;
+    mock_venue(&server, LONG).await;
+    Mock::given(method("GET"))
+        .and(path("/v2/stocks/AAPL/quotes"))
+        .respond_with(Quotes)
+        .mount(&server)
+        .await;
+    let data = client(&server);
+    let first = run(&s.worker, Some(data.clone()), &strategies(), s.args.clone())
+        .await
+        .unwrap();
+    assert!(first.pairs.iter().all(|p| p.created));
+    let asked = quote_requests(&server).await;
+    // 126 sessions: every 5th (26) and the last 5 (one shared), six instants each
+    assert_eq!(asked, (26 + 4) * 6);
+    assert_eq!(
+        count(
+            &s.owner,
+            "SELECT count(*) FROM desk.spread_sample WHERE source = 'history' AND feed = 'iex'"
+        )
+        .await,
+        asked as i64
+    );
+    let rows = cost_models(&s.owner).await;
+    // the calib@1 row is untouched; the new calib@2 rows carry the measured model
+    assert_eq!(rows[0], before[0]);
+    let new: Vec<_> = rows.iter().filter(|r| r.0 == "calib@2").collect();
+    assert_eq!(new.len(), 2);
+    for (_, cost, _) in &new {
+        // (190.10 - 190.00) / 380.10 x 10000 = 2.6309 bp, p75 rounded up to 0.01
+        assert_eq!(cost["half_spread_source"], "history_iex");
+        assert_eq!(cost["half_spread_bp"], "2.64");
+        assert_eq!(cost["half_spread_samples"], 180);
+        assert_eq!(cost["half_spread_sessions"], 30);
+    }
+
+    // the same inputs: no quote asked again, the same digests, nothing new stored
+    let second = run(&s.worker, Some(data), &strategies(), s.args.clone())
+        .await
+        .unwrap();
+    assert_eq!(quote_requests(&server).await, asked);
+    assert!(second.pairs.iter().all(|p| !p.created));
+    assert_eq!(cost_models(&s.owner).await, rows);
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_refused_sampler_leaves_the_default_cost(owner: PgPool) {
+    let s = setup(owner).await;
+    let server = MockServer::start().await;
+    mock_venue(&server, LONG).await;
+    Mock::given(method("GET"))
+        .and(path("/v2/stocks/AAPL/quotes"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "code": 40310000, "message": "subscription does not permit querying recent SIP data"
+        })))
+        .mount(&server)
+        .await;
+    let report = run(
+        &s.worker,
+        Some(client(&server)),
+        &strategies(),
+        s.args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_two_pairs(&report);
+    // the first refusal stops the sampling for the job
+    assert_eq!(quote_requests(&server).await, 1);
+    assert_eq!(
+        count(&s.owner, "SELECT count(*) FROM desk.spread_sample").await,
+        0
+    );
+    for (_, cost, _) in cost_models(&s.owner).await {
+        assert_eq!(cost["half_spread_source"], "default");
+        assert_eq!(cost["half_spread_bp"], "3");
+        assert_eq!(cost["half_spread_samples"], 0);
+    }
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn daily_bar_versions_are_left_to_the_daily_job(owner: PgPool) {
+    let s = setup(owner).await;
+    let server = MockServer::start().await;
+    mock_venue(&server, LONG).await;
+    let data = client(&server);
+    // every Market version: none of the daily ones is replayed on minute bars
+    let all = CalibrateArgs {
+        versions: vec![],
+        dry_run: true,
+        ..s.args.clone()
+    };
+    let report = run(&s.worker, Some(data.clone()), &strategies(), all)
+        .await
+        .unwrap();
+    assert!(!report.pairs.is_empty());
+    assert!(report
+        .pairs
+        .iter()
+        .all(|p| !["daily-reversal@1", "relative-strength@1"]
+            .contains(&p.strategy_version_id.as_str())));
+    // named alongside an intraday version: skipped, the intraday one still runs
+    let named = CalibrateArgs {
+        versions: vec!["daily-reversal@1".into(), "ema-crossover@1".into()],
+        dry_run: true,
+        ..s.args.clone()
+    };
+    let report = run(&s.worker, Some(data), &strategies(), named)
+        .await
+        .unwrap();
+    let ids: Vec<_> = report
+        .pairs
+        .iter()
+        .map(|p| p.strategy_version_id.as_str())
+        .collect();
+    assert_eq!(ids, ["ema-crossover@1"]);
 }

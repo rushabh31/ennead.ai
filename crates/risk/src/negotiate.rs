@@ -306,8 +306,17 @@ pub fn point(
     if planned_loss <= Decimal::ZERO {
         return Err(NegotiateError::NonPositiveLoss);
     }
-    let stress_exit_price = round2(stop - gap_offset(p));
-    let stress_loss = round2(p.stress_loss + delta);
+    let (stress_exit_price, stress_loss) = if p.exit_policy.time_stop_session.is_some() {
+        // Overnight (design 7): the gap stress exit is set by the entry and the symbol's gap, not
+        // by the stop, so a tighter stop keeps it; a wider stop may only lower it further.
+        let exit = round2((stop - gap_offset(p)).min(p.stress_exit_price));
+        (
+            exit,
+            round2(p.stress_loss + q * (p.stress_exit_price - exit)),
+        )
+    } else {
+        (round2(stop - gap_offset(p)), round2(p.stress_loss + delta))
+    };
 
     // Rewards.
     let ex = &p.exit_policy;

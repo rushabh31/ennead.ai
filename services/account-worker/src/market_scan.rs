@@ -94,6 +94,9 @@ pub struct StoragePort {
     pub strategies_dir: PathBuf,
     pub live_trading: bool,
     pub scoring: Arc<dyn ScoringSource>,
+    /// The connection and data client that read corporate actions before an overnight paper
+    /// start (overnight-paper design 8). `None`: an overnight start is refused (fail closed).
+    pub corporate_actions: Option<(ConnectionId, Arc<brokers::alpaca_data::AlpacaDataClient>)>,
 }
 
 impl StoragePort {
@@ -103,7 +106,74 @@ impl StoragePort {
             strategies_dir,
             live_trading,
             scoring: Arc::new(StoredOrNone),
+            corporate_actions: None,
         }
+    }
+}
+
+/// Calendar days a corporate-action read reaches past today: the longest hold (10 sessions,
+/// ON-3) plus one, with weekend and holiday margin.
+pub const CORPORATE_ACTION_DAYS: i64 = 16;
+
+impl StoragePort {
+    /// Overnight-paper design 8: before a paper run of a mandate that pins an overnight version
+    /// starts, the symbol's corporate actions are read through today + [`CORPORATE_ACTION_DAYS`]
+    /// (New York date), so the entry gate has a fresh read. No client or a failed read starts
+    /// nothing (gate `CORPORATE_ACTION`). Other mandates read nothing. The Alpaca
+    /// corporate-actions path was never exercised against the real service.
+    async fn read_corporate_actions(
+        &self,
+        tenant: TenantId,
+        input: &StartMarketRunInput,
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let state = {
+            let mut t = tx::scoped_read(&self.pool, tenant).await?;
+            research::mandate_state(&mut t, input.mandate_id, None, None).await?
+        };
+        if state.environment != Environment::Paper {
+            return Ok(());
+        }
+        let manifests = overnight_manifests(&self.strategies_dir).unwrap_or_default();
+        // `strategies`: the widened paper list, so an unpinned overnight version gets its read too.
+        let overnight = state.strategies.iter().any(|id| {
+            manifests
+                .iter()
+                .any(|m| &m.strategy_version_id == id && m.session_rules.hold_overnight)
+        });
+        if !overnight {
+            return Ok(());
+        }
+        let refused = |why: String| {
+            tracing::warn!(mandate = %input.mandate_id, symbol = %input.symbol, %why,
+                "overnight start refused: corporate actions not read");
+            StorageError::Api(domain::error::ApiError::policy(
+                domain::enums::GateCode::CorporateAction,
+                format!(
+                    "Corporate actions for {} could not be read: {why}",
+                    input.symbol
+                ),
+            ))
+        };
+        let Some((connection, data)) = &self.corporate_actions else {
+            return Err(refused("no market data client".into()));
+        };
+        let today = now
+            .with_timezone(&domain::live::us_eastern_offset(now.date_naive()))
+            .date_naive();
+        let through = today + chrono::Duration::days(CORPORATE_ACTION_DAYS);
+        crate::corporate_actions::read_once(
+            &self.pool,
+            data,
+            tenant,
+            *connection,
+            std::slice::from_ref(&input.symbol),
+            now,
+            through,
+        )
+        .await
+        .map_err(|e| refused(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -116,6 +186,22 @@ impl ScanPort for StoragePort {
         symbol: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
+        // Overnight-paper design 10: the scan never starts an overnight run for a live account.
+        let state = {
+            let mut t = tx::scoped_read(&self.pool, tenant).await?;
+            research::mandate_state(&mut t, mandate, None, None).await?
+        };
+        if state.environment != Environment::Paper {
+            let manifests = overnight_manifests(&self.strategies_dir);
+            if live_overnight_refused(
+                state.environment,
+                &state.pinned_strategies,
+                manifests.as_deref(),
+            ) {
+                tracing::warn!(%mandate, "scan refused: a live mandate allows an overnight version");
+                return Ok(false);
+            }
+        }
         market_runs::would_qualify(
             &self.pool,
             tenant,
@@ -133,6 +219,7 @@ impl ScanPort for StoragePort {
         input: StartMarketRunInput,
         now: DateTime<Utc>,
     ) -> Result<MarketRunStart, StorageError> {
+        self.read_corporate_actions(tenant, &input, now).await?;
         market_runs::start_market_run(
             &self.pool,
             tenant,
@@ -144,6 +231,32 @@ impl ScanPort for StoragePort {
         )
         .await
     }
+}
+
+/// Every manifest on disk (fixture and Market versions); `None` when they cannot be read.
+fn overnight_manifests(dir: &std::path::Path) -> Option<Vec<strategy::StrategyManifest>> {
+    let mut all = strategy::load_manifests(dir).ok()?;
+    all.extend(strategy::manifest::load_manifests_for(dir, domain::live::RunSource::Market).ok()?);
+    Some(all)
+}
+
+/// Overnight-paper design 10: whether a mandate of `environment` that pins `pinned` (widened to
+/// the Market versions it allows) is refused by the scan. Only a mandate that is not paper is;
+/// a version with `session_rules.hold_overnight`, an unknown version or unreadable manifests
+/// (`None`) refuse it (fail closed). Pure.
+pub fn live_overnight_refused(
+    environment: Environment,
+    pinned: &[String],
+    manifests: Option<&[strategy::StrategyManifest]>,
+) -> bool {
+    environment != Environment::Paper
+        && domain::policy::market_strategies_for(pinned)
+            .iter()
+            .any(|id| {
+                manifests
+                    .and_then(|all| all.iter().find(|m| &m.strategy_version_id == id))
+                    .is_none_or(|m| m.session_rules.hold_overnight)
+            })
 }
 
 /// What one scan did, for tests and logs.
@@ -182,7 +295,8 @@ pub async fn after_poll(
     let strategies_dir = std::env::var("DESK_STRATEGIES_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("strategies"));
-    let port = StoragePort::new(pool.clone(), strategies_dir, live_trading);
+    let mut port = StoragePort::new(pool.clone(), strategies_dir, live_trading);
+    port.corporate_actions = cfg.discovery.data.clone().map(|d| (cfg.connection, d));
     let report = scan(
         pool,
         cfg.tenant,

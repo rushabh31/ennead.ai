@@ -188,7 +188,8 @@ string_enum!(GateCode {
     LossCooldown => "LOSS_COOLDOWN", MaxActivePositions => "MAX_ACTIVE_POSITIONS",
     MaxOrdersPerDay => "MAX_ORDERS_PER_DAY", ExposureLimit => "EXPOSURE_LIMIT",
     OvernightExposure => "OVERNIGHT_EXPOSURE", SlippageLimit => "SLIPPAGE_LIMIT",
-    ParticipationLimit => "PARTICIPATION_LIMIT",
+    ParticipationLimit => "PARTICIPATION_LIMIT", ExplorationNotPaper => "EXPLORATION_NOT_PAPER",
+    OvernightNotPaper => "OVERNIGHT_NOT_PAPER", CorporateAction => "CORPORATE_ACTION",
 });
 
 impl GateCode {
@@ -232,6 +233,13 @@ impl GateCode {
             GateCode::OvernightExposure => "Position would be held overnight.".into(),
             GateCode::SlippageLimit => "Expected slippage exceeds the mandate limit.".into(),
             GateCode::ParticipationLimit => "Order size exceeds the participation limit.".into(),
+            GateCode::ExplorationNotPaper => {
+                "Exploration runs only on a paper account, within its limits.".into()
+            }
+            // Overnight-paper design 10: an overnight version is never live.
+            GateCode::OvernightNotPaper => "Overnight holds run only on a paper account.".into(),
+            // Overnight-paper design 8 (ON-1): never hold through an ex-date; an unread source fails closed.
+            GateCode::CorporateAction => "A corporate action falls inside the planned hold.".into(),
         }
     }
 }
@@ -241,6 +249,13 @@ string_enum!(RejectionCode {
     LowerBoundNotPositive => "LOWER_BOUND_NOT_POSITIVE", NoModelSupport => "NO_MODEL_SUPPORT",
     NoExecutableQuote => "NO_EXECUTABLE_QUOTE", Capacity => "CAPACITY", StressLimit => "STRESS_LIMIT",
     Warmup => "WARMUP", NotInUniverse => "NOT_IN_UNIVERSE",
+});
+
+// Overnight-paper design 8: the corporate actions that block an overnight hold through their
+// ex-date (desk.corporate_action.kind, migration 0039).
+string_enum!(CorporateActionKind {
+    Split => "split", ReverseSplit => "reverse_split", SpinOff => "spin_off", Merger => "merger",
+    CashDividend => "cash_dividend",
 });
 
 string_enum!(GatewayKind {

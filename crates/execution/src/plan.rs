@@ -75,7 +75,14 @@ pub fn check_revision(old: &PlanTerms, new: &PlanTerms, held: i64) -> Result<(),
     if n.trailing_exit.trigger_close_lte < n.protective_stop.trigger {
         return Err(R::TrailingBelowStop);
     }
-    if n.time_stop_bar > o.time_stop_bar {
+    // Overnight (design 5): a session time stop is read before the bar, which then only marks the
+    // entry session's close. Adding or dropping it is a shape change (below).
+    let extended = match (o.time_stop_session, n.time_stop_session) {
+        (Some(o), Some(n)) => n > o,
+        (None, None) => n.time_stop_bar > o.time_stop_bar,
+        _ => false,
+    };
+    if extended {
         return Err(R::TimeExtended);
     }
     if n.scale_out.quantity > o.scale_out.quantity {
@@ -84,6 +91,7 @@ pub fn check_revision(old: &PlanTerms, new: &PlanTerms, held: i64) -> Result<(),
     if n.protective_stop.order_type != o.protective_stop.order_type
         || (o.protective_stop.native_required && !n.protective_stop.native_required)
         || (!o.trailing_exit.after_scale_out && n.trailing_exit.after_scale_out)
+        || o.time_stop_session.is_some() != n.time_stop_session.is_some()
     {
         return Err(R::PolicyShape);
     }
@@ -108,4 +116,92 @@ pub fn check_revision(old: &PlanTerms, new: &PlanTerms, held: i64) -> Result<(),
         return Err(R::NotTwoDecimals);
     }
     Ok(())
+}
+
+/// The plan's time limit in words for an overnight policy (design 5): the time stop is sent at the
+/// open after `n` sessions, and no calendar is read here, so it is said in sessions, never as a
+/// date. `None` for an intraday policy, whose label stays its clock time.
+pub fn session_time_limit(policy: &ExitPolicy) -> Option<String> {
+    policy.time_stop_session.map(|n| match n {
+        1 => "the open 1 session after entry".to_string(),
+        n => format!("the open {n} sessions after entry"),
+    })
+}
+
+#[cfg(test)]
+mod overnight_tests {
+    use super::*;
+    use domain::proposal::{ProtectiveStop, ScaleOut, TrailingExit};
+    use rust_decimal_macros::dec;
+
+    fn terms(bar: u32, sessions: Option<u32>) -> PlanTerms {
+        PlanTerms {
+            instrument_id: "i1".into(),
+            strategy_version: "s1".into(),
+            quantity: 10,
+            exit: ExitPolicy {
+                protective_stop: ProtectiveStop {
+                    trigger: dec!(95.00),
+                    order_type: "stop".into(),
+                    native_required: true,
+                },
+                scale_out: ScaleOut {
+                    trigger_close_gte: dec!(110.00),
+                    quantity: 5,
+                },
+                trailing_exit: TrailingExit {
+                    after_scale_out: true,
+                    trigger_close_lte: dec!(98.00),
+                },
+                review_after_entry_bars: 2,
+                time_stop_bar: bar,
+                final_target: None,
+                time_stop_session: sessions,
+            },
+        }
+    }
+
+    #[test]
+    fn the_session_time_stop_is_read_before_the_bar() {
+        let old = terms(387, Some(5));
+        assert_eq!(check_revision(&old, &terms(387, Some(4)), 10), Ok(()));
+        // A later bar on the same session count extends nothing: the bar is the entry close.
+        assert_eq!(check_revision(&old, &terms(389, Some(5)), 10), Ok(()));
+        assert_eq!(
+            check_revision(&old, &terms(10, Some(6)), 10),
+            Err(RevisionRefusal::TimeExtended)
+        );
+    }
+
+    #[test]
+    fn adding_or_dropping_the_session_stop_is_a_shape_change() {
+        let intraday = terms(20, None);
+        let overnight = terms(20, Some(1));
+        assert_eq!(
+            check_revision(&intraday, &overnight, 10),
+            Err(RevisionRefusal::PolicyShape)
+        );
+        assert_eq!(
+            check_revision(&overnight, &intraday, 10),
+            Err(RevisionRefusal::PolicyShape)
+        );
+        // Intraday keeps its bar rule.
+        assert_eq!(
+            check_revision(&intraday, &terms(21, None), 10),
+            Err(RevisionRefusal::TimeExtended)
+        );
+    }
+
+    #[test]
+    fn the_overnight_time_limit_is_said_in_sessions() {
+        assert_eq!(session_time_limit(&terms(20, None).exit), None);
+        assert_eq!(
+            session_time_limit(&terms(387, Some(1)).exit).as_deref(),
+            Some("the open 1 session after entry")
+        );
+        assert_eq!(
+            session_time_limit(&terms(387, Some(5)).exit).as_deref(),
+            Some("the open 5 sessions after entry")
+        );
+    }
 }

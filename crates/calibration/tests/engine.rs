@@ -9,6 +9,9 @@ use rust_decimal_macros::dec;
 use std::path::PathBuf;
 use strategy::StrategyManifest;
 
+static NO_PREV_CLOSES: std::collections::BTreeMap<NaiveDate, Decimal> =
+    std::collections::BTreeMap::new();
+
 const SESSION_MINUTES: u32 = 390;
 
 fn repo(p: &str) -> PathBuf {
@@ -48,7 +51,10 @@ fn cost() -> CostModel {
         slippage_bp: dec!(2),
         stop_slippage_bp: dec!(5),
         fee_per_execution: dec!(0.10),
-        half_spread_source: "floor".into(),
+        half_spread_source: "default".into(),
+        half_spread_samples: 0,
+        half_spread_sessions: 0,
+        half_spread_percentile: Decimal::ZERO,
     }
 }
 
@@ -92,6 +98,8 @@ fn run(m: &StrategyManifest, sessions: &[SessionBars]) -> Backtest {
         cost: cost(),
         feed: "iex",
         universe_size: 1,
+        news: &[],
+        prev_closes: &NO_PREV_CLOSES,
     };
     engine::backtest(&pair, &MethodParams::default()).unwrap()
 }
@@ -421,6 +429,8 @@ fn a_version_without_a_relative_exit_is_an_error() {
         cost: cost(),
         feed: "iex",
         universe_size: 1,
+        news: &[],
+        prev_closes: &NO_PREV_CLOSES,
     };
     assert!(matches!(
         engine::backtest(&pair, &MethodParams::default()),
@@ -439,6 +449,8 @@ fn sessions_out_of_order_are_refused() {
         cost: cost(),
         feed: "iex",
         universe_size: 1,
+        news: &[],
+        prev_closes: &NO_PREV_CLOSES,
     };
     assert!(matches!(
         engine::backtest(&pair, &MethodParams::default()),
@@ -541,4 +553,194 @@ fn a_scale_out_on_the_last_bar_of_early_ending_data_closes_the_whole_position() 
     assert_eq!(qty, t.quantity, "nothing is dropped: {:?}", t.exits);
     assert_eq!(t.exits.len(), 1);
     assert_eq!(t.exits[0].quantity, 500);
+}
+
+// ---- calib@2: news availability and prior-day context (finding-edge 4.1, 4.3; slice G) ----
+// These pairs read the context features `features::context::add_context` appends (slice F) through
+// the two new signals (slices S1, S2). Alpaca news history was never exercised against the real service.
+
+fn context_pair<'a>(
+    m: &'a StrategyManifest,
+    sessions: &'a [SessionBars],
+    news: &'a [calibration::types::NewsStamp],
+    prev_closes: &'a std::collections::BTreeMap<NaiveDate, Decimal>,
+) -> PairData<'a> {
+    PairData {
+        symbol: "TEST",
+        manifest: m,
+        sessions,
+        cost: cost(),
+        feed: "iex",
+        universe_size: 1,
+        news,
+        prev_closes,
+    }
+}
+
+fn context_manifest(id: &str, implementation: &str, params: serde_json::Value) -> StrategyManifest {
+    let mut v = serde_json::to_value(breakout()).unwrap();
+    v["strategy_version_id"] = id.into();
+    v["implementation"] = implementation.into();
+    v["warmup_bars"] = 1.into();
+    v["feature_dependencies"] = serde_json::json!([]);
+    v["parameters"] = params;
+    v["relative_exit"] = serde_json::json!({
+        "protective_stop": {"offset_bp": "-50", "order_type": "stop", "native_required": true},
+        "scale_out": {"trigger_offset_bp": "200", "fraction_of_filled": "1"},
+        "trailing_exit": {"after_scale_out": true, "trigger_offset_bp": "-25"},
+        "review_after_entry_bars": 2,
+        "time_stop_after_entry_minutes": 25
+    });
+    serde_json::from_value(v).unwrap()
+}
+
+fn param(value: &str) -> serde_json::Value {
+    serde_json::json!({"value": value, "min": "0", "max": "100000", "unit": "x"})
+}
+
+/// news-reaction@1 with its default thresholds (finding-edge 5.2).
+fn news_reaction() -> StrategyManifest {
+    context_manifest(
+        "news-reaction@1",
+        "news_reaction",
+        serde_json::json!({
+            "max_news_age_min": param("15"),
+            "min_reaction_bp": param("30"),
+            "min_relative_volume": param("2"),
+        }),
+    )
+}
+
+/// intraday-momentum@1 with `min_open_return_bp` 10.
+fn intraday_momentum() -> StrategyManifest {
+    context_manifest(
+        "intraday-momentum@1",
+        "intraday_momentum",
+        serde_json::json!({ "min_open_return_bp": param("10") }),
+    )
+}
+
+/// Flat at 100.00 (volume 1000) until bar 62; from bar 63 the close is 101.00 on volume 5000:
+/// a +100 bp move on five times the volume, after a story usable at 15:33 (bar 62 closes then).
+fn news_day() -> SessionBars {
+    let mut s = session(0, |n| {
+        if n < 63 {
+            flat(dec!(100.00))
+        } else {
+            flat(dec!(101.00))
+        }
+    });
+    for b in &mut s.bars {
+        b.volume = if b.bar < 63 { 1000 } else { 5000 };
+    }
+    s
+}
+
+fn stamp(usable_at: chrono::DateTime<Utc>) -> calibration::types::NewsStamp {
+    calibration::types::NewsStamp {
+        usable_at,
+        venue_id: "n1".into(),
+        cluster_size: 1,
+    }
+}
+
+#[test]
+fn a_story_counts_only_from_its_usable_time() {
+    let m = news_reaction();
+    let s = [news_day()];
+    let none = std::collections::BTreeMap::new();
+    // Published 15:30:30: usable at 15:30:30 + 120 s, rounded up to the 15:33 bar close. Only the
+    // published time enters, so a backfilled row (received today) replays like a live one.
+    let published = s[0].open_at + Duration::minutes(60) + Duration::seconds(30);
+    let usable =
+        features::context::usable_at(published, MethodParams::default().news_usable_delay_secs);
+    assert_eq!(usable, s[0].open_at + Duration::minutes(63));
+    let news = [stamp(usable)];
+    let bt = engine::backtest(
+        &context_pair(&m, &s, &news, &none),
+        &MethodParams::default(),
+    )
+    .unwrap();
+    // The move closes with bar 63 (15:34), the first close after the story is usable.
+    assert_eq!(bt.trades.len(), 1, "{bt:?}");
+    assert_eq!(bt.trades[0].signal_bar, 63);
+
+    // A story usable only after the move (15:40) never sees it: the reaction is measured from the
+    // close before it became usable, so nothing enters.
+    let late = [stamp(s[0].open_at + Duration::minutes(70))];
+    let bt = engine::backtest(
+        &context_pair(&m, &s, &late, &none),
+        &MethodParams::default(),
+    )
+    .unwrap();
+    assert_eq!(bt.signals, 0, "{bt:?}");
+
+    // No news, no trade.
+    let bt = engine::backtest(&context_pair(&m, &s, &[], &none), &MethodParams::default()).unwrap();
+    assert_eq!(bt.signals, 0);
+}
+
+#[test]
+fn news_out_of_order_is_refused() {
+    let m = news_reaction();
+    let s = [news_day()];
+    let none = std::collections::BTreeMap::new();
+    let news = [
+        stamp(s[0].open_at + Duration::minutes(70)),
+        stamp(s[0].open_at + Duration::minutes(63)),
+    ];
+    assert!(matches!(
+        engine::backtest(
+            &context_pair(&m, &s, &news, &none),
+            &MethodParams::default()
+        ),
+        Err(calibration::CalibrationError::Unordered)
+    ));
+}
+
+/// 100.50 all day: from a prior close of 100.00 the 10:00 return is +50 bp; the afternoon is flat.
+fn momentum_day(day: i64) -> SessionBars {
+    session(day, |_| flat(dec!(100.50)))
+}
+
+#[test]
+fn the_prior_close_comes_only_from_the_prior_session_map() {
+    let m = intraday_momentum();
+    let s = [momentum_day(0), momentum_day(1)];
+    // Only the second session has a prior close: the first never enters, even though its own
+    // closes and the session before it are in the data.
+    let prev = std::collections::BTreeMap::from([(s[1].date, dec!(100.00))]);
+    let bt = engine::backtest(&context_pair(&m, &s, &[], &prev), &MethodParams::default()).unwrap();
+    assert_eq!(bt.trades.len(), 1, "{bt:?}");
+    let t = &bt.trades[0];
+    assert_eq!(t.session, s[1].date);
+    // Signal at the 15:30 close (bar 359), entry 15:31, time stop 25 minutes later (bar 385).
+    assert_eq!((t.signal_bar, t.entry_bar), (359, 360));
+    assert_eq!(t.exits[0].rule, "time_stop");
+
+    // No prior closes at all: the engine never derives one from the previous session's bars.
+    let none = std::collections::BTreeMap::new();
+    let bt = engine::backtest(&context_pair(&m, &s, &[], &none), &MethodParams::default()).unwrap();
+    assert_eq!(bt.signals, 0);
+}
+
+#[test]
+fn context_runs_are_deterministic() {
+    let s = [news_day(), momentum_day(1)];
+    let news = [stamp(s[0].open_at + Duration::minutes(63))];
+    let prev = std::collections::BTreeMap::from([(s[1].date, dec!(100.00))]);
+    for m in [news_reaction(), intraday_momentum()] {
+        let a = engine::backtest(
+            &context_pair(&m, &s, &news, &prev),
+            &MethodParams::default(),
+        )
+        .unwrap();
+        let b = engine::backtest(
+            &context_pair(&m, &s, &news, &prev),
+            &MethodParams::default(),
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.trades.len(), 1, "{}: {a:?}", m.strategy_version_id);
+    }
 }

@@ -18,8 +18,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use storage::testkit::{role_pool, seeded};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Request, Respond};
 
 /// `DESK_DISCOVERY` is process-wide: tests that call `tick` hold this while they set it.
 static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -54,6 +55,8 @@ struct Fake {
     assets_up: bool,
     snapshots_up: bool,
     panics: bool,
+    /// AAPL's snapshot quote is one bad IEX print (about 116 bp wide).
+    wild: bool,
     screener_calls: AtomicUsize,
 }
 
@@ -68,6 +71,7 @@ impl Fake {
             assets_up,
             snapshots_up,
             panics,
+            wild: false,
             screener_calls: AtomicUsize::new(0),
         })
     }
@@ -123,17 +127,21 @@ impl CandidateSource for Fake {
                 prev_close: Some(dec!(100)),
                 prev_volume: Some(dec!(10000000) - rust_decimal::Decimal::from(i)),
                 bid: Some(dec!(99.99)),
-                ask: Some(dec!(100.01)),
+                ask: Some(if self.wild && s == "AAPL" {
+                    dec!(101.16)
+                } else {
+                    dec!(100.01)
+                }),
             })
             .collect())
     }
 }
 
-/// Every weekday from 2026-06-01 to 2026-11-24 as a session, two flat bars each, for `symbols`
+/// Every weekday from 2026-02-02 to 2026-11-24 (at least the calib@2 window of 180) as a session, two flat bars each, for `symbols`
 /// (as the calibrate tests do).
 async fn mock_bars(server: &MockServer, symbols: &[&str]) {
     use chrono::{Datelike, Weekday};
-    let (mut day, last) = (d("2026-06-01"), d("2026-11-24"));
+    let (mut day, last) = (d("2026-02-02"), d("2026-11-24"));
     let (mut days, mut bars) = (Vec::new(), Vec::new());
     let bar = |t: DateTime<Utc>| json!({"t": t.to_rfc3339(), "o": 100.0, "h": 100.0, "l": 100.0, "c": 100.0, "v": 1000, "n": 10, "vw": 100.0});
     while day <= last {
@@ -863,4 +871,133 @@ async fn a_failed_calibration_fails_the_scan(owner: PgPool) {
             .await
             .unwrap();
     assert_eq!(phase, "failed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding-edge 3.3: the spread fact from historical quote samples of the last five sessions.
+// ---------------------------------------------------------------------------------------------
+
+/// A Fake whose AAPL snapshot quote is wild.
+fn wild() -> Arc<Fake> {
+    let mut f = Fake::with(true, true, true, false);
+    Arc::get_mut(&mut f).unwrap().wild = true;
+    f
+}
+
+/// Historical quotes: one 2 bp-wide quote (1 bp half spread) at `start` for the `good` symbols,
+/// an empty window for the rest.
+struct Quotes(&'static [&'static str]);
+
+impl Respond for Quotes {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let symbol = req
+            .url
+            .path()
+            .split('/')
+            .nth(3)
+            .unwrap_or_default()
+            .to_owned();
+        let start = req
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "start")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let quotes = if self.0.contains(&symbol.as_str()) {
+            json!([{"t": start, "bp": 99.99, "bs": 1, "ap": 100.01, "as": 1, "c": ["R"]}])
+        } else {
+            json!([])
+        };
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"quotes": quotes, "symbol": symbol, "next_page_token": null}))
+    }
+}
+
+async fn mock_quotes(server: &MockServer, good: &'static [&'static str]) {
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v2/stocks/[A-Z.]+/quotes$"))
+        .respond_with(Quotes(good))
+        .mount(server)
+        .await;
+}
+
+async fn spread_status(s: &Setup) -> serde_json::Value {
+    let status: serde_json::Value =
+        sqlx::query_scalar("SELECT source_status FROM desk.discovery_scan")
+            .fetch_one(&s.owner)
+            .await
+            .unwrap();
+    status["spread"].clone()
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn one_wild_snapshot_quote_no_longer_rejects_a_symbol_with_good_samples(owner: PgPool) {
+    let s = setup(owner, 1, false).await;
+    mock_quotes(&s.server, &["AAPL", "MSFT", "AAAA", "BBBB", "CCCC"]).await;
+    let r = run_scan(&s.worker, &s.cfg, wild(), s.data(), before_open(DAY), false)
+        .await
+        .unwrap();
+    assert_eq!(spread_status(&s).await, "samples");
+    let aapl = r.candidates.iter().find(|c| c.symbol == "AAPL").unwrap();
+    assert_ne!(aapl.reason_code.as_deref(), Some("SPREAD_WIDE"), "{aapl:?}");
+    assert_eq!(s.universe().await, ["AAAA", "AAPL", "BBBB", "CCCC", "MSFT"]);
+    // Three instants of the five sessions before 2026-11-25, per symbol, stored once.
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM desk.spread_sample WHERE symbol = 'AAPL' AND source = 'history'"
+        )
+        .await,
+        15
+    );
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM desk.spread_sample
+              WHERE session_date NOT BETWEEN '2026-11-18' AND '2026-11-24'"
+        )
+        .await,
+        0
+    );
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn too_few_samples_is_no_data(owner: PgPool) {
+    let s = setup(owner, 1, false).await;
+    mock_quotes(&s.server, &["AAPL", "MSFT"]).await;
+    let r = run_scan(
+        &s.worker,
+        &s.cfg,
+        Fake::new(true),
+        s.data(),
+        before_open(DAY),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spread_status(&s).await, "samples");
+    for sym in NEW {
+        let row = r.candidates.iter().find(|c| c.symbol == sym).unwrap();
+        assert_eq!(row.reason_code.as_deref(), Some("NO_DATA"), "{row:?}");
+    }
+    assert_eq!(s.universe().await, ["AAPL", "MSFT"]);
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_refused_sampler_keeps_the_snapshot_rule(owner: PgPool) {
+    let s = setup(owner, 1, false).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v2/stocks/[A-Z.]+/quotes$"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            json!({"code": 42210000, "message": "subscription does not permit querying recent SIP data"}),
+        ))
+        .mount(&s.server)
+        .await;
+    let r = run_scan(&s.worker, &s.cfg, wild(), s.data(), before_open(DAY), false)
+        .await
+        .unwrap();
+    assert_eq!(spread_status(&s).await, "snapshot");
+    // Today's result: the wild snapshot quote rejects AAPL; the others pass on theirs.
+    let aapl = r.candidates.iter().find(|c| c.symbol == "AAPL").unwrap();
+    assert_eq!(aapl.reason_code.as_deref(), Some("SPREAD_WIDE"), "{aapl:?}");
+    assert_eq!(s.universe().await, ["AAAA", "BBBB", "CCCC", "MSFT"]);
+    assert_eq!(s.count("SELECT count(*) FROM desk.spread_sample").await, 0);
 }

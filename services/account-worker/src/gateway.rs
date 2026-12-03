@@ -11,6 +11,43 @@ use std::sync::Arc;
 use std::time::Duration;
 use storage::clock::RunState;
 
+/// The refusal code of an exploration-lane command sent anywhere but paper.
+pub(crate) const EXPLORATION_NOT_PAPER: &str = "local:exploration_not_paper";
+
+/// Finding edge 7 (X-1), the worker's lock point: whether a command may not leave because it is
+/// in the exploration lane and the account or the gateway is not paper. Pure.
+pub(crate) fn exploration_blocks(
+    environment: domain::enums::Environment,
+    gateway: GatewayKind,
+    exploration: bool,
+) -> bool {
+    let paper = environment == domain::enums::Environment::Paper
+        && matches!(gateway, GatewayKind::AlpacaPaper | GatewayKind::Simulator);
+    exploration && !paper
+}
+
+/// [`exploration_blocks`] for a claimed command, read fresh before the send. The lane is read
+/// only when the command would leave a paper gateway; a read error sends nothing.
+pub(crate) async fn exploration_refusal(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    claimed: &storage::dispatch::ClaimedIntent,
+) -> anyhow::Result<Option<&'static str>> {
+    if !exploration_blocks(claimed.environment, claimed.gateway, true) {
+        return Ok(None);
+    }
+    let exploration = storage::admission::exploration::intent_is_exploration(
+        &ctx.pool,
+        tenant,
+        claimed.intent_id,
+    )
+    .await?;
+    Ok(
+        exploration_blocks(claimed.environment, claimed.gateway, exploration)
+            .then_some(EXPLORATION_NOT_PAPER),
+    )
+}
+
 pub(crate) fn fixture(ctx: &WorkerCtx, name: &str) -> anyhow::Result<SessionFixture> {
     let path = ctx.cfg.fixtures_dir.join(name).join("session.json");
     let text = std::fs::read_to_string(&path)
@@ -138,6 +175,46 @@ impl BrokerAdapter for Unavailable {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exploration_leaves_only_through_a_paper_gateway() {
+        use domain::enums::Environment::{Live, Paper};
+        assert!(!super::exploration_blocks(
+            Paper,
+            GatewayKind::AlpacaPaper,
+            true
+        ));
+        assert!(!super::exploration_blocks(
+            Paper,
+            GatewayKind::Simulator,
+            true
+        ));
+        assert!(super::exploration_blocks(
+            Live,
+            GatewayKind::AlpacaLive,
+            true
+        ));
+        assert!(super::exploration_blocks(
+            Paper,
+            GatewayKind::AlpacaLive,
+            true
+        ));
+        assert!(super::exploration_blocks(
+            Live,
+            GatewayKind::AlpacaPaper,
+            true
+        ));
+        assert!(super::exploration_blocks(
+            Paper,
+            GatewayKind::RobinhoodMcp,
+            true
+        ));
+        assert!(!super::exploration_blocks(
+            Live,
+            GatewayKind::AlpacaLive,
+            false
+        ));
+    }
+
     use super::*;
     use crate::WorkerConfig;
     use domain::enums::Environment;

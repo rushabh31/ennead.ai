@@ -23,6 +23,50 @@ fn ids(m: &[StrategyManifest]) -> Vec<&str> {
     m.iter().map(|m| m.strategy_version_id.as_str()).collect()
 }
 
+/// Every Market version, sorted. The finding-edge versions count once their slice (S1, S2, SW1)
+/// has written the manifest; until then they are pending, not missing.
+fn market_ids() -> Vec<&'static str> {
+    const PENDING: [(&str, &str); 4] = [
+        (
+            "daily-reversal@1",
+            "strategies/market/daily-reversal/manifest.json",
+        ),
+        (
+            "intraday-momentum@1",
+            "strategies/market/intraday-momentum/manifest.json",
+        ),
+        (
+            "news-reaction@1",
+            "strategies/market/news-reaction/manifest.json",
+        ),
+        (
+            "relative-strength@1",
+            "strategies/market/relative-strength/manifest.json",
+        ),
+    ];
+    let mut v = vec![
+        "ema-crossover@1",
+        "event-continuation@4",
+        "event-continuation@6",
+        "macd-adx-trend@1",
+        "opening-range-breakout@1",
+        "range-breakout@3",
+        "rsi-bollinger-reversion@1",
+        "squeeze-breakout@1",
+        "trend-following@5",
+        "vwap-reversion@1",
+        "zscore-reversion@1",
+    ];
+    v.extend(
+        PENDING
+            .iter()
+            .filter(|(_, p)| repo(p).exists())
+            .map(|(id, _)| *id),
+    );
+    v.sort_unstable();
+    v
+}
+
 fn by_id<'a>(m: &'a [StrategyManifest], id: &str) -> &'a StrategyManifest {
     m.iter().find(|m| m.strategy_version_id == id).unwrap()
 }
@@ -46,22 +90,7 @@ fn fixture_runs_never_see_market_versions() {
 #[test]
 fn market_runs_never_see_fixture_versions() {
     let market = load_manifests_for(&repo("strategies"), RunSource::Market).unwrap();
-    assert_eq!(
-        ids(&market),
-        [
-            "ema-crossover@1",
-            "event-continuation@4",
-            "event-continuation@6",
-            "macd-adx-trend@1",
-            "opening-range-breakout@1",
-            "range-breakout@3",
-            "rsi-bollinger-reversion@1",
-            "squeeze-breakout@1",
-            "trend-following@5",
-            "vwap-reversion@1",
-            "zscore-reversion@1"
-        ]
-    );
+    assert_eq!(ids(&market), market_ids());
     for m in &market {
         assert!(m.runs_on(RunSource::Market) && !m.runs_on(RunSource::Fixture));
         assert_eq!(m.status, "draft", "{}", m.strategy_version_id);
@@ -195,22 +224,7 @@ fn approved_lists_filter_by_run_source() {
             "trend-following@4"
         ]
     );
-    assert_eq!(
-        approved_for(&all, RunSource::Market),
-        [
-            "ema-crossover@1",
-            "event-continuation@4",
-            "event-continuation@6",
-            "macd-adx-trend@1",
-            "opening-range-breakout@1",
-            "range-breakout@3",
-            "rsi-bollinger-reversion@1",
-            "squeeze-breakout@1",
-            "trend-following@5",
-            "vwap-reversion@1",
-            "zscore-reversion@1"
-        ]
-    );
+    assert_eq!(approved_for(&all, RunSource::Market), market_ids());
 }
 
 fn write_manifest(dir: &Path, sub: &str, mut v: serde_json::Value) {

@@ -88,7 +88,8 @@ pub async fn realized(
                JOIN c ON c.calibration_id = u.calibration_id
                JOIN desk.workflow_run r
                  ON r.tenant_id = u.tenant_id AND r.run_id = u.run_id
-              WHERE u.calibration_id = $1 AND r.status = 'Closed'",
+              WHERE u.calibration_id = $1 AND r.status = 'Closed'
+                AND r.lane = 'standard'",
     )
     .bind(calibration)
     .bind(REALIZED_PNL)

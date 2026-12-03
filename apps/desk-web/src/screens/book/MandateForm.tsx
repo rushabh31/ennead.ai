@@ -13,6 +13,7 @@ import { useBookData } from '../../state/book';
 import { copy } from '../../copy';
 import { Field, Input, Select } from '../../ui/primitives';
 import { api, attempt, dec2 } from './data';
+import { EXPLORATION_LABEL } from '../../room/RunHead';
 
 type Mandate = Schemas['Mandate'];
 type Authority = Mandate['authority'];
@@ -23,6 +24,12 @@ export const AUTHORITY: Record<Authority, string> = {
   review: 'Review every proposal',
   research_only: 'Research only',
 };
+/** Finding edge 7 (X-1): never presented as edge or profit. */
+const EXPLORATION_HELP =
+  'Paper only. The crew may trade the best eligible pair without model support: one open position, one entry a day, at most 200.00, 20 entries, then it turns off. Expect small paper losses; it never counts toward live approval.';
+const EXPLORATION_CONFIRM = 'Type EXPLORE PAPER to turn exploration on';
+/** SW2 (owner decision 2026-12-03): the person's consent to overnight holds, paper only. */
+export const OVERNIGHT_LABEL = 'Hold overnight (paper only)';
 const STRATEGIES = ['Event continuation', 'Range breakout', 'Trend following'];
 
 const DEFAULTS = { name: '', capital: '2050.00', planned_loss: '25.00', stress_limit: '55.00', daily_loss: '100.00', daily_model_budget: '3.00' };
@@ -39,6 +46,12 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
   const real = summary?.workspace_kind === 'real';
   const followed = mandate?.follow_discovery ?? false;
   const [follow, setFollow] = useState(followed);
+  // finding edge 7 (X-1): the paper-only exploration lane, saved on its own call with a typed confirmation
+  const paper = real && (mandate?.environment ?? env) === 'paper';
+  const explored = mandate?.exploration?.enabled ?? false;
+  const [explore, setExplore] = useState(explored);
+  // SW2: saved in the mandate's policy (`overnight_exposure`) with the rest of the form; the server keeps it on paper only
+  const [overnight, setOvernight] = useState(mandate?.policy?.overnight_exposure ?? false);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -56,13 +69,16 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
       strategy: text('strategy') as Mandate['strategy'],
       authority,
     };
+    // a create sends only the switch; the server fills every other policy default
+    const policy = paper && mandate?.policy ? { ...mandate.policy, overnight_exposure: overnight } : mandate?.policy;
+    if (!mandate && paper && overnight) input.policy = { overnight_exposure: true } as Schemas['MandatePolicy'];
     setBusy(true);
     let saved: Mandate | undefined;
     const ok = await attempt(async () => {
       saved = mandate
         ? await api.patchMandate(
             { mandateId: mandate.mandate_id },
-            { ...input, policy: mandate.policy, reason: 'Limits edited in the workspace' },
+            { ...input, policy, reason: 'Limits edited in the workspace' },
             { ifMatch: mandate.revision },
           )
         : await api.createMandate({ accountId }, input);
@@ -74,6 +90,16 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
       activated = await attempt(() => api.activateMandate({ mandateId: done.mandate_id }, { policy_digest: done.policy_digest }, { ifMatch: done.revision }));
       // a refused follow change (for example on a locked live book) keeps its error toast instead of "Saved"
       if (real && follow !== followed && !(await attempt(() => api.putMandateDiscovery({ mandateId: done.mandate_id }, { follow_discovery: follow }))))
+        activated = false;
+      // a refused exploration change (live book, missing confirmation, used up) keeps its error toast
+      const confirmation = text('exploreConfirm').trim();
+      if (
+        paper &&
+        explore !== explored &&
+        !(await attempt(() =>
+          api.setMandateExploration({ mandateId: done.mandate_id }, explore ? { enabled: true, confirmation } : { enabled: false }),
+        ))
+      )
         activated = false;
     }
     setBusy(false);
@@ -127,6 +153,21 @@ function MandateForm({ mandate }: { mandate?: Mandate }) {
           // a live mandate's follow switch is a live term: saving it re-locks live access
           <Field label={copy.deskStatus.followSwitch} help={(mandate?.environment ?? env) === 'live' ? copy.deskStatus.relockWarning : undefined}>
             <button type="button" className="switch" role="switch" aria-checked={follow} onClick={() => setFollow(!follow)} />
+          </Field>
+        ) : null}
+        {paper ? (
+          <Field label={EXPLORATION_LABEL} help={EXPLORATION_HELP}>
+            <button type="button" className="switch" role="switch" aria-checked={explore} onClick={() => setExplore(!explore)} />
+          </Field>
+        ) : null}
+        {paper && explore && !explored ? (
+          <Field label={EXPLORATION_CONFIRM}>
+            <Input name="exploreConfirm" autoComplete="off" required />
+          </Field>
+        ) : null}
+        {paper ? (
+          <Field label={OVERNIGHT_LABEL}>
+            <button type="button" className="switch" role="switch" aria-checked={overnight} onClick={() => setOvernight(!overnight)} />
           </Field>
         ) : null}
       </fieldset>

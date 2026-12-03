@@ -411,8 +411,8 @@ pub struct VenueChecks {
     pub stops: BTreeMap<String, StopRead>,
 }
 
-/// R4-B: the client order ids of the live account's acknowledged protective stops that
-/// `open_orders` does not list: the ones the worker point-reads before reconcile may write them off.
+/// R4-B: the client order ids of the live account's acknowledged protective stops (and, on
+/// paper, those of overnight runs: overnight-paper design 6) that `open_orders` does not list: the ones the worker point-reads before reconcile may write them off.
 pub async fn missing_stops(
     pool: &PgPool,
     tenant: TenantId,
@@ -426,8 +426,8 @@ pub async fn missing_stops(
             let ids: Vec<String> = sqlx::query_scalar(
                 "SELECT client_order_id FROM desk.order_intent
                   WHERE tenant_id = desk.current_tenant() AND account_id = $1
-                    AND environment = 'live' AND kind = 'protective'
-                    AND state IN ('acknowledged','partially_filled')
+                    AND kind = 'protective' AND state IN ('acknowledged','partially_filled')
+                    AND (environment = 'live' OR hold_overnight)
                     AND NOT (client_order_id = ANY($2))
                   ORDER BY client_order_id",
             )
@@ -823,6 +823,22 @@ async fn compare_shared_tx(
             now,
         )
         .await?;
+    } else {
+        let (unprotected, stop_missing, _) = protection_check(
+            tx,
+            tenant,
+            account,
+            env,
+            reading,
+            &previous["overnight"],
+            checks,
+            now,
+        )
+        .await?;
+        if !unprotected.is_empty() || !stop_missing.is_empty() {
+            pending["overnight"] =
+                json!({ "unprotected": unprotected, "stop_missing": stop_missing });
+        }
     }
     // Cash break.
     if cash_off && previous["cash"].is_string() {
@@ -1011,48 +1027,39 @@ fn foreign_ref(symbol: &str) -> String {
     format!("live_baseline:foreign:{symbol}")
 }
 
-/// Live readiness, one reading of a live account (design M3, B1): returns the `live` part of the
-/// comparison's pending state, which the next reading reads back as `previous` (the two-readings
-/// grace: a difference that a fill or a stop placement can explain opens a break only when the
-/// previous reading saw the same difference).
-///
-/// - `unprotected_position` (critical): an open live position whose shares are not all covered by
-///   a protective order the venue lists as open plus the exits already working. Opened on the
-///   second reading in a row. Nothing is cancelled or sent here: exits and the supervisor's own
-///   stop placement carry on (entries are what the break blocks).
-/// - `live_baseline_drift` (critical): against the newest GO LIVE baseline, a baseline holding
-///   that the desk does not trade whose venue quantity moved, a holding of an instrument the desk
-///   trades that differs from baseline plus the books, a venue holding that is neither in the
-///   baseline nor an instrument the desk traded, or cash that moved while the desk booked no
-///   execution since GO LIVE. A disposition by a person of the tenant accepts what is drifting at
-///   that moment (the same difference does not reopen).
-/// - `foreign_holding` (warning): a baseline holding outside the desk's instruments that is still
-///   there. Blocks nothing.
-///
-/// A venue quantity is read in whole shares, so a difference under one share is no difference.
+/// The unprotected-shares check and the lost-stop write-off (LS1-3, R4-B) of the account's open
+/// positions in `env`: every live one, and on paper only those of runs that hold overnight
+/// (overnight-paper design 6: the stop resting across the gap is checked at every reading, so at
+/// the open too). Returns the unprotected runs and the stops found gone (both for the next
+/// reading), and the open positions checked as (run, instrument, held).
 #[allow(clippy::too_many_arguments)]
-async fn compare_live(
+async fn protection_check(
     tx: &mut Tx<'_>,
     tenant: TenantId,
     account: AccountId,
+    env: Environment,
     reading: &SharedVenueReading,
-    held: &[(String, i64)],
-    venue_symbols: &BTreeMap<String, String>,
     previous: &Value,
     checks: &VenueChecks,
-    tolerance: Decimal,
     now: DateTime<Utc>,
-) -> Result<Value, StorageError> {
+) -> Result<(Vec<String>, Vec<Uuid>, Vec<(Uuid, String, i64)>), StorageError> {
     use domain::live::break_kind;
-    let whole = |a: Decimal, b: Decimal| (a - b).abs() < Decimal::ONE;
+    let problem = match env {
+        Environment::Live => "A live position has no protective stop at the broker.",
+        Environment::Paper => "An overnight position has no protective stop at the broker.",
+    };
     // Unprotected shares.
     let episodes: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT run_id, instrument_id, held_qty FROM desk.position_episode
           WHERE tenant_id = desk.current_tenant() AND account_id = $1
-            AND environment = 'live' AND state <> 'closed' AND held_qty > 0
+            AND environment = $2::desk.environment AND state <> 'closed' AND held_qty > 0
+            AND ($2 = 'live' OR run_id IN (
+                 SELECT run_id FROM desk.workflow_run
+                  WHERE tenant_id = desk.current_tenant() AND hold_overnight))
           ORDER BY run_id",
     )
     .bind(account.as_uuid())
+    .bind(env.as_str())
     .fetch_all(&mut **tx)
     .await?;
     let mut unprotected: Vec<String> = Vec::new();
@@ -1118,12 +1125,12 @@ async fn compare_live(
                 tx,
                 tenant,
                 account,
-                Environment::Live,
+                env,
                 break_kind::UNPROTECTED_POSITION,
                 break_kind::CRITICAL,
                 run,
                 json!({ "run_id": run, "position": unprotected_detail[run.as_str()],
-                        "problem": "A live position has no protective stop at the broker." }),
+                        "problem": problem }),
             )
             .await?;
             if opened {
@@ -1173,6 +1180,54 @@ async fn compare_live(
             .await?;
         }
     }
+    Ok((unprotected, stop_missing, episodes))
+}
+
+/// Live readiness, one reading of a live account (design M3, B1): returns the `live` part of the
+/// comparison's pending state, which the next reading reads back as `previous` (the two-readings
+/// grace: a difference that a fill or a stop placement can explain opens a break only when the
+/// previous reading saw the same difference).
+///
+/// - `unprotected_position` (critical): an open live position whose shares are not all covered by
+///   a protective order the venue lists as open plus the exits already working. Opened on the
+///   second reading in a row. Nothing is cancelled or sent here: exits and the supervisor's own
+///   stop placement carry on (entries are what the break blocks).
+/// - `live_baseline_drift` (critical): against the newest GO LIVE baseline, a baseline holding
+///   that the desk does not trade whose venue quantity moved, a holding of an instrument the desk
+///   trades that differs from baseline plus the books, a venue holding that is neither in the
+///   baseline nor an instrument the desk traded, or cash that moved while the desk booked no
+///   execution since GO LIVE. A disposition by a person of the tenant accepts what is drifting at
+///   that moment (the same difference does not reopen).
+/// - `foreign_holding` (warning): a baseline holding outside the desk's instruments that is still
+///   there. Blocks nothing.
+///
+/// A venue quantity is read in whole shares, so a difference under one share is no difference.
+#[allow(clippy::too_many_arguments)]
+async fn compare_live(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    account: AccountId,
+    reading: &SharedVenueReading,
+    held: &[(String, i64)],
+    venue_symbols: &BTreeMap<String, String>,
+    previous: &Value,
+    checks: &VenueChecks,
+    tolerance: Decimal,
+    now: DateTime<Utc>,
+) -> Result<Value, StorageError> {
+    use domain::live::break_kind;
+    let whole = |a: Decimal, b: Decimal| (a - b).abs() < Decimal::ONE;
+    let (unprotected, stop_missing, episodes) = protection_check(
+        tx,
+        tenant,
+        account,
+        Environment::Live,
+        reading,
+        previous,
+        checks,
+        now,
+    )
+    .await?;
     // The GO LIVE baseline.
     let mut drift = serde_json::Map::new();
     if let Some(baseline) = crate::live_baseline::latest(tx, account).await? {

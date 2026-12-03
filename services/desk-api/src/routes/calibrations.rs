@@ -95,6 +95,33 @@ fn stamp(t: DateTime<Utc>) -> Value {
     json!(t)
 }
 
+/// The OpenAPI `CalibrationCostModel` from the stored JSON (decimal strings as stored), or null when
+/// a field it requires is missing. `calib@1` rows carry no `half_spread_samples`,
+/// `half_spread_sessions` or `half_spread_percentile`, which are then left out.
+fn cost_model(stored: &Value) -> Value {
+    const REQUIRED: [&str; 5] = [
+        "half_spread_bp",
+        "slippage_bp",
+        "stop_slippage_bp",
+        "fee_per_execution",
+        "half_spread_source",
+    ];
+    const OPTIONAL: [&str; 3] = [
+        "half_spread_samples",
+        "half_spread_sessions",
+        "half_spread_percentile",
+    ];
+    if REQUIRED.iter().any(|k| stored.get(k).is_none()) {
+        return Value::Null;
+    }
+    let out: serde_json::Map<String, Value> = REQUIRED
+        .iter()
+        .chain(OPTIONAL.iter())
+        .filter_map(|k| stored.get(k).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
+    Value::Object(out)
+}
+
 /// The OpenAPI `Calibration`: money and statistics as decimal strings, never numbers.
 fn to_json(view: &CalibrationView, required: u32) -> Value {
     let r = &view.row;
@@ -132,6 +159,7 @@ fn to_json(view: &CalibrationView, required: u32) -> Value {
         "selection_trades": r.selection_trades,
         "sample_size": r.sample_size,
         "trade_sessions": r.trade_sessions,
+        "cost_model": cost_model(&r.cost_model),
     });
     let stats = json!({
         "ev_net": dec(r.ev_net),
@@ -313,6 +341,22 @@ mod platform_calibration_tests {
         assert_eq!(paper_trades_required_from(Some("many")), 10);
     }
 
+    #[test]
+    fn platform_calibration_cost_model_keeps_contract_fields_only() {
+        assert_eq!(super::cost_model(&json!({})), Value::Null);
+        let calib1 = json!({"half_spread_bp": "3", "slippage_bp": "2", "stop_slippage_bp": "5",
+                            "fee_per_execution": "0.10", "half_spread_source": "floor"});
+        assert_eq!(super::cost_model(&calib1), calib1);
+        let mut calib2 = calib1.clone();
+        calib2["half_spread_source"] = json!("history_iex");
+        calib2["half_spread_samples"] = json!(64);
+        calib2["half_spread_sessions"] = json!(13);
+        calib2["half_spread_percentile"] = json!("75");
+        let mut extra = calib2.clone();
+        extra["unknown"] = json!(1);
+        assert_eq!(super::cost_model(&extra), calib2);
+    }
+
     const DIGEST_A: &str =
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -326,7 +370,10 @@ mod platform_calibration_tests {
     ) -> (Uuid, String) {
         let digest = format!("sha256:{hex8}{}", "0".repeat(56));
         let version: String = sqlx::query_scalar(
-            "SELECT strategy_version_id FROM desk.strategy_version ORDER BY strategy_version_id LIMIT 1",
+            // An intraday version: these rows carry `calib@2` (an overnight one reads `calib-d@1`).
+            "SELECT strategy_version_id FROM desk.strategy_version
+              WHERE manifest#>'{session_rules,hold_overnight}' IS NULL
+              ORDER BY strategy_version_id LIMIT 1",
         )
         .fetch_one(&app.pool)
         .await
@@ -347,7 +394,7 @@ mod platform_calibration_tests {
                 data_digest, family_size, signals, unfilled, selection_trades, sample_size,
                 trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio, model_support,
                 support_reasons, capacity_ok, lambda, reserved_capital, valid_until, created_at)
-             VALUES ($1, $2, $3, $4, $5, 'AAPL', $6, $7, 'calib@1', '{}', '{}', 42, 'iex', 1,
+             VALUES ($1, $2, $3, $4, $5, 'AAPL', $6, $7, 'calib@2', '{}', '{}', 42, 'iex', 1,
                 '2026-01-02', '2026-11-27', '2026-01-02', '2026-07-31', '2026-08-03', '2026-11-27',
                 $8, 1, 80, 5, 40, 60, 24,
                 CASE WHEN $9 THEN 4.50 END, CASE WHEN $9 THEN 1.20 END, CASE WHEN $9 THEN 6.00 END,

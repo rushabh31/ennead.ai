@@ -281,7 +281,7 @@ pub fn assess(
         selection_to: sel_to,
         evaluation_from: ev_from,
         evaluation_to: ev_to,
-        data_digest: stats::data_digest(p.feed, win),
+        data_digest: stats::data_digest(p.feed, win, p.news, p.prev_closes),
         family_size: m,
         signals: b.signals,
         unfilled: b.unfilled,

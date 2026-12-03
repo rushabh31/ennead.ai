@@ -23,7 +23,10 @@ pub(crate) async fn run(ctx: &WorkerCtx, tenant: TenantId, run: &RunState) -> an
 /// [`run`] for a Market run: the exit rules read the close of `closed_bar`, the last real bar
 /// whose close is known on the wall clock (none before the first minute has closed), at the
 /// worker's wall clock: an entry past its intent expiry is cancelled (R3-8), the time stop is due
-/// on the wall clock and a held position is flattened before the close (R3-2 / R2-11).
+/// on the wall clock and a held position is flattened before the close (R3-2 / R2-11). An
+/// overnight paper position (design 5 / 9) is not flattened: between sessions it rests on its
+/// `gtc` stop and its session time stop is sent in the session once due
+/// (`storage::positions::market_exit`).
 pub(crate) async fn run_close(
     ctx: &WorkerCtx,
     tenant: TenantId,

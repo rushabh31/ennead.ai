@@ -1,0 +1,32 @@
+{
+  "description": "Overnight-paper design 5 (slice N-A, execution::overnight). sessions_held = the number of calendar sessions s with entry < s <= today, so the entry session is 0. The calendar is an explicit input (the venue's regular session dates, New York): weekends and holidays are absent and do not count; a half day is a session and counts as one. time_stop_due = time_stop_session is present and sessions_held >= time_stop_session; the exit goes as a market order in the first minutes after that session's open, the next open after the close of the Nth session from the entry day, as calibration::daily (calib-d@1, max_hold_sessions) simulates it. An intraday policy (time_stop_session null) is never due here. Errors: entry_not_a_session (entry date absent from the calendar), before_entry (today < entry), not_covered (today after the last calendar date: the count could be short).",
+  "calendar": {
+    "note": "Weekdays 2026-11-16..2026-12-31 without Thanksgiving (2026-11-26) and Christmas (2026-12-25). half_days documents the early closes; they are ordinary sessions for the count.",
+    "sessions": [
+      "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20",
+      "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27",
+      "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
+      "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",
+      "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18",
+      "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24",
+      "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"
+    ],
+    "half_days": ["2026-11-27", "2026-12-24"]
+  },
+  "cases": [
+    { "name": "entry_session_is_zero", "entry": "2026-11-20", "today": "2026-11-20", "time_stop_session": 5, "expect": { "sessions_held": 0, "time_stop_due": false } },
+    { "name": "weekend_does_not_count", "entry": "2026-11-20", "today": "2026-11-22", "time_stop_session": 5, "expect": { "sessions_held": 0, "time_stop_due": false } },
+    { "name": "first_session_after_the_weekend", "entry": "2026-11-20", "today": "2026-11-23", "time_stop_session": 1, "expect": { "sessions_held": 1, "time_stop_due": true } },
+    { "name": "holiday_does_not_count_half_day_counts_one", "entry": "2026-11-23", "today": "2026-11-27", "time_stop_session": 5, "expect": { "sessions_held": 3, "time_stop_due": false } },
+    { "name": "one_session_before_n", "entry": "2026-11-20", "today": "2026-11-27", "time_stop_session": 5, "expect": { "sessions_held": 4, "time_stop_due": false } },
+    { "name": "due_at_exactly_n", "entry": "2026-11-20", "today": "2026-11-30", "time_stop_session": 5, "expect": { "sessions_held": 5, "time_stop_due": true } },
+    { "name": "overdue_after_downtime_is_still_due", "entry": "2026-11-20", "today": "2026-12-02", "time_stop_session": 5, "expect": { "sessions_held": 7, "time_stop_due": true } },
+    { "name": "christmas_half_day_is_the_nth_session", "entry": "2026-12-21", "today": "2026-12-24", "time_stop_session": 3, "expect": { "sessions_held": 3, "time_stop_due": true } },
+    { "name": "christmas_holiday_adds_nothing", "entry": "2026-12-21", "today": "2026-12-25", "time_stop_session": 4, "expect": { "sessions_held": 3, "time_stop_due": false } },
+    { "name": "longest_hold_ten_sessions", "entry": "2026-11-16", "today": "2026-12-01", "time_stop_session": 10, "expect": { "sessions_held": 10, "time_stop_due": true } },
+    { "name": "intraday_policy_is_never_due_here", "entry": "2026-11-20", "today": "2026-12-02", "time_stop_session": null, "expect": { "sessions_held": 7, "time_stop_due": false } },
+    { "name": "entry_on_a_holiday_is_refused", "entry": "2026-11-26", "today": "2026-11-30", "time_stop_session": 5, "expect": { "error": "entry_not_a_session" } },
+    { "name": "today_before_entry_is_refused", "entry": "2026-11-23", "today": "2026-11-20", "time_stop_session": 5, "expect": { "error": "before_entry" } },
+    { "name": "today_past_the_calendar_is_refused", "entry": "2026-12-28", "today": "2027-01-04", "time_stop_session": 5, "expect": { "error": "not_covered" } }
+  ]
+}

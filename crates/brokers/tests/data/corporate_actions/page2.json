@@ -1,0 +1,17 @@
+{
+  "corporate_actions": {
+    "reverse_splits": [
+      {"id": "b1", "symbol": "XLK", "cusip": "81369Y803", "new_rate": 1, "old_rate": 10, "process_date": "2026-12-11", "ex_date": "2026-12-11", "record_date": "2026-12-11", "payable_date": "2026-12-11"}
+    ],
+    "cash_mergers": [
+      {"id": "b2", "acquirer_symbol": "MSFT", "acquirer_cusip": "594918104", "acquiree_symbol": "AAPL", "acquiree_cusip": "037833100", "rate": 200.5, "process_date": "2026-12-17", "effective_date": "2026-12-17", "payable_date": "2026-12-17"}
+    ],
+    "stock_dividends": [
+      {"id": "b3", "symbol": "NVDA", "cusip": "67066G104", "rate": 0.05, "process_date": "2026-12-12", "ex_date": "2026-12-12", "record_date": "2026-12-12", "payable_date": "2026-12-12"}
+    ],
+    "name_changes": [
+      {"id": "b4", "old_symbol": "AAPL", "new_symbol": "AAPX", "process_date": "2026-12-05"}
+    ]
+  },
+  "next_page_token": null
+}

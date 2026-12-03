@@ -107,6 +107,27 @@ pub struct MandateDto {
     /// Real desk 5.6: `desk.mandate_discovery.follow_discovery` (false when no row).
     #[serde(default)]
     pub follow_discovery: bool,
+    /// Finding edge 7 (X-1): the paper-only exploration lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploration: Option<ExplorationDto>,
+}
+
+/// OpenAPI `MandateExploration`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplorationDto {
+    pub enabled: bool,
+    pub entries_used: u32,
+    pub entries_limit: u32,
+    pub notional_cap: String,
+}
+
+/// OpenAPI `MandateExplorationRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorationInput {
+    pub enabled: bool,
+    #[serde(default)]
+    pub confirmation: Option<String>,
 }
 
 fn api(code: ErrorCode, message: &str) -> StorageError {
@@ -238,7 +259,16 @@ const SELECT: &str = "SELECT m.mandate_id, m.account_id, m.environment::text AS 
         v.policy_digest, al.available_usd, al.reserved_usd,
         COALESCE((SELECT d.follow_discovery FROM desk.mandate_discovery d
                    WHERE d.tenant_id = m.tenant_id AND d.mandate_id = m.mandate_id), false)
-          AS follow_discovery
+          AS follow_discovery,
+        m.exploration,
+        (SELECT count(*) FROM desk.workflow_run r
+          WHERE r.tenant_id = m.tenant_id AND r.account_id = m.account_id
+            AND r.lane = 'exploration'
+            AND EXISTS (SELECT 1 FROM desk.order_intent i
+                         WHERE i.tenant_id = r.tenant_id AND i.run_id = r.run_id
+                           AND i.kind = 'entry'
+                           AND NOT (i.state IN ('rejected','expired','canceled')
+                                    AND i.filled_qty = 0))) AS exploration_entries
    FROM desk.mandate m
    JOIN desk.account a USING (tenant_id, account_id, environment)
    JOIN desk.mandate_version v
@@ -311,6 +341,13 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<MandateDto, StorageError> {
         allocation,
         preview: PreviewDto::default(),
         follow_discovery: r.try_get("follow_discovery")?,
+        exploration: Some(ExplorationDto {
+            enabled: r.try_get("exploration")?,
+            entries_used: u32::try_from(r.try_get::<i64, _>("exploration_entries")?)
+                .unwrap_or(u32::MAX),
+            entries_limit: crate::admission::exploration::ENTRIES_LIMIT,
+            notional_cap: fmt2(crate::admission::exploration::NOTIONAL_CAP),
+        }),
     })
 }
 
@@ -848,6 +885,74 @@ pub async fn reset_loss_limits_gated(
     };
     remember(tx, tenant, &scope, Some(idem_key), &hash, 200, &dto).await?;
     Ok(dto)
+}
+
+/// Finding edge 7 (X-1): a person turns the paper-only exploration lane on (typed confirmation
+/// [`crate::admission::exploration::CONFIRMATION`]) or off. Refused 403 (gate
+/// `EXPLORATION_NOT_PAPER`) for a live mandate, whatever else the request says; 409 once the
+/// account used its entries. Turning off is always allowed. Only the public API calls this, with
+/// a signed-in person: no agent, worker or `/internal/v1` path can.
+pub async fn set_exploration(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    user: UserId,
+    id: MandateId,
+    input: &ExplorationInput,
+    now: DateTime<Utc>,
+) -> Result<MandateDto, StorageError> {
+    use crate::admission::exploration as x;
+    let current = lock_with_account(tx, id).await?;
+    if input.enabled {
+        if current.environment != domain::enums::Environment::Paper {
+            let gate = domain::enums::GateCode::ExplorationNotPaper;
+            return Err(StorageError::Api(ApiError {
+                gate: Some(gate),
+                ..ApiError::new(ErrorCode::Forbidden, gate.message(None, None))
+            }));
+        }
+        if input.confirmation.as_deref() != Some(x::CONFIRMATION) {
+            return Err(api(
+                ErrorCode::Validation,
+                "Type EXPLORE PAPER to turn exploration on.",
+            ));
+        }
+    }
+    if current.exploration.as_ref().map(|e| e.enabled) == Some(input.enabled) {
+        return Ok(current);
+    }
+    if input.enabled && x::entries_total(tx, current.account_id).await? >= x::ENTRIES_LIMIT {
+        return Err(StorageError::Conflict(format!(
+            "This account used its {} exploration entries; exploration stays off.",
+            x::ENTRIES_LIMIT
+        )));
+    }
+    sqlx::query(
+        "UPDATE desk.mandate SET exploration = $3, exploration_changed_by = $4,
+                exploration_changed_at = $5
+          WHERE tenant_id = $1 AND mandate_id = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(id.as_uuid())
+    .bind(input.enabled)
+    .bind(user.as_uuid())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    let what = if input.enabled {
+        "Exploration on"
+    } else {
+        "Exploration off"
+    };
+    crate::activity::log(
+        tx,
+        tenant,
+        "Risk",
+        &format!("{} · {what}", current.name),
+        now,
+        Some(current.environment),
+    )
+    .await?;
+    get(tx, id).await
 }
 
 /// Pauses or resumes new entries. Setting the current value again changes nothing.

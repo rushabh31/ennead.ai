@@ -92,6 +92,17 @@ async fn preflight(
     if storage::dispatch::recheck(&ctx.pool, tenant, claimed).await? != Recheck::Proceed {
         return Ok(Preflight::Settled);
     }
+    // Finding edge 7 (X-1): an exploration-lane command never leaves a gateway that is not paper.
+    if let Some(code) = gateway::exploration_refusal(ctx, tenant, claimed).await? {
+        tracing::error!(intent = %claimed.intent_id, "exploration command refused: not paper");
+        return Ok(Preflight::Refuse(code));
+    }
+    // Overnight-paper design 10, the worker's lock point: a command of an overnight intent never
+    // leaves a gateway that is not paper (the exploration rule, with `hold_overnight`).
+    if let Some(code) = overnight_refusal(ctx, tenant, claimed).await? {
+        tracing::error!(intent = %claimed.intent_id, "overnight command refused: not paper");
+        return Ok(Preflight::Refuse(code));
+    }
     // Alpaca live: the live gate, read fresh for every command (never cached), and last: after
     // the market-data reads, the run state and the recheck, immediately before the send, so the
     // window between the gate and the venue call is as short as it can be (R-B 6). Whether a
@@ -179,6 +190,33 @@ async fn preflight(
         Some((run, adapter)) => Preflight::Send(run, adapter),
         None => Preflight::Refuse(refusal.unwrap_or("local:preflight")),
     })
+}
+
+/// The refusal code of an overnight command sent anywhere but paper.
+const OVERNIGHT_NOT_PAPER: &str = "local:overnight_not_paper";
+
+/// `order_intent.hold_overnight` (0039 stamps it from the run), read fresh and only when the
+/// command would leave a gateway that is not paper. An unknown intent reads as overnight and a
+/// read error sends nothing (fail closed). The database already refuses the flag off paper; this
+/// is the last look before the venue. Alpaca paper overnight holds were never exercised against
+/// the real service.
+async fn overnight_refusal(
+    ctx: &WorkerCtx,
+    tenant: TenantId,
+    claimed: &ClaimedIntent,
+) -> anyhow::Result<Option<&'static str>> {
+    let blocks =
+        |overnight| gateway::exploration_blocks(claimed.environment, claimed.gateway, overnight);
+    if !blocks(true) {
+        return Ok(None);
+    }
+    let overnight = storage::admission::exploration::intent_holds_overnight(
+        &ctx.pool,
+        tenant,
+        claimed.intent_id,
+    )
+    .await?;
+    Ok(blocks(overnight).then_some(OVERNIGHT_NOT_PAPER))
 }
 
 /// What a live command does to risk. A new or resized entry is new risk; cancels, protective
@@ -764,6 +802,79 @@ mod tests {
             "local:no_session"
         );
         assert_eq!(w.text("SELECT state FROM desk.order_intent").await, "ready");
+    }
+
+    /// Overnight-paper design 10, the worker's lock point: an overnight command on a gateway that
+    /// is not paper (the database allows the flag only on a paper account, so: Robinhood) makes no
+    /// venue request; the same command without the flag goes out.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn an_overnight_command_never_leaves_a_gateway_that_is_not_paper(owner: PgPool) {
+        let w = world(owner).await;
+        let run = w.run(2001, 11, "approved").await;
+        w.entry(&run).await;
+        sqlx::query(
+            "UPDATE desk.order_intent SET gateway = 'robinhood_mcp', hold_overnight = true",
+        )
+        .execute(&w.owner)
+        .await
+        .expect("overnight intent");
+        // An empty script: any venue request panics.
+        let venue = Arc::new(Scripted::default());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(
+            &w,
+            GatewayKind::RobinhoodMcp,
+            dir.path(),
+            repo("fixtures"),
+            venue.clone(),
+        )
+        .await;
+
+        assert_eq!(run_drain(&ctx, &w).await, 1);
+
+        assert_eq!(
+            w.text("SELECT native_status FROM desk.dispatch_attempt")
+                .await,
+            OVERNIGHT_NOT_PAPER
+        );
+        assert_eq!(w.text("SELECT state FROM desk.order_intent").await, "ready");
+        assert!(venue.0.lock().expect("script").is_empty());
+    }
+
+    /// The same Robinhood command without the flag is sent: the refusal is the flag's.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_command_that_does_not_hold_overnight_is_sent(owner: PgPool) {
+        let w = world(owner).await;
+        let run = w.run(2001, 11, "approved").await;
+        w.entry(&run).await;
+        sqlx::query("UPDATE desk.order_intent SET gateway = 'robinhood_mcp'")
+            .execute(&w.owner)
+            .await
+            .expect("gateway");
+        let venue = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            CommandOutcome::Accepted {
+                broker_order_id: "V-1".into(),
+                native_status: "accepted".into(),
+                response_digest: "sha256:r".into(),
+            },
+        ]))));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(
+            &w,
+            GatewayKind::RobinhoodMcp,
+            dir.path(),
+            repo("fixtures"),
+            venue.clone(),
+        )
+        .await;
+
+        assert_eq!(run_drain(&ctx, &w).await, 1);
+
+        assert_eq!(
+            w.text("SELECT state FROM desk.order_intent").await,
+            "acknowledged"
+        );
+        assert!(venue.0.lock().expect("script").is_empty(), "sent once");
     }
 
     #[sqlx::test(migrator = "storage::MIGRATOR")]

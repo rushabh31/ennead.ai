@@ -576,7 +576,13 @@ mod platform_fix_gate {
             assert!(siblings.len() > 1, "{id} has a market sibling");
             assert!(siblings.iter().all(|s| m.strategies.contains(s)), "{m:?}");
         }
-        assert!(!m.strategies.iter().any(|s| s == "event-continuation@6"));
+        // The pinned twins lead; owner decision 2026-12-03: a PAPER mandate (this one) then adds
+        // every other Market version, @6 included (live keeps the twins only: int_paper_widening).
+        assert_eq!(
+            m.strategies[..2],
+            domain::policy::market_strategies_for(&pinned)[..]
+        );
+        assert!(m.strategies.iter().any(|s| s == "event-continuation@6"));
         // The market ids are those of strategies/market/*/manifest.json, by name.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strategies/market");
         for entry in std::fs::read_dir(dir).unwrap() {

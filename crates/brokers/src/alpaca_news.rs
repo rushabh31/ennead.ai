@@ -88,9 +88,43 @@ impl AlpacaNewsClient {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<NewsItem>, BrokerError> {
+        self.pages(symbols, start, end).await?.ok_or_else(|| {
+            BrokerError::SchemaDrift(format!("news did not end within {MAX_PAGES} pages"))
+        })
+    }
+
+    /// Finding-edge 4.1 backfill: one symbol over at most [`NEWS_CHUNK_MAX`]. A window that does
+    /// not end within the page cap is [`NewsChunk::Overflow`] (the caller splits it), never a
+    /// truncated list. Alpaca news history (depth, rate) has never been exercised against the
+    /// real service.
+    pub async fn news_chunk(
+        &self,
+        symbol: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<NewsChunk, BrokerError> {
+        if end < start || end - start > NEWS_CHUNK_MAX {
+            return Err(BrokerError::Unsupported(format!(
+                "a news chunk spans at most {NEWS_CHUNK_MAX}; asked {start}..{end}"
+            )));
+        }
+        let symbols = [symbol.to_string()];
+        Ok(match self.pages(&symbols, start, end).await? {
+            Some(items) => NewsChunk::Items(items),
+            None => NewsChunk::Overflow,
+        })
+    }
+
+    /// All pages, or `None` when they do not end within `MAX_PAGES`.
+    async fn pages(
+        &self,
+        symbols: &[String],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Option<Vec<NewsItem>>, BrokerError> {
         let wanted = request_symbols(symbols)?;
         if wanted.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
@@ -137,13 +171,21 @@ impl AlpacaNewsClient {
             }
             match page.next_page_token.filter(|t| !t.is_empty()) {
                 Some(t) => token = Some(t),
-                None => return Ok(out),
+                None => return Ok(Some(out)),
             }
         }
-        Err(BrokerError::SchemaDrift(format!(
-            "news did not end within {MAX_PAGES} pages"
-        )))
+        Ok(None)
     }
+}
+
+/// The longest window [`AlpacaNewsClient::news_chunk`] asks for in one call.
+pub const NEWS_CHUNK_MAX: chrono::Duration = chrono::Duration::days(7);
+
+/// One backfill chunk: every item, or too many pages for one call.
+#[derive(Debug)]
+pub enum NewsChunk {
+    Items(Vec<NewsItem>),
+    Overflow,
 }
 
 impl NewsSource for AlpacaNewsClient {

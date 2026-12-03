@@ -4,6 +4,8 @@
 //! No IO, no wall clock, no `f64`: every input is explicit. Package A owns `engine` and `fill`,
 //! package B owns `stats` and `run`; `types` is frozen by P0.
 
+pub mod cost;
+pub mod daily;
 pub mod engine;
 pub mod fill;
 pub mod run;

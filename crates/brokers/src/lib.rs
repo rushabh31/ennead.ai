@@ -1,7 +1,10 @@
 //! Owner: task C. Broker adapter contract and implementations. Only this crate touches venues.
 pub mod alpaca;
+pub mod alpaca_corporate_actions; // overnight paper N-C (stub by N-P0)
+pub mod alpaca_daily; // finding edge SW1
 pub mod alpaca_data; // BE-MARKET
 pub mod alpaca_news; // BE-MARKET
+pub mod alpaca_quotes; // finding edge P0 (stub), B
 pub mod alpaca_screener; // real desk P0
 pub mod capabilities;
 pub mod conformance;

@@ -62,6 +62,10 @@ pub struct RunDto {
     /// The real symbol of a Market run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_symbol: Option<String>,
+    /// Finding edge 7 (X-1): `exploration` on a run of the paper-only exploration lane; absent
+    /// otherwise, so every other run serialises exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +77,7 @@ pub struct RunPage {
 /// Runs of standard accounts, with the latest decision and the shares held.
 const SELECT: &str = "SELECT r.run_id, r.display_id, r.account_id, r.environment::text AS env,
         r.mandate_id, r.mandate_revision, v.name AS mandate_name, v.authority, r.status, r.variant,
-        r.fixture, r.created_at, r.reason, r.terminal_reason_code, r.profile_pins, r.run_source, r.market_symbol,
+        r.fixture, r.created_at, r.reason, r.terminal_reason_code, r.profile_pins, r.run_source, r.market_symbol, r.lane,
         (SELECT d.decision_id FROM desk.decision d
           WHERE d.tenant_id = r.tenant_id AND d.run_id = r.run_id
           ORDER BY (d.status = 'superseded'), d.created_at DESC, d.decision_id LIMIT 1) AS decision_id,
@@ -115,6 +119,10 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<RunDto, StorageError> {
             .try_get::<Option<String>, _>("run_source")?
             .filter(|s| s == "market"),
         market_symbol: r.try_get("market_symbol")?,
+        lane: r
+            .try_get::<String, _>("lane")?
+            .eq(crate::admission::exploration::LANE)
+            .then(|| crate::admission::exploration::LANE.to_string()),
     })
 }
 

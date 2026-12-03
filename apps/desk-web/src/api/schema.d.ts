@@ -214,7 +214,15 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** @description Inserts a new draft revision. Already-issued approvals stay bound to old terms; pending decisions of this mandate become ineligible when the new revision is activated (approve returns 409 REQUOTE_REQUIRED). */
+        /**
+         * @description Inserts a new draft revision. Already-issued approvals stay bound to old terms; pending decisions of this mandate become ineligible when the new revision is activated (approve returns 409 REQUOTE_REQUIRED).
+         *     Overnight-paper design 3 and 10 (owner decision 2026-12-03): on a paper mandate the submitted
+         *     policy.overnight_exposure is kept (a save without policy keeps the stored value), and the server also sets it to
+         *     true when the saved revision pins a version whose manifest holds overnight (session_rules.hold_overnight); the
+         *     person's switch or the pin is the consent. On a live mandate a
+         *     revision with overnight_exposure true, or one that pins an overnight version, is refused 403 FORBIDDEN (gate
+         *     OVERNIGHT_NOT_PAPER). A manifest that cannot be read counts as overnight.
+         */
         patch: operations["patchMandate"];
         trace?: never;
     };
@@ -246,6 +254,30 @@ export interface paths {
         put?: never;
         /** @description Prototype 'Pause entries' / 'Resume'. Pausing blocks new entries for this mandate (T1 gate MANDATE_PAUSED) and keeps protection. Writes activity '<name> · Paused new entries' | '<name> · Resumed entries' (kind Risk) and a pause_event (scope mandate). */
         post: operations["setMandatePaused"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mandates/{mandateId}/exploration": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Finding edge 7 (owner decision X-1). A person (scope mandate:activate) turns the paper-only exploration lane on
+         *     with the typed confirmation 'EXPLORE PAPER', or off (no confirmation). Turning off is always allowed. Turning on
+         *     is refused 403 FORBIDDEN (gate EXPLORATION_NOT_PAPER) for a live mandate, and 409 CONFLICT once the account has
+         *     used its 20 exploration entries; 422 VALIDATION without the exact confirmation; 403 for a principal that is
+         *     not a person. Setting the current value again changes nothing. Writes activity '<name> · Exploration on' |
+         *     '<name> · Exploration off' (kind Risk). Agents, the research worker and /internal/v1 can never set it.
+         */
+        post: operations["setMandateExploration"];
         delete?: never;
         options?: never;
         head?: never;
@@ -965,6 +997,9 @@ export interface paths {
          *     unchanged version records nothing new. Same Idempotency-Key + body returns the original response; another body
          *     is 409 IDEMPOTENCY_CONFLICT. Works with the operator flag on or off. Never unlocks live and never sends an
          *     order. Activity 'Strategy <id> approved for live entries' (kind Live).
+         *     Overnight-paper design 10: a version whose manifest holds overnight (session_rules.hold_overnight) is never live,
+         *     whatever its approval state; approving one is refused 403 FORBIDDEN (gate OVERNIGHT_NOT_PAPER), and a manifest that
+         *     cannot be read counts as overnight.
          */
         post: operations["approveStrategyVersion"];
         delete?: never;
@@ -1055,6 +1090,7 @@ export interface paths {
          *     digest), family_grown (more lineages hold a selection-passed, unexpired calibration for the same data_to than
          *     the family_size this calibration was corrected for; recalibrate) or paper_record (fewer closed paper trades of this calibration than paper_trades_required, a failing
          *     verdict over them, or a calibration of the same symbol and strategy version suspended in the last 45 days).
+         *     A calibration of a version that holds overnight (paper only) is refused 403 FORBIDDEN (gate OVERNIGHT_NOT_PAPER).
          *     An approval does not carry over to a later calibration. Same Idempotency-Key + body returns the original
          *     response; another body is 409 IDEMPOTENCY_CONFLICT. Approval never unlocks live, never changes limits or
          *     authority and never sends an order; every live condition still applies at submission, T1 and send. Activity
@@ -2034,7 +2070,10 @@ export interface components {
             max_gross_exposure: components["schemas"]["Decimal"];
             /** @default 100 */
             max_issuer_concentration_pct: components["schemas"]["Decimal"];
-            /** @default false */
+            /**
+             * @description Overnight-paper design 3 (owner decision 2026-12-03): paper only; the person sets it, and pinning an overnight version also sets it; a live mandate with it is refused 403 OVERNIGHT_NOT_PAPER.
+             * @default false
+             */
             overnight_exposure: boolean;
             /** @default 1 */
             leverage_cap: components["schemas"]["Decimal"];
@@ -2099,6 +2138,21 @@ export interface components {
             authority: components["schemas"]["Authority"];
             policy?: components["schemas"]["MandatePolicy"];
         };
+        /** @description Finding edge 7 (owner decision X-1). The paper-only exploration lane of this mandate. Optional (absent on older servers); absent means off. While `enabled`, the market scan may start a run for the best-ranked eligible pair without model support (the entry still comes from the strategy's deterministic signal). Limits, enforced at T1 (gate EXPLORATION_NOT_PAPER): paper only, one open exploration position, one exploration entry a day, notional at most `notional_cap`, `entries_limit` entries in total per account, then the lane turns itself off. Exploration runs, orders and receipts carry lane = exploration and are never evidence (not counted toward a calibration's closed paper trades, the calibration monitor or live-access step 2). Expected result: small paper losses; no edge is shown. */
+        MandateExploration: {
+            enabled: boolean;
+            /** @description Exploration entries of the mandate's account so far. */
+            entries_used: number;
+            /** @constant */
+            entries_limit: 20;
+            /** @example 200.00 */
+            notional_cap: components["schemas"]["Decimal"];
+        };
+        MandateExplorationRequest: {
+            enabled: boolean;
+            /** @description Required to turn the lane on: exactly 'EXPLORE PAPER'. Not needed to turn it off. */
+            confirmation?: string;
+        };
         Mandate: components["schemas"]["MandateFields"] & {
             /** Format: uuid */
             mandate_id: string;
@@ -2114,6 +2168,7 @@ export interface components {
             strategy_version_ids: string[];
             /** @description Real desk 5.6. Whether the mandate trades the symbols eligible in its connection's newest discovery scan (desk.mandate_discovery). Optional (absent on older servers); absent means false. */
             follow_discovery?: boolean;
+            exploration?: components["schemas"]["MandateExploration"];
             /** @description Ennead_8. Fixtures whose primary pair this mandate's pinned strategies may run (domain::policy::fixture_strategies_for: a pinned version may run an older version of the same strategy, never a newer one). A @3 mandate lists earnings-session and wide-spread-session; a @5 mandate lists all three. Optional (absent on older servers). */
             runnable_fixtures?: components["schemas"]["FixtureId"][];
             allocation?: {
@@ -2196,6 +2251,11 @@ export interface components {
             run_source?: "fixture" | "market";
             /** @description Market runs: the real symbol traded. */
             market_symbol?: string;
+            /**
+             * @description Finding edge 7. Present only on a run of the paper-only exploration lane (never evidence; label 'Exploration: no edge shown'); absent means the standard lane.
+             * @constant
+             */
+            lane?: "exploration";
             created_at: components["schemas"]["Timestamp"];
             /** Format: uuid */
             decision_id: string | null;
@@ -3395,7 +3455,10 @@ export interface components {
             symbol: string;
             strategy_version_id: components["schemas"]["StrategyVersionId"];
             manifest_digest: components["schemas"]["Digest"];
-            /** @example calib@1 */
+            /**
+             * @description calib@2 since 2026-12-03 (measured spread, 60 + 120 sessions); older calib@1 rows stay as history.
+             * @example calib@2
+             */
             method_version: string;
             /** @enum {string} */
             feed: "iex" | "sip";
@@ -3423,6 +3486,8 @@ export interface components {
             /** @description Trades of the evaluation window. */
             sample_size: number;
             trade_sessions: number;
+            /** @description The stored cost model; null when the stored row lacks one. */
+            cost_model: null | components["schemas"]["CalibrationCostModel"];
             ev_net: null | components["schemas"]["Decimal"];
             lower_bound: null | components["schemas"]["Decimal"];
             es95: null | components["schemas"]["Decimal"];
@@ -3447,6 +3512,22 @@ export interface components {
             live_trades: number;
             paper_trades_required: number;
             approve_phrase: string;
+        };
+        /**
+         * @description The cost model the calibration replayed with (finding-edge design 3.2). half_spread_source is 'history_sip',
+         *     'history_iex', 'stored_iex' or 'default' for calib@2 ('floor' or 'stored_quotes' on calib@1 rows, which also lack
+         *     the three sample fields). Alpaca historical quotes were never exercised against the real service.
+         */
+        CalibrationCostModel: {
+            half_spread_bp: components["schemas"]["Decimal"];
+            slippage_bp: components["schemas"]["Decimal"];
+            stop_slippage_bp: components["schemas"]["Decimal"];
+            fee_per_execution: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            half_spread_source: "history_sip" | "history_iex" | "stored_iex" | "default" | "floor" | "stored_quotes";
+            half_spread_samples?: number;
+            half_spread_sessions?: number;
+            half_spread_percentile?: components["schemas"]["Decimal"];
         };
         CalibrationList: {
             /** @description Newest first. */
@@ -3999,7 +4080,7 @@ export interface components {
          * @description Policy gate codes. Messages are fixed; see test-vectors/numeric.json#gates.
          * @enum {string}
          */
-        GateCode: "MANDATE_PAUSED" | "RESEARCH_ONLY" | "STRATEGY_NOT_APPROVED" | "INSUFFICIENT_CAPITAL" | "LOSS_LIMIT" | "MODEL_BUDGET" | "OUTSTANDING_ORDER" | "SPREAD_LIMIT" | "ACCOUNT_PAUSED" | "LIVE_DISABLED" | "AUTHORITY_EXPIRED" | "TRADING_WINDOW" | "QUOTE_STALE" | "ORDER_TYPE_NOT_ALLOWED" | "DAILY_LOSS_LATCHED" | "DRAWDOWN_LIMIT" | "LOSS_COOLDOWN" | "MAX_ACTIVE_POSITIONS" | "MAX_ORDERS_PER_DAY" | "EXPOSURE_LIMIT" | "OVERNIGHT_EXPOSURE" | "SLIPPAGE_LIMIT" | "PARTICIPATION_LIMIT";
+        GateCode: "MANDATE_PAUSED" | "RESEARCH_ONLY" | "STRATEGY_NOT_APPROVED" | "INSUFFICIENT_CAPITAL" | "LOSS_LIMIT" | "MODEL_BUDGET" | "OUTSTANDING_ORDER" | "SPREAD_LIMIT" | "ACCOUNT_PAUSED" | "LIVE_DISABLED" | "AUTHORITY_EXPIRED" | "TRADING_WINDOW" | "QUOTE_STALE" | "ORDER_TYPE_NOT_ALLOWED" | "DAILY_LOSS_LATCHED" | "DRAWDOWN_LIMIT" | "LOSS_COOLDOWN" | "MAX_ACTIVE_POSITIONS" | "MAX_ORDERS_PER_DAY" | "EXPOSURE_LIMIT" | "OVERNIGHT_EXPOSURE" | "SLIPPAGE_LIMIT" | "PARTICIPATION_LIMIT" | "EXPLORATION_NOT_PAPER" | "OVERNIGHT_NOT_PAPER" | "CORPORATE_ACTION";
         Error: {
             code: components["schemas"]["ErrorCode"];
             /** @description Safe human message. For POLICY_REJECTED this is the exact gate message (test-vectors/gates.json). */
@@ -4180,6 +4261,8 @@ export interface components {
             final_target?: {
                 trigger_close_gte: components["schemas"]["Decimal"];
             };
+            /** @description Optional (overnight-paper design 5). Time stop in regular sessions after the entry session (the entry session is 0; sessions come from the venue calendar, so weekends and holidays do not count and a half day counts as one). Due once sessions held >= time_stop_session, sent as a market order in the first minutes after that session's open. Present only on an overnight version's resolved policy, and then it is read before time_stop_bar (which holds the entry session's close bar). Absent on every intraday policy and not serialised, so existing proposal digests are unchanged. */
+            time_stop_session?: number;
         };
         /**
          * Typed trade proposal v1 (portfolio planner output after Rust scoring + sizing)
@@ -4284,6 +4367,33 @@ export interface components {
             llm_direct?: components["schemas"]["Money2"];
             llm_allocated?: components["schemas"]["Money2"];
             other_allocated?: components["schemas"]["Money2"];
+            /**
+             * @description Finding edge 7 (owner decision X-1): present only on a run of the paper-only exploration lane, which trades without model support and is never evidence. Omitted on every other run, so their receipts are unchanged. The UI labels it 'Exploration: no edge shown'; a winning exploration trade is not a profit claim.
+             * @constant
+             */
+            lane?: "exploration";
+            /** @description Overnight-paper design 11: present only on the receipt of a run whose version holds overnight (paper only). Omitted on every intraday run, so their receipts are unchanged. One receipt per run however many sessions it held; each fill is booked once on the day it happens. Dates are New York session dates. */
+            overnight?: {
+                /**
+                 * Format: date
+                 * @description Session date of the entry fill.
+                 */
+                entry_date: string;
+                /**
+                 * Format: date
+                 * @description Session date of the last exit fill; absent while shares are held.
+                 */
+                exit_date?: string;
+                /** @description Recorded sessions after the entry session (desk.run_session rows - 1); the entry session is 0. */
+                sessions_held: number;
+                /**
+                 * @description The rule that closed the position; absent while shares are held. corporate_action: sold before an ex-date (owner decision ON-1).
+                 * @enum {string}
+                 */
+                exit_rule?: "time_stop" | "stop" | "corporate_action" | "signal";
+                /** @description (average entry - official open) / official open x 10000, 2 dp half-even: the named gap against the daily engine, which fills at the open print. */
+                entry_vs_open_bp?: components["schemas"]["Decimal"];
+            };
             /** @description Market calibration the run was scored from (design 11.6). Omitted when the run used none, so fixture receipts are unchanged. */
             calibration?: {
                 label: string;
@@ -4841,6 +4951,36 @@ export interface operations {
                     "application/json": components["schemas"]["Mandate"];
                 };
             };
+        };
+    };
+    setMandateExploration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                mandateId: components["parameters"]["MandateId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MandateExplorationRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Mandate"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
         };
     };
     resetLossLimits: {

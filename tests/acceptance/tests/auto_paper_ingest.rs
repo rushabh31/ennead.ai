@@ -42,7 +42,7 @@ use tokio_util::sync::CancellationToken;
 
 const VERSION: &str = "range-breakout@3";
 const SESSION_MINUTES: i64 = 60;
-const SESSIONS: i64 = 90;
+const SESSIONS: i64 = 180;
 
 fn repo(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

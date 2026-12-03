@@ -311,6 +311,159 @@ struct Evaluation {
     label: String,
     /// The stored calibrations that scored this run, when any were loaded.
     stored: Option<crate::calibration::StoredCalibration>,
+    /// Finding edge 7 (X-1): the pair was selected by the paper-only exploration lane, without
+    /// model support.
+    exploration: bool,
+    /// Overnight-paper design 4: the stored daily bars of the symbol through the prior session
+    /// (empty when no allowed version holds overnight).
+    daily: Vec<market::Bar>,
+}
+
+/// Overnight-paper design 4: the entry window, in whole minutes after the regular open.
+pub const OVERNIGHT_ENTRY_WINDOW_MIN: (i64, i64) = (2, 15);
+
+/// Whether `m` may hold overnight (overnight-paper design 3). Either field counts (fail closed;
+/// manifest load requires both).
+pub fn holds_overnight(m: &StrategyManifest) -> bool {
+    m.session_rules.hold_overnight || overnight_sessions(m).is_some()
+}
+
+fn overnight_sessions(m: &StrategyManifest) -> Option<u32> {
+    m.relative_exit
+        .as_ref()
+        .and_then(|r| r.time_stop_after_entry_sessions)
+}
+
+/// The engine's feature set for a daily signal (as `calibration::daily::backtest` builds it):
+/// warmup from the bars, and `peer_rank` on the last day when the version depends on it.
+fn daily_features(
+    m: &StrategyManifest,
+    symbol: &str,
+    days: &[market::Bar],
+    peers: &[(String, Vec<market::Bar>)],
+) -> features::FeatureSet {
+    use strategy::signals::relative_strength::{peer_rank_feature, PEER_RANK};
+    let mut values = Vec::new();
+    if let Some(last) = days.last() {
+        if m.feature_dependencies.iter().any(|f| f == PEER_RANK) {
+            let peers: Vec<(&str, &[market::Bar])> = peers
+                .iter()
+                .map(|(s, b)| (s.as_str(), b.as_slice()))
+                .collect();
+            if let Some(v) = peer_rank_feature(m, symbol, &peers, last.start.date_naive()) {
+                values.push(features::FeatureValue {
+                    computation_id: "market-daily".into(),
+                    name: PEER_RANK.into(),
+                    value: v,
+                    unit: "rank".into(),
+                });
+            }
+        }
+    }
+    features::FeatureSet {
+        snapshot_id: "market-daily".into(),
+        instrument_id: symbol.to_string(),
+        window_end: days.last().map_or(DateTime::<Utc>::MIN_UTC, |b| {
+            b.start + chrono::Duration::days(1)
+        }),
+        lookback_bars: u32::try_from(days.len()).unwrap_or(u32::MAX),
+        warmup_ok: true,
+        quality_flags: Vec::new(),
+        values,
+    }
+}
+
+/// The gap `g` of an overnight entry from its stored daily bars (design 7); `None` when it cannot
+/// be measured (fewer than 250 sessions, a bad price), so the proposal is unpriced.
+fn daily_gap(days: &[market::Bar]) -> Option<Decimal> {
+    let days: Vec<risk::gap::GapDay> = days
+        .iter()
+        .map(|b| risk::gap::GapDay {
+            open: b.open,
+            close: b.close,
+        })
+        .collect();
+    risk::gap::gap_fraction(&days).ok()
+}
+
+/// The news stamps of one symbol, built exactly like the calibration job's
+/// (`account-worker::calibrate::news_stamps`, finding edge 4.1): items clustered so one story
+/// counts once, each cluster usable from its first item's `published_at + delay_secs` rounded up
+/// to a bar close (never `received_at`), `cluster_size` counting only the items usable by that
+/// instant, sorted by `(usable_at, venue_id)`. Alpaca news history was never exercised against
+/// the real service.
+pub fn news_stamps(
+    items: &[market::NewsItem],
+    symbol: &str,
+    now: DateTime<Utc>,
+    delay_secs: u32,
+) -> Result<Vec<features::context::NewsStamp>, StorageError> {
+    use features::context::{usable_at, NewsStamp};
+    let universe = Universe::new([symbol])
+        .map_err(|e| refused(ErrorCode::Validation, format!("news for {symbol}: {e}")))?;
+    // Every item passed counts, however old: freshness is judged per bar by the features.
+    let window = NewsWindow {
+        freshness_secs: 100 * 366 * 86_400,
+        ..NewsWindow::default()
+    };
+    let mut stamps: Vec<NewsStamp> = cluster_news(items, &universe, now, window)
+        .into_iter()
+        .map(|c| {
+            let at = usable_at(c.items[0].published_at, delay_secs);
+            NewsStamp {
+                usable_at: at,
+                venue_id: c.items[0].venue_id.clone(),
+                cluster_size: c
+                    .items
+                    .iter()
+                    .filter(|i| usable_at(i.published_at, delay_secs) <= at)
+                    .count() as u32,
+            }
+        })
+        .collect();
+    stamps.sort_by(|a, b| (a.usable_at, &a.venue_id).cmp(&(b.usable_at, &b.venue_id)));
+    Ok(stamps)
+}
+
+/// What a Market run knows besides today's bars (finding edge 4.3), from stored rows: the last
+/// close of the calendar session right before `open` (none when that session has no bars; never
+/// an older session) and the symbol's news stamps known by `now`.
+pub async fn context_inputs(
+    tx: &mut Tx<'_>,
+    connection: domain::ids::ConnectionId,
+    symbol: &str,
+    open: &market::session::TradingSession,
+    now: DateTime<Utc>,
+) -> Result<(Option<Decimal>, Vec<features::context::NewsStamp>), StorageError> {
+    let prior = md::sessions_between(
+        tx,
+        connection,
+        open.date - chrono::Duration::days(10),
+        open.date - chrono::Duration::days(1),
+    )
+    .await?
+    .pop();
+    let prev_close = match prior {
+        Some(p) => {
+            let stored = md::bars_between(tx, connection, symbol, p.open_at, p.close_at).await?;
+            // A malformed stored bar leaves the feature out, so the signal abstains.
+            session_bars(&stored, symbol, &p, now)
+                .ok()
+                .and_then(|b| b.last().map(|b| b.close))
+        }
+        None => None,
+    };
+    // shortcut: clustering sees one day of items, not the calibration's whole window; a story's
+    // anchor can differ only if a chain of similar headlines spans the day edge, which is far
+    // older than the 30 minutes `news_age_min` reads.
+    let items = md::news_between(tx, connection, now - chrono::Duration::days(1), now, now).await?;
+    let news = news_stamps(
+        &items,
+        symbol,
+        now,
+        features::context::NEWS_USABLE_DELAY_SECS,
+    )?;
+    Ok((prev_close, news))
 }
 
 async fn evaluate(
@@ -320,22 +473,24 @@ async fn evaluate(
     manifests: &[StrategyManifest],
     scoring: &dyn ScoringSource,
     now: DateTime<Utc>,
+    explore: bool,
 ) -> Result<Evaluation, StorageError> {
     let mandate = research::mandate_state(tx, mandate_id, None, None).await?;
     let account = mandate.account_id;
     // A Market run trades a real symbol: never on the fixture simulator. (A live account routes to
     // Alpaca live or nowhere; the live gate decides whether anything may be sent.)
-    match crate::connections::gateway_for_account(tx, account, mandate.environment).await {
-        Ok(domain::enums::GatewayKind::Simulator) => {
-            return Err(refused(
-                ErrorCode::PolicyRejected,
-                "Market runs need the account to route orders to Alpaca, not the simulator.",
-            ))
-        }
-        Ok(_) => {}
-        Err(StorageError::Api(e)) if e.code == ErrorCode::LiveDisabled => {}
-        Err(e) => return Err(e),
-    }
+    let gateway =
+        match crate::connections::gateway_for_account(tx, account, mandate.environment).await {
+            Ok(domain::enums::GatewayKind::Simulator) => {
+                return Err(refused(
+                    ErrorCode::PolicyRejected,
+                    "Market runs need the account to route orders to Alpaca, not the simulator.",
+                ))
+            }
+            Ok(g) => Some(g),
+            Err(StorageError::Api(e)) if e.code == ErrorCode::LiveDisabled => None,
+            Err(e) => return Err(e),
+        };
     let Some((connection, _)) = md::symbol_connection(tx, account, symbol).await? else {
         return Err(refused(
             ErrorCode::Validation,
@@ -407,13 +562,23 @@ async fn evaluate(
         observed_at: quote.venue_ts.min(now),
         age_ms: (now - quote.venue_ts).num_milliseconds().max(0),
     };
-    let feature_set = features::compute_from_bars(
+    let mut feature_set = features::compute_from_bars(
         &format!("market:{symbol}:{}", open.date),
         symbol,
         &bars,
         Some(&feature_quote),
         now,
     );
+    // Finding edge 4.3 (live parity): the same context features the calibration engine computes,
+    // or a strategy that needs them would calibrate and then abstain live.
+    if let Ok(f) = &mut feature_set {
+        let (prev_close, news) = context_inputs(tx, connection, symbol, &open, now).await?;
+        let ctx = features::context::DayContext {
+            prev_close,
+            news: &news,
+        };
+        features::context::add_context(f, &bars, &ctx, now);
+    }
     // A version id whose stored reference row has another digest than its file is two
     // different strategies under one name: never traded (R3-12).
     let stored_digests: Vec<(String, String)> = sqlx::query_as(
@@ -427,6 +592,70 @@ async fn evaluate(
         stored_digests
             .iter()
             .any(|(id, digest)| *id == m.strategy_version_id && *digest != m.content_digest)
+    };
+    // Overnight-paper design 4/6/10: what an overnight version needs besides its signal, refused
+    // per pair (first match): a paper account, the mandate's consent, a venue that rests a native
+    // `gtc` stop, the entry window after the open. Then its signal reads stored daily bars through
+    // the prior session only. Alpaca paper overnight and `gtc` stops were never exercised against
+    // the real service.
+    let wants_daily = manifests
+        .iter()
+        .any(|m| allowed(m, &mandate.strategies) && holds_overnight(m));
+    let mut daily = Vec::new();
+    let mut peers: Vec<(String, Vec<market::Bar>)> = Vec::new();
+    let mut prior_session = None;
+    if wants_daily {
+        let feed = brokers::alpaca_daily::FEED;
+        prior_session = md::sessions_between(
+            tx,
+            connection,
+            open.date - chrono::Duration::days(14),
+            open.date - chrono::Duration::days(1),
+        )
+        .await?
+        .last()
+        .map(|s| s.date);
+        if let Some(prior) = prior_session {
+            // All stored history: the gap is the worst drop of every stored night (design 7), and
+            // the signal sees the whole series as the daily engine does.
+            let from = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap_or(prior);
+            daily = crate::daily_bars::between(tx, connection, symbol, feed, from, prior).await?;
+            let wants_rank = manifests.iter().any(|m| {
+                allowed(m, &mandate.strategies)
+                    && holds_overnight(m)
+                    && m.feature_dependencies
+                        .iter()
+                        .any(|f| f == strategy::signals::relative_strength::PEER_RANK)
+            });
+            if wants_rank {
+                for peer in strategy::signals::relative_strength::PEER_GROUP {
+                    let bars =
+                        crate::daily_bars::between(tx, connection, peer, feed, from, prior).await?;
+                    peers.push((peer.to_string(), bars));
+                }
+            }
+        }
+    }
+    let daily_ok =
+        prior_session.is_some() && daily.last().map(|b| b.start.date_naive()) == prior_session;
+    let venue_holds = gateway.is_some_and(|g| {
+        decisions::venue_holds_overnight(&brokers::capabilities_for(g, mandate.environment))
+    });
+    let since_open = (now - open.open_at).num_minutes();
+    let overnight_refusal = || -> Option<&'static str> {
+        if mandate.environment != domain::enums::Environment::Paper {
+            Some("OVERNIGHT_NOT_PAPER")
+        } else if !mandate.policy.overnight_exposure || !venue_holds {
+            Some("OVERNIGHT_EXPOSURE")
+        } else if !(OVERNIGHT_ENTRY_WINDOW_MIN.0..=OVERNIGHT_ENTRY_WINDOW_MIN.1)
+            .contains(&since_open)
+        {
+            Some("outside_entry_window")
+        } else if !daily_ok {
+            Some("feature_unavailable:daily_bar")
+        } else {
+            None
+        }
     };
     let mut outcomes = Vec::new();
     let mut scorable = Vec::new();
@@ -449,9 +678,20 @@ async fn evaluate(
             &events,
         )
         .map_err(|a| a.code())
-        .and_then(|_| match &feature_set {
-            Ok(f) => market_signal(m, &bars, f).map_err(|a| a.code()),
-            Err(_) => Err("feature_unavailable:features".to_string()),
+        .and_then(|_| {
+            if holds_overnight(m) {
+                if let Some(code) = overnight_refusal() {
+                    return Err(code.to_string());
+                }
+                let f = daily_features(m, symbol, &daily, &peers);
+                return market_signal(m, &daily, &f)
+                    .map(|_| ())
+                    .map_err(|a| a.code());
+            }
+            match &feature_set {
+                Ok(f) => market_signal(m, &bars, f).map(|_| ()).map_err(|a| a.code()),
+                Err(_) => Err("feature_unavailable:features".to_string()),
+            }
         });
         match checked {
             Ok(_) => scorable.push(m.strategy_version_id.clone()),
@@ -464,6 +704,9 @@ async fn evaluate(
     }
     // Stored calibrations (market calibration 7.3): loaded per run inside the run's transaction.
     // With none usable the fallback source scores exactly as before.
+    // Overnight design 4 (method match): `calibration::derive_status_for` reads an overnight
+    // version's calibration as usable only from the daily method (`calib-d@1`) and an intraday
+    // version's only from `calib@2`; any other pairing reads NO_MODEL_SUPPORT (fails closed).
     let stored = if scoring.defers_to_stored() {
         crate::calibration::load_for_run(
             tx,
@@ -507,6 +750,55 @@ async fn evaluate(
             score_bp: *score,
         }),
     });
+    // Finding edge 7 (X-1): with no supported pair, a paper mandate in the exploration lane may
+    // still trade the best-ranked pair whose only shortfall is model support. Every other check
+    // stands: eligibility, the strategy's own signal, spread, an executable quote, and later
+    // sizing, gates and T1 with the lane's limits. Ranked by the stored score where there is one
+    // (never invented; a missing one reads as zero), then version id.
+    let mut exploration = false;
+    let selected = match selected {
+        Some(s) => Some(s),
+        None if explore
+            && mandate.environment == domain::enums::Environment::Paper
+            && facts.executable_quote
+            && crate::admission::exploration::refusal(
+                &crate::admission::exploration::facts(tx, mandate_id, now, None).await?,
+                None,
+            )
+            .is_none() =>
+        {
+            use domain::enums::RejectionCode as R;
+            // Overnight design 4: an exploration run never holds overnight.
+            let overnight = |v: &str| {
+                manifests
+                    .iter()
+                    .any(|m| m.strategy_version_id == v && holds_overnight(m))
+            };
+            let mut candidates: Vec<(Decimal, String)> = scores
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.rejection,
+                        Some(R::NoModelSupport | R::LowerBoundNotPositive | R::ScoreNotPositive)
+                    ) && !overnight(&s.input.strategy_version)
+                })
+                .map(|s| {
+                    (
+                        s.score_bp.unwrap_or(Decimal::ZERO),
+                        s.input.strategy_version.clone(),
+                    )
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            exploration = !candidates.is_empty();
+            candidates.first().map(|(score, version)| Selected {
+                strategy_version: version.clone(),
+                score_bp: *score,
+                runner_up: None,
+            })
+        }
+        None => None,
+    };
     let qualified = selected.is_some();
     let (code, reason) = if outcomes.is_empty() {
         (
@@ -549,6 +841,8 @@ async fn evaluate(
         reason,
         label,
         stored,
+        exploration,
+        daily,
     })
 }
 
@@ -612,7 +906,18 @@ async fn start_in_tx(
         reason,
         label,
         stored,
-    } = evaluate(tx, input.mandate_id, symbol, manifests, scoring, now).await?;
+        exploration,
+        daily,
+    } = evaluate(
+        tx,
+        input.mandate_id,
+        symbol,
+        manifests,
+        scoring,
+        now,
+        input.trigger == "scan",
+    )
+    .await?;
     // Snapshot of what the run saw.
     let versions: Vec<(String, String)> = manifests
         .iter()
@@ -626,6 +931,16 @@ async fn start_in_tx(
     let minutes = |t: DateTime<Utc>| ((t - open.open_at).num_minutes()).clamp(0, 389) as i32;
     let bar = minutes(now);
     let last_bar = minutes(open.close_at - chrono::Duration::minutes(1));
+    // Overnight design 3/7: the selected version's hold in sessions and the symbol's gap, fixed at
+    // start; both absent for every intraday run.
+    let hold_sessions = selected.as_ref().and_then(|sel| {
+        manifests
+            .iter()
+            .find(|m| m.strategy_version_id == sel.strategy_version && holds_overnight(m))
+            // A flag without a count (impossible after manifest load) still holds overnight.
+            .map(|m| overnight_sessions(m).unwrap_or(0))
+    });
+    let gap = hold_sessions.and_then(|_| daily_gap(&daily));
     // What the proposal is priced from (`market_proposal`), fixed by the server at start.
     let terms = MarketTerms {
         symbol: symbol.to_string(),
@@ -637,6 +952,8 @@ async fn start_in_tx(
         entry_bar: bar.unsigned_abs(),
         session_close_bar: last_bar.unsigned_abs(),
         selected: selected.clone(),
+        hold_sessions,
+        gap,
     };
     // A Market snapshot holds tenant-private facts (the connection, its quote and news), so it is
     // never written to the global `desk.snapshot` table: it lives in the run's own (RLS-scoped)
@@ -666,6 +983,11 @@ async fn start_in_tx(
     if let Some(s) = &stored {
         manifest["calibrations"] = json!(s.pinned());
     }
+    // Finding edge 7: only an exploration run carries the key, so every other snapshot keeps its
+    // bytes and digest.
+    if exploration {
+        manifest["lane"] = json!(crate::admission::exploration::LANE);
+    }
     let digest = canonical_digest(&manifest);
     manifest["digest"] = json!(digest);
 
@@ -692,9 +1014,9 @@ async fn start_in_tx(
         "INSERT INTO desk.workflow_run (tenant_id, run_id, display_id, account_id, environment,
            mandate_id, mandate_revision, variant, fixture, trigger, snapshot_id, status, reason,
            terminal_reason_code, profile_pins, idempotency_key, request_hash, created_at,
-           run_source, market_symbol, market_connection_id)
+           run_source, market_symbol, market_connection_id, lane, hold_overnight)
          VALUES ($1,$2,$3,$4,$5::desk.environment,$6,$7,'full_team',NULL,$8,NULL,$16,
-           NULLIF($9,''),NULLIF($10,''),$17,$11,$12,$13,'market',$14,$15)",
+           NULLIF($9,''),NULLIF($10,''),$17,$11,$12,$13,'market',$14,$15,$18,$19)",
     )
     .bind(tenant.as_uuid())
     .bind(run_id.as_uuid())
@@ -717,6 +1039,13 @@ async fn start_in_tx(
         "Abstained"
     })
     .bind(serde_json::Value::from(pins))
+    .bind(if exploration {
+        crate::admission::exploration::LANE
+    } else {
+        "standard"
+    })
+    // Overnight design 10 / N-P0: set before T1; 0039 stamps it on every order intent of the run.
+    .bind(hold_sessions.is_some())
     .execute(&mut **tx)
     .await?;
     sqlx::query(
@@ -734,7 +1063,8 @@ async fn start_in_tx(
     .await?;
 
     // The calibration the selected pair was scored from, for the monitor and the paper record.
-    if let (Some(s), Some(sel)) = (&stored, &selected) {
+    // An exploration run is never evidence: it records no use.
+    if let (Some(s), Some(sel), false) = (&stored, &selected, exploration) {
         if let Some(p) = s
             .pinned()
             .iter()
@@ -1353,7 +1683,17 @@ pub async fn would_qualify(
     let manifests = strategy::load_manifests_for(strategies_dir, RunSource::Market)
         .map_err(|e| refused(ErrorCode::Validation, e.to_string()))?;
     let mut t = tx::scoped_snapshot(pool, tenant).await?;
-    let evaluated = evaluate(&mut t, mandate, symbol, &manifests, &StoredOrNone, now).await;
+    // Only the scan asks: an exploration mandate may qualify through its lane, as a scan start would.
+    let evaluated = evaluate(
+        &mut t,
+        mandate,
+        symbol,
+        &manifests,
+        &StoredOrNone,
+        now,
+        true,
+    )
+    .await;
     // A READ ONLY snapshot: the database refuses any write; nothing to commit, it rolls back on drop.
     match evaluated {
         Ok(e) => Ok(e.qualified),

@@ -8,7 +8,10 @@
 //! service.
 use crate::ingest::IngestConfig;
 use brokers::alpaca_data::AlpacaDataClient;
+use brokers::alpaca_quotes::QuoteHistory;
 use brokers::alpaca_screener::{AssetRow, CandidateSource, SnapshotRow};
+use brokers::BrokerError;
+use calibration::cost::{discovery_spread_bp, SampleSource, SpreadSample};
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use domain::enums::Environment;
 use domain::ids::ConnectionId;
@@ -23,6 +26,7 @@ use std::sync::Arc;
 use storage::calibration::CalibrationStatus;
 use storage::discovery::{self as sd, CandidateRow, NewScan, Phase};
 use storage::market_data as md;
+use storage::spread::{self, SpreadSampleRow};
 use storage::tx::{self, Tx};
 use uuid::Uuid;
 
@@ -93,7 +97,7 @@ const RETRY_AFTER_MINUTES: i64 = 5;
 /// The worker's modes are re-recorded at most this often unless they changed.
 const MODES_EVERY_SECONDS: i64 = 60;
 /// Calendar days of history a calibration asks for (as `deskctl calibrate`).
-const LOOKBACK_DAYS: u64 = 150;
+const LOOKBACK_DAYS: u64 = 270; // calib@2: 180 sessions plus weekends and holidays
 const VALID_DAYS: u32 = 7;
 const SEED: u64 = 42;
 
@@ -371,6 +375,140 @@ fn spread_bp(bid: Option<Decimal>, ask: Option<Decimal>) -> Option<Decimal> {
     Some(((ask - bid) / mid * Decimal::from(10_000)).round_dp(4))
 }
 
+/// The New York instants (minutes after midnight) the discovery spread samples (finding-edge 3.3).
+const SPREAD_INSTANTS: [u16; 3] = [630, 720, 900];
+/// The discovery spread reads the samples of this many completed sessions.
+const SPREAD_SESSIONS: usize = 5;
+/// How often one throttled quote request is asked again before the scan falls back.
+const THROTTLE_RETRIES: usize = 5;
+
+/// Finding-edge 3.3: the full spread of each of `symbols` from historical quote samples of the
+/// last five completed sessions (stored samples are reused; missing ones are asked of the venue
+/// and stored unless `dry_run`). A symbol with too few samples maps to None (NO_DATA, fail
+/// closed). Returns None, and the scan keeps the snapshot rule, when there is no data client or
+/// the venue refuses or fails the calendar or any quote request. Alpaca's historical quotes
+/// endpoint was never exercised against the real service.
+async fn measured_spreads(
+    pool: &PgPool,
+    cfg: &IngestConfig,
+    data: Option<&AlpacaDataClient>,
+    symbols: &[String],
+    date: NaiveDate,
+    dry_run: bool,
+) -> anyhow::Result<Option<BTreeMap<String, Option<Decimal>>>> {
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let from = date - Duration::days(14);
+    let days = match data.calendar(from, date - Duration::days(1)).await {
+        Ok(days) => days,
+        Err(e) => {
+            tracing::warn!(error = %e, "discovery spread: calendar unavailable, snapshot rule");
+            return Ok(None);
+        }
+    };
+    let mut sessions = Vec::new();
+    for day in days.iter().filter(|d| d.date >= from && d.date < date) {
+        sessions.push(
+            market::session::session_at_offset(day, crate::calibrate::us_eastern_offset(day.date))
+                .map_err(|e| anyhow::anyhow!("calendar {}: {e}", day.date))?,
+        );
+    }
+    sessions.sort_by_key(|s| s.date);
+    let sessions = &sessions[sessions.len().saturating_sub(SPREAD_SESSIONS)..];
+    let (Some(first), Some(last)) = (sessions.first(), sessions.last()) else {
+        return Ok(None);
+    };
+    let feed = {
+        let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+        let feed = md::universe_feed(&mut t, cfg.connection).await?;
+        t.commit().await?;
+        feed
+    };
+    let source = if feed == "sip" {
+        SampleSource::HistorySip
+    } else {
+        SampleSource::HistoryIex
+    };
+    let mut out = BTreeMap::new();
+    for symbol in symbols {
+        let mut all = {
+            let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+            let s = spread::samples(&mut t, cfg.connection, symbol, first.date, last.date).await?;
+            t.commit().await?;
+            s
+        };
+        let have: BTreeSet<(NaiveDate, u16)> =
+            all.iter().map(|s| (s.session, s.instant_min)).collect();
+        let mut rows = Vec::new();
+        for s in sessions {
+            for m in SPREAD_INSTANTS {
+                let at = scan_due_at(
+                    s.date,
+                    NaiveTime::from_hms_opt(u32::from(m / 60), u32::from(m % 60), 0)
+                        .expect("valid instant"),
+                );
+                // An early close has no quotes at a later instant.
+                if have.contains(&(s.date, m)) || at >= s.close_at {
+                    continue;
+                }
+                // A rate limit waits and asks again (the first scan makes ~15 calls a symbol);
+                // anything else falls back to the snapshot rule.
+                let mut answer = data.sample(symbol, at, &feed).await;
+                for _ in 0..THROTTLE_RETRIES {
+                    let Err(BrokerError::Throttled { retry_after_ms }) = answer else {
+                        break;
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        retry_after_ms.clamp(250, 60_000),
+                    ))
+                    .await;
+                    answer = data.sample(symbol, at, &feed).await;
+                }
+                let q = match answer {
+                    Ok(Some(q)) => q,
+                    Ok(None) => {
+                        tracing::warn!(feed, "discovery spread: quotes not served, snapshot rule");
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discovery spread: quotes failed, snapshot rule");
+                        return Ok(None);
+                    }
+                };
+                // No valid quote in the minute is no sample.
+                // shortcut: such a slot is asked again on each scan; store a marker if calls matter.
+                let Some(bp) = q.half_spread_bp else { continue };
+                all.push(SpreadSample {
+                    session: s.date,
+                    instant_min: m,
+                    half_spread_bp: bp,
+                    source,
+                });
+                rows.push(SpreadSampleRow {
+                    symbol: symbol.clone(),
+                    session_date: s.date,
+                    instant_min: m,
+                    sampled_at: at,
+                    half_spread_bp: bp,
+                    quotes: q.quotes,
+                    source: "history".into(),
+                });
+            }
+        }
+        if !dry_run && !rows.is_empty() {
+            let mut t = tx::scoped(pool, cfg.tenant).await?;
+            spread::record_samples(&mut t, cfg.connection, &feed, &rows).await?;
+            t.commit().await?;
+        }
+        out.insert(
+            symbol.clone(),
+            discovery_spread_bp(&all).map(|s| s.round_dp(4)),
+        );
+    }
+    Ok(Some(out))
+}
+
 /// Enough stored calibration bars: at least one method window of sessions on this connection.
 async fn has_history(
     tx: &mut Tx<'_>,
@@ -382,7 +520,10 @@ async fn has_history(
     Ok(sd::history_sessions(tx, connection, symbol).await? >= need)
 }
 
-/// The Market versions pinned by the active mandates of the connection that follow discovery.
+/// The intraday Market versions the active mandates of the connection that follow discovery may
+/// run: `MandateState.strategies`, the list a Market run uses (every Market version on paper, the
+/// pinned twins on live). Daily versions are left out: `calibrate_daily` calibrates them, and an
+/// intraday calibration never covers them, so they would keep every symbol due.
 async fn following_versions(
     pool: &PgPool,
     cfg: &IngestConfig,
@@ -392,6 +533,9 @@ async fn following_versions(
         strategy::manifest::load_manifests_for(strategies_dir, domain::live::RunSource::Market)
             .map_err(|e| anyhow::anyhow!("strategy manifests: {e}"))?
             .into_iter()
+            .filter(|m| {
+                !crate::calibrate_daily::DAILY_IMPLEMENTATIONS.contains(&m.implementation.as_str())
+            })
             .map(|m| m.strategy_version_id)
             .collect();
     let mut t = tx::scoped_read(pool, cfg.tenant).await?;
@@ -401,7 +545,7 @@ async fn following_versions(
             continue;
         }
         let state = storage::research::mandate_state(&mut t, m, None, None).await?;
-        for v in domain::policy::market_strategies_for(&state.pinned_strategies) {
+        for v in state.strategies {
             if market.contains(&v) {
                 out.insert(v);
             }
@@ -526,6 +670,24 @@ async fn scan_body(
             }
         );
     }
+    // Measured spread (3.3) for the symbols the earlier checks keep; the rest skip before spread.
+    let to_sample: Vec<String> = symbols
+        .iter()
+        .filter(|s| !policy.excludes.contains(s))
+        .filter(|s| {
+            assets
+                .get(*s)
+                .is_some_and(|a| a.tradable && a.active && a.exchange != "OTC")
+        })
+        .cloned()
+        .collect();
+    let measured = measured_spreads(pool, cfg, data.as_deref(), &to_sample, date, dry_run).await?;
+    let spread_status = if measured.is_some() {
+        "samples"
+    } else {
+        "snapshot"
+    };
+    status.insert("spread".into(), spread_status.into());
     let mut facts = Vec::with_capacity(symbols.len());
     {
         let mut t = tx::scoped_read(pool, cfg.tenant).await?;
@@ -541,7 +703,10 @@ async fn scan_body(
                 last_price: snap.and_then(|s| s.last_price),
                 prev_dollar_volume: snap
                     .and_then(|s| Some((s.prev_close? * s.prev_volume?).round_dp(2))),
-                spread_bp: snap.and_then(|s| spread_bp(s.bid, s.ask)),
+                spread_bp: match &measured {
+                    Some(m) => m.get(symbol).copied().flatten(),
+                    None => snap.and_then(|s| spread_bp(s.bid, s.ask)),
+                },
                 has_history: has_history(&mut t, connection, symbol).await?,
             });
         }
@@ -864,6 +1029,48 @@ fn origin_strings(f: &SymbolFacts) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW2 INT (owner decision 2026-12-03): a following paper mandate calibrates every intraday
+    /// Market version (the list its Market runs use), never a daily one.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_following_paper_mandate_calibrates_every_intraday_market_version(owner: PgPool) {
+        let t = storage::testkit::seeded(&owner).await;
+        let conn: uuid::Uuid = sqlx::query_scalar(
+            "SELECT c.connection_id FROM desk.broker_connection c JOIN desk.mandate m
+               ON m.account_id = c.account_id AND m.environment = c.environment
+              WHERE m.mandate_id = $1 LIMIT 1",
+        )
+        .bind(t.ids.mandate.as_uuid())
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO desk.mandate_discovery (tenant_id, mandate_id, follow_discovery, updated_by)
+             VALUES ($1, $2, true, $3)",
+        )
+        .bind(t.ids.tenant.as_uuid())
+        .bind(t.ids.mandate.as_uuid())
+        .bind(t.ids.user.as_uuid())
+        .execute(&owner)
+        .await
+        .unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strategies");
+        let worker = storage::testkit::role_pool(&owner, "desk_worker").await;
+        let cfg = IngestConfig::new(t.ids.tenant, ConnectionId::from_uuid(conn));
+        let got = following_versions(&worker, &cfg, &dir).await.unwrap();
+        let want: Vec<String> =
+            strategy::manifest::load_manifests_for(&dir, domain::live::RunSource::Market)
+                .unwrap()
+                .into_iter()
+                .filter(|m| {
+                    !crate::calibrate_daily::DAILY_IMPLEMENTATIONS
+                        .contains(&m.implementation.as_str())
+                })
+                .map(|m| m.strategy_version_id)
+                .collect();
+        assert_eq!(got, want);
+        assert!(!got.iter().any(|v| v == "daily-reversal@1"));
+    }
 
     #[test]
     fn only_exactly_on_turns_discovery_on() {

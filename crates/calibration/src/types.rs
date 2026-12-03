@@ -2,16 +2,21 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-pub const METHOD_VERSION: &str = "calib@1";
+/// One home for the news stamp (`features` cannot depend on this crate): re-exported here for the engine.
+pub use features::context::{usable_at, NewsStamp};
+
+/// `calib@2` (finding-edge design 3.2, 5.1): measured spread fields in `CostModel` and a 60 + 120 session window.
+pub const METHOD_VERSION: &str = "calib@2";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MethodParams {
     pub reserved_capital: Decimal,    // 2000.00
     pub lambda: Decimal,              // 0.10
     pub alpha: Decimal,               // 0.10
-    pub selection_sessions: u32,      // 30
-    pub evaluation_sessions: u32,     // 60
+    pub selection_sessions: u32,      // 60
+    pub evaluation_sessions: u32,     // 120
     pub min_selection_trades: u32,    // 10
     pub min_trades: u32,              // 40
     pub min_trade_sessions: u32,      // 20
@@ -23,6 +28,8 @@ pub struct MethodParams {
     pub bootstrap_resamples: u32,     // 4000
     pub stress_floor: Decimal,        // 2
     pub valid_days: u32,              // 7
+    /// calib@2: seconds from a story's `published_at` until it is usable (`features::context::usable_at`).
+    pub news_usable_delay_secs: u32, // 120
 }
 
 impl Default for MethodParams {
@@ -31,8 +38,8 @@ impl Default for MethodParams {
             reserved_capital: Decimal::new(200_000, 2),
             lambda: Decimal::new(10, 2),
             alpha: Decimal::new(10, 2),
-            selection_sessions: 30,
-            evaluation_sessions: 60,
+            selection_sessions: 60,
+            evaluation_sessions: 120,
             min_selection_trades: 10,
             min_trades: 40,
             min_trade_sessions: 20,
@@ -44,6 +51,7 @@ impl Default for MethodParams {
             bootstrap_resamples: 4000,
             stress_floor: Decimal::from(2),
             valid_days: 7,
+            news_usable_delay_secs: features::context::NEWS_USABLE_DELAY_SECS,
         }
     }
 }
@@ -54,7 +62,13 @@ pub struct CostModel {
     pub slippage_bp: Decimal,
     pub stop_slippage_bp: Decimal,
     pub fee_per_execution: Decimal,
-    pub half_spread_source: String, // "floor" | "stored_quotes"
+    /// `calib@2`: "history_sip" | "history_iex" | "stored_iex" | "default" (`calib@1` rows: "floor" | "stored_quotes").
+    pub half_spread_source: String,
+    /// Spread samples and distinct sessions behind `half_spread_bp`; a "default" model stores 0 and 0.
+    pub half_spread_samples: u32,
+    pub half_spread_sessions: u32,
+    /// The percentile taken over the samples (75); 0 for a "default" model.
+    pub half_spread_percentile: Decimal,
 }
 
 /// One regular session. `bars[i].bar` = whole minutes since `open_at`, ascending, gaps allowed.
@@ -109,6 +123,10 @@ pub struct PairData<'a> {
     pub cost: CostModel,
     pub feed: &'a str,
     pub universe_size: u32,
+    /// News usable by the engine, ascending `usable_at` (finding-edge 4.1); empty when none was loaded.
+    pub news: &'a [NewsStamp],
+    /// The close of each session's prior session, by session date, from stored bars only.
+    pub prev_closes: &'a BTreeMap<NaiveDate, Decimal>,
 }
 
 /// Everything that is digested and stored (6.2). Money rounded as in 4.6.

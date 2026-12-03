@@ -225,9 +225,33 @@ impl CalibrationStatus {
 }
 
 /// Pure status rule of design 6.3 (first match wins). `current_digest` is the strategy version's
-/// `content_digest` now; a missing version reads as a changed manifest (fail closed).
+/// `content_digest` now; a missing version reads as a changed manifest (fail closed). For an
+/// intraday version; [`derive_status_for`] takes the version's kind.
 pub fn derive_status(
     row: &CalibrationRow,
+    latest_action: Option<&str>,
+    current_digest: Option<&str>,
+    superseded: bool,
+    now: DateTime<Utc>,
+) -> CalibrationStatus {
+    derive_status_for(row, false, latest_action, current_digest, superseded, now)
+}
+
+/// The calibration method a version is scored from (overnight design 4): the daily method
+/// (`calib-d@1`) for an overnight version, the intraday one (`calib@2`) otherwise. Any other
+/// pairing reads as unsupported. Same thresholds either way.
+pub fn method_for(overnight: bool) -> &'static str {
+    if overnight {
+        ::calibration::daily::METHOD_VERSION
+    } else {
+        ::calibration::types::METHOD_VERSION
+    }
+}
+
+/// [`derive_status`] for a version that holds overnight (`overnight`) or not.
+pub fn derive_status_for(
+    row: &CalibrationRow,
+    overnight: bool,
     latest_action: Option<&str>,
     current_digest: Option<&str>,
     superseded: bool,
@@ -243,7 +267,7 @@ pub fn derive_status(
         CalibrationStatus::StaleManifest
     } else if superseded {
         CalibrationStatus::Superseded
-    } else if !row.model_support || row.method_version != ::calibration::types::METHOD_VERSION {
+    } else if !row.model_support || row.method_version != method_for(overnight) {
         CalibrationStatus::Unsupported
     } else if latest_action == Some("approve_live") {
         CalibrationStatus::Approved
@@ -260,12 +284,15 @@ struct Joined {
     latest_action: Option<String>,
     current_digest: Option<String>,
     superseded: bool,
+    /// The version holds overnight (an unknown version reads as overnight: fail closed).
+    overnight: bool,
 }
 
 impl Joined {
     fn status(&self, now: DateTime<Utc>) -> CalibrationStatus {
-        derive_status(
+        derive_status_for(
             &self.row,
+            self.overnight,
             self.latest_action.as_deref(),
             self.current_digest.as_deref(),
             self.superseded,
@@ -274,8 +301,25 @@ impl Joined {
     }
 }
 
-const SELECT_JOINED: &str = "
+/// SQL: whether the `desk.strategy_version` row aliased `s` may hold overnight. Fail closed: any
+/// `hold_overnight` other than absent or literal `false`, or a session time stop, counts (as
+/// `live_access::check_strategy` reads it).
+macro_rules! overnight_sql {
+    () => {
+        "(COALESCE(s.manifest#>'{session_rules,hold_overnight}', 'false'::jsonb) <> 'false'::jsonb
+          OR s.manifest#>'{relative_exit,time_stop_after_entry_sessions}' IS NOT NULL)"
+    };
+}
+pub(crate) const OVERNIGHT_SQL: &str = overnight_sql!();
+
+const SELECT_JOINED: &str = concat!(
+    "
     SELECT c.*,
+      COALESCE((SELECT ",
+    overnight_sql!(),
+    " FROM desk.strategy_version s
+        WHERE s.strategy_version_id = c.strategy_version_id), true) AS overnight,",
+    "
       (SELECT e.action FROM desk.calibration_event e
         WHERE e.tenant_id = c.tenant_id AND e.calibration_id = c.calibration_id
         ORDER BY e.seq DESC LIMIT 1) AS latest_action,
@@ -288,7 +332,8 @@ const SELECT_JOINED: &str = "
                       OR (n.data_to = c.data_to AND n.calibration_id <> c.calibration_id))
                  AND (NOT n.model_support OR COALESCE(n.lower_bound, 0) <= 0)) AS superseded
       FROM desk.calibration c
-     WHERE c.tenant_id = desk.current_tenant()";
+     WHERE c.tenant_id = desk.current_tenant()"
+);
 
 fn money2(v: Option<Decimal>) -> Option<String> {
     v.map(|d| format!("{:.2}", d.round_dp(2)))
@@ -1021,6 +1066,15 @@ pub async fn approve_idem(
                     ErrorCode::Validation,
                     "Send the digest of the calibration you reviewed.",
                 ));
+            }
+            // Overnight-paper design 10: a daily calibration of an overnight version scores paper
+            // runs only; live approval is refused (the version itself is never live).
+            if j.overnight {
+                let gate = GateCode::OvernightNotPaper;
+                return Err(StorageError::Api(ApiError {
+                    gate: Some(gate),
+                    ..ApiError::new(ErrorCode::Forbidden, gate.message(None, None))
+                }));
             }
             let status = j.status(now);
             if status != CalibrationStatus::Draft {

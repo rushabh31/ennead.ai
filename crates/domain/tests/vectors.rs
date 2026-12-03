@@ -76,7 +76,7 @@ fn proposal_rejects_unknown_fields() {
 fn gate_messages() {
     let messages = numeric()["gates"]["messages"].clone();
     let map = messages.as_object().unwrap();
-    assert_eq!(map.len(), 23);
+    assert_eq!(map.len(), 26);
     for (code, text) in map {
         let gate: GateCode = serde_json::from_value(Value::String(code.clone())).unwrap();
         let expected = text.as_str().unwrap().replace("{reservation}", "$2,003");

@@ -69,7 +69,12 @@ pub fn backtest(pair: &PairData<'_>, params: &MethodParams) -> Result<Backtest, 
     let rel: execution::RelativeExitPolicy = serde_json::to_value(rel)
         .and_then(serde_json::from_value)
         .map_err(|_| CalibrationError::NoRelativeExit(id.clone()))?;
-    if pair.sessions.windows(2).any(|w| w[0].date >= w[1].date) {
+    if pair.sessions.windows(2).any(|w| w[0].date >= w[1].date)
+        || pair
+            .news
+            .windows(2)
+            .any(|w| w[0].usable_at > w[1].usable_at)
+    {
         return Err(CalibrationError::Unordered);
     }
     let mut counts = Counts::default();
@@ -167,7 +172,7 @@ fn replay_session(
         // 3. A new signal at the close of this bar (one position at a time; none while an exit works).
         let window_end = bar.start + Duration::minutes(1);
         let quote = synthetic_quote(pair.symbol, bar, cost);
-        let Ok(features) = features::compute_from_bars(
+        let Ok(mut features) = features::compute_from_bars(
             "calibration",
             pair.symbol,
             &bars[..=i],
@@ -176,6 +181,14 @@ fn replay_session(
         ) else {
             continue;
         };
+        // Context (finding-edge 4.1, 4.3): the prior session's close from the map only, and only the
+        // stories usable by this close, so no later story can leak in (a backfilled row carries no
+        // `received_at`, so it replays like a live one). Alpaca news history is unverified.
+        let ctx = features::context::DayContext {
+            prev_close: pair.prev_closes.get(&session.date).copied(),
+            news: &pair.news[..pair.news.partition_point(|n| n.usable_at <= window_end)],
+        };
+        features::context::add_context(&mut features, &bars[..=i], &ctx, window_end);
         if strategy::market_signal(manifest, &bars[..=i], &features).is_err() {
             continue;
         }

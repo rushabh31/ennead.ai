@@ -28,6 +28,7 @@ fn policy(t2: Decimal, trail: Decimal) -> ExitPolicy {
         final_target: Some(FinalTarget {
             trigger_close_gte: t2,
         }),
+        time_stop_session: None,
     }
 }
 

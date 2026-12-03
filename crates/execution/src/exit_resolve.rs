@@ -14,7 +14,9 @@
 //! - Scale-out quantity: `floor(filled * fraction_of_filled)`, floored to whole lots and capped at
 //!   the filled quantity. Zero is refused (no zero-share exit).
 //! - Time stop: `entry_bar + time_stop_after_entry_minutes` (bar index = session minute), clamped to
-//!   `session_close_bar` so an intraday policy never asks to hold overnight.
+//!   `session_close_bar` so an intraday policy never asks to hold overnight. An overnight version
+//!   (`time_stop_after_entry_sessions`) resolves `time_stop_session` to that count and
+//!   `time_stop_bar` to the entry session's close bar (overnight-paper design 5).
 //! - Coherence: `0 < stop < anchor`, and the stop sits below the trailing and scale-out triggers.
 //! - Final target (optional): resolved with the same `level` rule and must sit above the
 //!   scale-out trigger. No remainder check here: a held position re-resolved after a small
@@ -81,6 +83,11 @@ pub struct RelativeExitPolicy {
     /// resolved `trailing_exit` level up, never down). Not used by the resolution here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chandelier: Option<RelativeChandelier>,
+    /// Overnight-paper design 3/5: the time stop in whole sessions after the entry session
+    /// (1..=10, checked at manifest load). Absent is never serialised. Resolved to
+    /// `ExitPolicy::time_stop_session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_stop_after_entry_sessions: Option<u32>,
 }
 
 /// ATR chandelier trail parameters (mirror of `strategy::manifest::RelativeChandelier`).
@@ -309,10 +316,16 @@ fn resolve(
             trigger_close_lte: trailing,
         },
         review_after_entry_bars: rel.review_after_entry_bars,
-        time_stop_bar: entry_bar
-            .saturating_add(rel.time_stop_after_entry_minutes)
-            .min(session_close_bar),
+        // Overnight (design 5): the entry session's close bar; readers check `time_stop_session`
+        // first. Manifest load guarantees minutes 0 for an overnight version.
+        time_stop_bar: match rel.time_stop_after_entry_sessions {
+            Some(_) => session_close_bar,
+            None => entry_bar
+                .saturating_add(rel.time_stop_after_entry_minutes)
+                .min(session_close_bar),
+        },
         final_target,
+        time_stop_session: rel.time_stop_after_entry_sessions,
     })
 }
 

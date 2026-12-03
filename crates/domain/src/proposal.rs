@@ -53,6 +53,12 @@ pub struct ExitPolicy {
     /// it keep their canonical digests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_target: Option<FinalTarget>,
+    /// Overnight-paper design 5: the time stop in regular sessions after the entry session (the
+    /// entry session is 0), 1..=10. Present only on an overnight version's policy, and then every
+    /// reader checks it before `time_stop_bar`. Absent is never serialised, so intraday policies
+    /// and every existing proposal digest are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_stop_session: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

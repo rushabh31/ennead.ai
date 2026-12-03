@@ -29,13 +29,20 @@ impl NewsVerificationPolicy {
 }
 
 /// Features a Market run can compute from real price and volume data. `event_surprise` is absent:
-/// its inputs (EPS actual and consensus) exist only in fixture payloads.
-pub const MARKET_RUN_FEATURES: [&str; 5] = [
+/// its inputs (EPS actual and consensus) exist only in fixture payloads. The last six are the
+/// session context of `features::context` (finding-edge 4.3), from stored bars and `news_item`.
+pub const MARKET_RUN_FEATURES: [&str; 11] = [
     "spread_bp",
     "dollar_volume",
     "atr",
     "trend_slope",
     "volatility",
+    "prev_close",
+    "open_return_bp",
+    "news_age_min",
+    "news_cluster_size",
+    "news_reaction_bp",
+    "relative_volume",
 ];
 
 /// Features that need a qualifying news event before they mean anything.

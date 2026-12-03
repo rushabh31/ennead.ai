@@ -41,6 +41,16 @@
     "llm_direct": { "$ref": "#/$defs/Money2" },
     "llm_allocated": { "$ref": "#/$defs/Money2" },
     "other_allocated": { "$ref": "#/$defs/Money2" },
+    "lane": { "const": "exploration", "description": "Finding edge 7 (owner decision X-1): present only on a run of the paper-only exploration lane, which trades without model support and is never evidence. Omitted on every other run, so their receipts are unchanged. The UI labels it 'Exploration: no edge shown'; a winning exploration trade is not a profit claim." },
+    "overnight": { "type": "object", "required": ["entry_date", "sessions_held"], "additionalProperties": false, "description": "Overnight-paper design 11: present only on the receipt of a run whose version holds overnight (paper only). Omitted on every intraday run, so their receipts are unchanged. One receipt per run however many sessions it held; each fill is booked once on the day it happens. Dates are New York session dates.",
+      "properties": {
+        "entry_date": { "type": "string", "format": "date", "description": "Session date of the entry fill." },
+        "exit_date": { "type": "string", "format": "date", "description": "Session date of the last exit fill; absent while shares are held." },
+        "sessions_held": { "type": "integer", "minimum": 0, "description": "Recorded sessions after the entry session (desk.run_session rows - 1); the entry session is 0." },
+        "exit_rule": { "type": "string", "enum": ["time_stop", "stop", "corporate_action", "signal"], "description": "The rule that closed the position; absent while shares are held. corporate_action: sold before an ex-date (owner decision ON-1)." },
+        "entry_vs_open_bp": { "$ref": "defs.v1.json#/$defs/Decimal", "description": "(average entry - official open) / official open x 10000, 2 dp half-even: the named gap against the daily engine, which fills at the open print." }
+      }
+    },
     "calibration": { "type": "object", "required": ["label", "digest"], "additionalProperties": false, "description": "Market calibration the run was scored from (design 11.6). Omitted when the run used none, so fixture receipts are unchanged.",
       "properties": { "label": { "type": "string" }, "digest": { "type": "string" } } },
     "allocation_note": { "type": "string", "description": "FIX-MKT2: on a Market run's receipt, in place of llm_allocated and other_allocated (no allocation pools exist outside fixture sessions)." },

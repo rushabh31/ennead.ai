@@ -10,11 +10,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Large liquid US stocks and ETFs, chosen by size, not by recent return. Changing it is a code
 /// change. Every entry satisfies `crate::universe::is_venue_symbol`.
+///
+/// Rule (finding-edge 6, owner Q7): the broad index and bond funds, the 11 sector funds, and the
+/// S&P 100 members with one share class each (GOOGL, not GOOG), cut to `MAX_UNIVERSE` by leaving
+/// out the 17 smallest members by approximate market cap (SNDK, GM, FDX, USB, BNY, EMR, UPS, MDLZ,
+/// CVS, MMM, SBUX, DELL, MO, GD, DUK, SO, LMT). Membership: Wikipedia's S&P 100 components table,
+/// read 2026-12-03; the size order is approximate and was not checked against market data.
 pub const BASE_UNIVERSE: &[&str] = &[
-    "SPY", "QQQ", "IWM", "DIA", "XLF", "XLK", "XLE", "XLV", "XLI", "XLY", "XLP", "TLT", "GLD",
-    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "BRK.B", "JPM", "V", "MA",
-    "UNH", "XOM", "JNJ", "PG", "HD", "COST", "ABBV", "MRK", "KO", "PEP", "BAC", "WMT", "CVX",
-    "ADBE", "CRM", "AMD", "NFLX", "INTC", "CSCO", "ORCL",
+    // Broad index and bond funds.
+    "SPY", "QQQ", "IWM", "DIA", "TLT", "GLD", // The 11 sector funds.
+    "XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU", "XLV", "XLY",
+    // S&P 100 members (83).
+    "AAPL", "ABBV", "ABT", "ACN", "ADBE", "AMAT", "AMD", "AMGN", "AMT", "AMZN", "ANET", "AVGO",
+    "AXP", "BA", "BAC", "BKNG", "BLK", "BMY", "BRK.B", "C", "CAT", "CMCSA", "COF", "COP", "COST",
+    "CRM", "CSCO", "CVX", "DE", "DHR", "DIS", "GE", "GEV", "GILD", "GOOGL", "GS", "HD", "IBM",
+    "INTC", "INTU", "ISRG", "JNJ", "JPM", "KO", "LIN", "LLY", "LOW", "LRCX", "MA", "MCD", "MDT",
+    "META", "MRK", "MS", "MSFT", "MU", "NEE", "NFLX", "NOW", "NVDA", "ORCL", "PANW", "PEP", "PFE",
+    "PG", "PLTR", "PM", "QCOM", "RTX", "SCHW", "T", "TMO", "TMUS", "TSLA", "TXN", "UBER", "UNH",
+    "UNP", "V", "VZ", "WFC", "WMT", "XOM",
 ];
 
 /// The owner's rules for one connection's daily scan. Stored as `desk.discovery_policy.policy`.

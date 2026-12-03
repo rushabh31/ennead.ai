@@ -65,7 +65,10 @@
       "EXPOSURE_LIMIT": "Proposed exposure exceeds a portfolio limit.",
       "OVERNIGHT_EXPOSURE": "Position would be held overnight.",
       "SLIPPAGE_LIMIT": "Expected slippage exceeds the mandate limit.",
-      "PARTICIPATION_LIMIT": "Order size exceeds the participation limit."
+      "PARTICIPATION_LIMIT": "Order size exceeds the participation limit.",
+      "EXPLORATION_NOT_PAPER": "Exploration runs only on a paper account, within its limits.",
+      "OVERNIGHT_NOT_PAPER": "Overnight holds run only on a paper account.",
+      "CORPORATE_ACTION": "A corporate action falls inside the planned hold."
     },
     "rules": {
       "INSUFFICIENT_CAPITAL": "mandate.capital < cash_reservation OR account.available < cash_reservation",

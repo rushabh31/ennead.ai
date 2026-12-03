@@ -414,10 +414,22 @@ async fn research_fixture_scope_never_widens_market_runs(owner: PgPool) {
     let m = research::mandate_state(&mut tr, t.ids.mandate, None, None)
         .await
         .unwrap();
+    // The pinned twins lead; on paper (owner decision 2026-12-03) every other Market version
+    // follows, and never a fixture-only one such as `@3`.
     assert_eq!(
-        m.strategies,
+        m.strategies[..2],
         ["event-continuation@5", "event-continuation@6"]
     );
+    for fixture_only in [
+        "event-continuation@3",
+        "range-breakout@2",
+        "trend-following@4",
+    ] {
+        assert!(
+            !m.strategies.iter().any(|s| s == fixture_only),
+            "{fixture_only}"
+        );
+    }
     assert_eq!(m.pinned_strategies, ["event-continuation@5"]);
 }
 

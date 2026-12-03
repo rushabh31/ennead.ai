@@ -318,22 +318,51 @@ async fn mandate_revision_state(
     // Ennead_8 A §5.4.1: a fixture run's gate mandate is `fixture_strategies_for` over the
     // fixture's own versions (a mandate may run an older version of its strategy; never a newer
     // one). Fixture runs only: never Market, never live.
-    let (market_run, run_fixture) = match exclude_run {
-        None => (true, None),
+    let (market_run, run_fixture, exploration) = match exclude_run {
+        None => (true, None, false),
         Some(run) => {
-            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT run_source, fixture FROM desk.workflow_run
+            let row: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
+                "SELECT run_source, fixture, lane FROM desk.workflow_run
                   WHERE tenant_id = desk.current_tenant() AND run_id = $1",
             )
             .bind(run.as_uuid())
             .fetch_optional(&mut **tx)
             .await?;
-            let (source, fixture) = row.unwrap_or((None, None));
-            (source.as_deref() == Some("market"), fixture)
+            let (source, fixture, lane) = row.unwrap_or((None, None, String::new()));
+            (
+                source.as_deref() == Some("market"),
+                fixture,
+                lane == crate::admission::exploration::LANE,
+            )
         }
     };
     let pinned: Vec<String> = v.try_get("strategy_version_ids")?;
-    let strategies = if market_run {
+    let policy: MandatePolicy = serde_json::from_value(v.try_get("policy")?)
+        .map_err(|e| invalid(format!("mandate policy: {e}")))?;
+    let strategies = if market_run && head.environment == Environment::Paper {
+        // Owner decision 2026-12-03: a paper Market run may use every Market version, each still
+        // needing its own model support. Read from `strategy_version` (loaded from the same
+        // manifests as `load_manifests_for(.., Market)`; the decision FK and the digest check
+        // key on it): one list for would_qualify, evaluate, start, T1 and decisions. Overnight
+        // versions only with the mandate's `overnight_exposure`. Live never comes here.
+        let mut all = domain::policy::market_strategies_for(&pinned);
+        let market: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT s.strategy_version_id FROM desk.strategy_version s
+              WHERE s.manifest->'run_sources' @> '[\"market\"]'
+                AND ($1 OR NOT {})
+              ORDER BY s.strategy_version_id",
+            crate::calibration::OVERNIGHT_SQL
+        ))
+        .bind(policy.overnight_exposure)
+        .fetch_all(&mut **tx)
+        .await?;
+        for id in market {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
+        all
+    } else if market_run {
         domain::policy::market_strategies_for(&pinned)
     } else {
         match run_fixture.as_deref().map(crate::settlement::session) {
@@ -364,13 +393,24 @@ async fn mandate_revision_state(
         daily_model_budget: v.try_get("daily_model_budget_usd")?,
         strategies,
         pinned_strategies: pinned,
-        policy: serde_json::from_value(v.try_get("policy")?)
-            .map_err(|e| invalid(format!("mandate policy: {e}")))?,
+        policy,
         policy_digest: v.try_get("policy_digest")?,
         account_available: head.account_available,
         account_paused: head.account_paused,
         allocation_available: v.try_get("allocation_available")?,
         outstanding_order: v.try_get("outstanding")?,
+    };
+    // Finding edge 7 (X-1): an exploration run sizes within the lane's notional cap. The single
+    // source: the proposal and both server recomputes (submission and T1) read it here.
+    let state = if exploration {
+        let cap = crate::admission::exploration::NOTIONAL_CAP;
+        MandateState {
+            capital: state.capital.min(cap),
+            allocation_available: state.allocation_available.min(cap),
+            ..state
+        }
+    } else {
+        state
     };
     Ok(match live_limits {
         Some(limits) => {

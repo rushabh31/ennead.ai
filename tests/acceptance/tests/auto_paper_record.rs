@@ -39,8 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 const VERSION: &str = "range-breakout@3";
 const SESSION_MINUTES: i64 = 60;
-/// 60 trading sessions in the evaluation window plus 30 in the selection window.
-const SESSIONS: i64 = 90;
+/// 120 trading sessions in the evaluation window plus 60 in the selection window (calib@2).
+const SESSIONS: i64 = 180;
 
 fn repo(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

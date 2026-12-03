@@ -20,7 +20,8 @@
 //! - Modelled inputs (documented, deterministic, no calibration): the liquidity cap is
 //!   `floor(last closed bar volume * policy.max_participation_pct / 100)`, capped at the manifest
 //!   capacity; the exposure cap is `floor(capital * policy.max_issuer_concentration_pct / 100 /
-//!   limit)`; the stress exit is one more stop distance below the stop; the expected entry price is
+//!   limit)`; the stress exit is one more stop distance below the stop (an overnight run: the lower
+//!   of that and `limit * (1 - g)`, and the size is capped by the gap loss, design 7); the expected entry price is
 //!   the limit; four venue executions are assumed (two entry fills, scale-out, exit), as in the
 //!   fixture sessions; no model cost is reserved (the Market start invokes no model role).
 use crate::research::{self, Assessment, MandateState};
@@ -79,6 +80,20 @@ pub struct MarketTerms {
     /// Last bar of the regular session.
     pub session_close_bar: u32,
     pub selected: Option<Selected>,
+    /// Overnight-paper design 3/4: the selected version's time stop in sessions when it holds
+    /// overnight (paper only). Absent, and not serialised, for every intraday run, so existing
+    /// snapshot digests keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_sessions: Option<u32>,
+    /// Overnight-paper design 7: the symbol's gap `g` (`risk::gap::gap_fraction`) read from its
+    /// stored daily bars at start. Absent for intraday, and for an overnight run whose gap could
+    /// not be measured (its proposal is then unpriced, `feature_unavailable:gap_stress`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub gap: Option<Decimal>,
 }
 
 impl MarketTerms {
@@ -197,6 +212,48 @@ pub fn resolved_exit(
     })
 }
 
+const GAP_STRESS: &str = "feature_unavailable:gap_stress";
+
+fn gap_unavailable() -> Unpriced {
+    unpriced(
+        GAP_STRESS,
+        "The overnight gap stress cannot be measured from the stored daily bars.",
+    )
+}
+
+/// Overnight (design 7): `input` sized with the gap-stress cap, then gated as every Market
+/// proposal is. The gates see the capped size (the cap enters as the ceiling); the reported sizing
+/// is `risk::sizing::size_long_capped`, so the binding reads `stress` where the cap binds.
+fn assess_overnight(
+    m: &MandateState,
+    strategy_version: String,
+    input: risk::SizingInput,
+) -> Result<Assessment, Unpriced> {
+    let cap = risk::gap::stress_cap_qty(
+        m.stress_limit,
+        input.expected_entry_price,
+        input.stress_exit_price,
+        input.lot_size,
+    )
+    .map_err(|_| gap_unavailable())?;
+    let gated = risk::SizingInput {
+        sizing_ceiling_qty: input.sizing_ceiling_qty.min(cap),
+        ..input.clone()
+    };
+    let mut assessment = research::assess_sized(m, strategy_version, gated);
+    if let Some((stored, sizing)) = assessment.sizing.as_mut() {
+        let capped =
+            risk::sizing::size_long_capped(&input, Some(cap)).map_err(|_| gap_unavailable())?;
+        // Same caps, same quantity: only the binding's name may differ.
+        if capped.quantity != sizing.quantity {
+            return Err(gap_unavailable());
+        }
+        *sizing = capped;
+        *stored = input;
+    }
+    Ok(assessment)
+}
+
 /// The sizing input of a Market proposal (see the module docs for each modelled value).
 pub fn sizing_input(
     terms: &MarketTerms,
@@ -235,6 +292,13 @@ pub fn sizing_input(
     let stress_exit = (stop - (limit - stop)).max(tick());
     let mut stress_exit = stress_exit;
     stress_exit.rescale(2);
+    // Overnight (design 7): the lower of today's rule and `limit * (1 - g)`.
+    if terms.hold_sessions.is_some() {
+        let gap = terms.gap.ok_or_else(gap_unavailable)?;
+        stress_exit =
+            risk::gap::gap_stress_exit(stress_exit, limit, gap).map_err(|_| gap_unavailable())?;
+        stress_exit.rescale(2);
+    }
     Ok(risk::SizingInput {
         allocation_available: research::sizing_allocation(m),
         fee_reserve: m.policy.fee_buffer,
@@ -288,7 +352,14 @@ pub fn recompute(
         Err(u) => return none(&u.code, u.message),
     };
     let limit = input.entry_limit;
-    let assessment = research::assess_sized(m, selected.strategy_version.clone(), input);
+    let assessment = if terms.hold_sessions.is_some() {
+        match assess_overnight(m, selected.strategy_version.clone(), input) {
+            Ok(a) => a,
+            Err(u) => return none(&u.code, u.message),
+        }
+    } else {
+        research::assess_sized(m, selected.strategy_version.clone(), input)
+    };
     let exit_policy = match assessment.sizing.as_ref() {
         Some((_, sizing)) => match resolved_exit(
             manifest,
@@ -315,6 +386,7 @@ fn leak(code: &str) -> &'static str {
         "NO_RELATIVE_EXIT" => "NO_RELATIVE_EXIT",
         "EXIT_UNRESOLVED" => "EXIT_UNRESOLVED",
         "NO_EXECUTABLE_QUOTE" => "NO_EXECUTABLE_QUOTE",
+        GAP_STRESS => GAP_STRESS,
         _ => "NO_ELIGIBLE_SCORE",
     }
 }

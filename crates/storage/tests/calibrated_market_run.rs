@@ -192,7 +192,7 @@ impl Desk {
                sample_size, trade_sessions, ev_net, lower_bound, es95, stdev, stress_ratio,
                model_support, capacity_ok, lambda, reserved_capital, valid_until)
              SELECT $1, $2, 'cal-' || substr($2, 8, 8), $3, 'AAPL', sv.strategy_version_id,
-                    sv.content_digest, 'calib@1', '{}'::jsonb, '{}'::jsonb, 42, 'iex', 10,
+                    sv.content_digest, 'calib@2', '{}'::jsonb, '{}'::jsonb, 42, 'iex', 10,
                     '2026-08-01', '2026-11-28', '2026-08-01', '2026-10-15', '2026-10-16',
                     '2026-11-28', 'sha256:' || repeat('d', 64), 1, 120, 10, 60, 84, 40,
                     12.0, 3.0, 20.0, 5.0, 2.0, true, true, 0.1, 1000, $4

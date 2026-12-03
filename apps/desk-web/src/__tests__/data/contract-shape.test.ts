@@ -281,6 +281,8 @@ async function scenario(mock: Mock) {
   await post('pauseAccount', a, { reason: 'drift test' });
   await post('resumeAccount', a, { reason: 'drift test' });
   await post('setMandatePaused', { mandateId: m.mandate_id }, { paused: false });
+  await post('setMandateExploration', { mandateId: m.mandate_id }, { enabled: true, confirmation: 'EXPLORE PAPER' });
+  await post('setMandateExploration', { mandateId: m.mandate_id }, { enabled: false });
   await post('resetLossLimits', { mandateId: m.mandate_id }, { breakers: ['daily_loss'] });
   {
     await get('getAccountGuards', a);

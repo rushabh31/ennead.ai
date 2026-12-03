@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000ee",
+  "strategy_version_id": "relative-strength@1",
+  "name": "Relative strength",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "relative_strength",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "peer_rank"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Swing",
+  "parameters": {
+    "lookback_sessions": {
+      "value": "63",
+      "min": "20",
+      "max": "252",
+      "unit": "sessions"
+    },
+    "top_n": {
+      "value": "3",
+      "min": "1",
+      "max": "5",
+      "unit": "names"
+    },
+    "max_hold_sessions": {
+      "value": "5",
+      "min": "1",
+      "max": "10",
+      "unit": "sessions"
+    }
+  },
+  "warmup_bars": 64,
+  "session_rules": {
+    "regular_session_only": true,
+    "hold_overnight": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "48.53",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "100.06",
+      "quantity": 40
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "49.28"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 389
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-300.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "10000.00",
+      "fraction_of_filled": "1"
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_offset_bp": "-150.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 0,
+    "time_stop_after_entry_sessions": 5
+  },
+  "notes": "Unvalidated research version, calibration only (finding-edge design 5.3, decision D-S part 1): not backtested, not paper tested, no calibration artifact. Overnight version (overnight-paper design 3, paper only, never live): session_rules.hold_overnight, and relative_exit.time_stop_after_entry_sessions 5 = max_hold_sessions with time_stop_after_entry_minutes 0; the overnight execution path (D-S part 2) is not built yet, so it still has no execution path. A daily calibration (calib-d@1) is never usable to score a run, and on one-minute bars (a Market run) the signal holds with not_daily_bars. Daily bars, split and dividend adjusted, from Alpaca; daily history depth on the plan is unverified and was never exercised against the real service. Never run against real Alpaca. Leveraged and inverse funds must not be calibrated with it. Peer group, fixed: XLB, XLC, XLE, XLF, XLI, XLK, XLP, XLRE, XLU, XLV, XLY (the Select Sector SPDR funds; strategy::signals::relative_strength::PEER_GROUP); any other symbol never enters. Entry, long only, at the next open after the first session of each ISO week when the symbol ranks in the top 3 of the group by its 63-session return (peer_rank, computed by the daily engine over the whole group; a session where any member lacks a bar is not ranked). Cross-sectional momentum (Jegadeesh and Titman 1993; Moskowitz and Grinblatt 1999 for industries). peer_rank is not a Market-run feature, so a Market run abstains with feature_unavailable:peer_rank. Exits, simulated by the daily engine (calibration::daily, method calib-d@1) and by nothing else yet: native stop -300.00 bp below the average entry, checked on each day's low, a gap through it filled at the open less stop slippage; a time stop that sells at the next open after the close of the 5th session counted from the entry day (max_hold_sessions). The scale-out sits at +10000.00 bp (a doubling) and the trailing exit waits for it, so neither acts. exit_policy holds reference geometry at an average entry of 50.03 only (stop 48.53 = -300.00 bp, trailing 49.28 = -150 bp, scale-out 100.06); a run would resolve relative_exit from its own fills.",
+  "content_digest": "sha256:cd0a2b1b9592cdddae30f92cc4e63ec24a1b85e12903ad9747e2ffb4b660f993",
+  "signature": "unsigned-local"
+}

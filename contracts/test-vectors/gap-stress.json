@@ -1,0 +1,210 @@
+{
+  "description": "Overnight-paper design 7 (slice N-B, risk::gap). Decimal only. gap_fraction: over the daily bars (one per session, oldest first, split-adjusted) the largest one-night drop (close[i-1] - open[i]) / close[i-1], exact (not rounded), never below the floor 0.10 (owner decision ON-2); fewer than 250 bars is refused (feature_unavailable:gap_stress). A gap up is a negative drop and never counts. gap_stress_exit = min(today_stress_exit, max(0.01, round_half_even_2dp(entry_limit * (1 - g)))); today's rule (one more stop distance below the stop, storage::market_proposal) is unchanged and is an input here. stress_cap_qty = floor(stress_limit / (expected_entry - stress_exit)) floored to whole lots; expected_entry <= stress_exit is refused (invalid_stress). Compare decimals by value (\"0.2\" equals \"0.20\").",
+  "days_rule": "Each gap case builds `count` bars with open = close = `price`, then applies each override to bar `index` (open and/or close). So an override of open at index i with the default prior close gives the drop (price - open) / price.",
+  "gap_fraction": [
+    {
+      "name": "249_sessions_refused",
+      "days": {
+        "count": 249,
+        "price": "100.00",
+        "overrides": []
+      },
+      "expect": {
+        "error": "too_few_sessions"
+      }
+    },
+    {
+      "name": "250_sessions_flat_uses_the_floor",
+      "days": {
+        "count": 250,
+        "price": "100.00",
+        "overrides": []
+      },
+      "expect": {
+        "gap": "0.10"
+      }
+    },
+    {
+      "name": "worst_gap_4pct_uses_the_floor",
+      "days": {
+        "count": 250,
+        "price": "100.00",
+        "overrides": [
+          {
+            "index": 120,
+            "open": "96.00"
+          }
+        ]
+      },
+      "expect": {
+        "gap": "0.10"
+      }
+    },
+    {
+      "name": "worst_gap_18pct_uses_18pct",
+      "days": {
+        "count": 250,
+        "price": "100.00",
+        "overrides": [
+          {
+            "index": 120,
+            "open": "82.00"
+          }
+        ]
+      },
+      "expect": {
+        "gap": "0.18"
+      }
+    },
+    {
+      "name": "the_worst_of_several_and_a_gap_up_never_counts",
+      "days": {
+        "count": 300,
+        "price": "100.00",
+        "overrides": [
+          {
+            "index": 10,
+            "open": "88.00"
+          },
+          {
+            "index": 200,
+            "open": "85.00"
+          },
+          {
+            "index": 250,
+            "open": "140.00"
+          }
+        ]
+      },
+      "expect": {
+        "gap": "0.15"
+      }
+    },
+    {
+      "name": "drop_from_its_own_prior_close",
+      "days": {
+        "count": 250,
+        "price": "100.00",
+        "overrides": [
+          {
+            "index": 99,
+            "close": "50.00"
+          },
+          {
+            "index": 100,
+            "open": "40.00"
+          }
+        ]
+      },
+      "expect": {
+        "gap": "0.2"
+      }
+    },
+    {
+      "name": "the_first_bar_has_no_prior_close",
+      "days": {
+        "count": 250,
+        "price": "100.00",
+        "overrides": [
+          {
+            "index": 0,
+            "open": "10.00"
+          }
+        ]
+      },
+      "expect": {
+        "gap": "0.10"
+      }
+    }
+  ],
+  "gap_stress_exit": [
+    {
+      "name": "floor_gap_rounds_half_even_down",
+      "today_stress_exit": "48.90",
+      "entry_limit": "50.05",
+      "gap": "0.10",
+      "expect": "45.04",
+      "note": "50.05 x 0.90 = 45.045: half-even 45.04, half-up would give 45.05"
+    },
+    {
+      "name": "floor_gap_rounds_half_even_up",
+      "today_stress_exit": "48.90",
+      "entry_limit": "50.15",
+      "gap": "0.10",
+      "expect": "45.14",
+      "note": "50.15 x 0.90 = 45.135: half-even 45.14, a floor would give 45.13"
+    },
+    {
+      "name": "gap_18pct",
+      "today_stress_exit": "48.90",
+      "entry_limit": "50.05",
+      "gap": "0.18",
+      "expect": "41.04",
+      "note": "50.05 x 0.82 = 41.041"
+    },
+    {
+      "name": "todays_rule_lower_wins",
+      "today_stress_exit": "44.00",
+      "entry_limit": "50.05",
+      "gap": "0.10",
+      "expect": "44.00"
+    },
+    {
+      "name": "non_terminating_gap",
+      "today_stress_exit": "48.90",
+      "entry_limit": "50.05",
+      "gap_from": {
+        "prior_close": "30.00",
+        "open": "26.00"
+      },
+      "expect": "43.38",
+      "note": "g = 4 / 30 exact Decimal division; 50.05 x (1 - g) = 43.3766..."
+    }
+  ],
+  "stress_cap_qty": [
+    {
+      "name": "rounds_down_to_whole_shares",
+      "stress_limit": "100.00",
+      "expected_entry": "50.03",
+      "stress_exit": "45.04",
+      "lot_size": 1,
+      "expect": 20,
+      "note": "100.00 / 4.99 = 20.04"
+    },
+    {
+      "name": "rounds_down_to_whole_lots",
+      "stress_limit": "115.00",
+      "expected_entry": "50.03",
+      "stress_exit": "45.04",
+      "lot_size": 5,
+      "expect": 20,
+      "note": "115.00 / 4.99 = 23.04 -> 23 -> 20"
+    },
+    {
+      "name": "exact_fit",
+      "stress_limit": "99.80",
+      "expected_entry": "50.03",
+      "stress_exit": "45.04",
+      "lot_size": 1,
+      "expect": 20
+    },
+    {
+      "name": "zero_limit_gives_zero",
+      "stress_limit": "0.00",
+      "expected_entry": "50.03",
+      "stress_exit": "45.04",
+      "lot_size": 1,
+      "expect": 0
+    },
+    {
+      "name": "stress_exit_not_below_entry_refused",
+      "stress_limit": "100.00",
+      "expected_entry": "45.04",
+      "stress_exit": "45.04",
+      "lot_size": 1,
+      "expect": {
+        "error": "invalid_stress"
+      }
+    }
+  ]
+}

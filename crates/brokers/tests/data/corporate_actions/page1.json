@@ -1,0 +1,15 @@
+{
+  "corporate_actions": {
+    "cash_dividends": [
+      {"id": "a1", "symbol": "AAPL", "cusip": "037833100", "rate": 0.26, "special": false, "foreign": false, "process_date": "2026-12-15", "ex_date": "2026-12-10", "record_date": "2026-12-10", "payable_date": "2026-12-14"},
+      {"id": "a2", "symbol": "QQQ", "cusip": "46090E103", "rate": 0.71, "special": false, "foreign": false, "process_date": "2026-12-22", "ex_date": "2026-12-21", "record_date": "2026-12-21", "payable_date": "2026-12-31"}
+    ],
+    "forward_splits": [
+      {"id": "a3", "symbol": "NVDA", "cusip": "67066G104", "new_rate": 10, "old_rate": 1, "process_date": "2026-12-08", "ex_date": "2026-12-08", "record_date": "2026-12-03", "payable_date": "2026-12-07"}
+    ],
+    "spin_offs": [
+      {"id": "a4", "source_symbol": "MMM", "source_cusip": "88579Y101", "source_rate": 1, "new_symbol": "SOLV", "new_cusip": "83444M101", "new_rate": 0.25, "process_date": "2026-12-09", "ex_date": "2026-12-09", "record_date": "2026-12-04", "payable_date": "2026-12-08"}
+    ]
+  },
+  "next_page_token": "p2"
+}

@@ -18,6 +18,8 @@ pub mod calibration; // market calibration C1 (stub by P0)
 pub mod calibration_monitor; // market calibration G (stub by P0)
 pub mod clock; // B1
 pub mod connections; // D
+pub mod corporate_actions; // overnight paper N-C (stub by N-P0)
+pub mod daily_bars; // finding edge SW1
 pub mod decisions; // B2
 pub mod desk_status; // real desk P0 (C2)
 pub mod discovery; // real desk P0 (C1)
@@ -47,11 +49,13 @@ pub mod reconcile; // B1
 pub mod research; // A
 pub mod research_read; // BE-ROOM
 pub mod run_evidence; // Ennead_8 A3
+pub mod run_session; // overnight paper N-D (stub by N-P0)
 pub mod runs_read; // D
 pub mod runs_room; // BE-ROOM
 pub mod scan; // LS2
 pub mod scoring; // BE-MARKET
 pub mod settlement; // G
+pub mod spread; // finding edge P0 (stub), C
 pub mod strategy_approval; // FIX-APPROVE
 pub mod summary; // G
 pub mod team_questions; // team questions

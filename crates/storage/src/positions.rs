@@ -603,7 +603,13 @@ async fn stop_time_in_force(tx: &mut Tx<'_>, run: &RunRef) -> Result<&'static st
     })
 }
 
-/// A new sell order that reduces the position opened by the run's entry.
+/// A new sell order that reduces the position opened by the run's entry. Its intent expiry is
+/// wall clock: 24 hours, except a protective stop of an overnight run (design 6), which must never
+/// read as expired while the position may still be held: `2 * time_stop_session + 8` days (10
+/// sessions when unknown).
+/// shortcut: a calendar-free bound that always covers the last allowed session plus one day (10
+/// sessions span at most 16 calendar days); compute it from `desk.market_session` if the stored
+/// calendar ever reaches the whole hold (ingest stores 7 days ahead today).
 pub(crate) async fn insert_reducing(
     tx: &mut Tx<'_>,
     run: &RunRef,
@@ -626,8 +632,15 @@ pub(crate) async fn insert_reducing(
             limit_usd, time_in_force)
          SELECT tenant_id, account_id, environment, $2, $3, $4, 'sell', $5,
                 mandate_id, run_id, decision_id, intent_id, decision_digest, strategy_digest,
-                instrument_id, $6, $7, 0, clock_timestamp() + interval '24 hours', 'ready', $6, gateway,
-                $8::numeric, $9
+                instrument_id, $6, $7, 0,
+                clock_timestamp() + CASE WHEN $10 AND EXISTS (
+                    SELECT 1 FROM desk.workflow_run w
+                     WHERE w.tenant_id = desk.current_tenant() AND w.run_id = $1 AND w.hold_overnight)
+                  THEN make_interval(days => 2 * COALESCE((
+                    SELECT (e.exit_policy->>'time_stop_session')::int FROM desk.position_episode e
+                     WHERE e.tenant_id = desk.current_tenant() AND e.run_id = $1), 10) + 8)
+                  ELSE interval '24 hours' END,
+                'ready', $6, gateway, $8::numeric, $9
            FROM desk.order_intent
           WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND kind = 'entry' AND filled_qty > 0
           ORDER BY created_at LIMIT 1",
@@ -641,6 +654,7 @@ pub(crate) async fn insert_reducing(
     .bind(stop.map(|s| s.trigger))
     .bind(stop.and_then(|s| s.limit))
     .bind(time_in_force)
+    .bind(stop.is_some())
     .execute(&mut **tx)
     .await?;
     if inserted.rows_affected() != 1 {
@@ -1114,6 +1128,9 @@ enum Rule {
     /// A Market position whose fresh bid is at or below its stop trigger is sold at once
     /// rather than left behind a stop the venue would refuse or trigger at once (R3-4).
     StopBreached,
+    /// Overnight-paper design 8 (ON-1): an overnight position is sold from the last full bar of
+    /// the session before an ex-date; the desk never holds through one.
+    CorporateAction,
 }
 
 impl Rule {
@@ -1134,6 +1151,7 @@ impl Rule {
             Rule::TimeStop => "time_stop",
             Rule::SessionClose => "session_close",
             Rule::StopBreached => "stop_breached",
+            Rule::CorporateAction => "corporate_action",
         }
     }
 }
@@ -1153,9 +1171,74 @@ pub(crate) fn minute_of(now: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp(secs - secs.rem_euclid(60), 0).unwrap_or(now)
 }
 
+/// Overnight-paper design 5 / 9: the sessions held by an overnight position, `None` for every
+/// other run. Overnight needs all of: a session time stop pinned on the episode, a paper Market
+/// run flagged `hold_overnight`. Its sessions are the recorded `run_session` rows; none recorded
+/// yet is the entry session (0 held: row 0 is written by the first roll, at the next open). A
+/// failed read or a missing condition is `None`, so the intraday rules (flatten before the
+/// close) apply: fail closed.
+async fn overnight_held(
+    tx: &mut Tx<'_>,
+    r: &RunRef,
+    policy: &ExitPolicy,
+) -> Result<Option<u32>, StorageError> {
+    if policy.time_stop_session.is_none() || !r.is_market() || r.env != Environment::Paper {
+        return Ok(None);
+    }
+    let flagged: Option<bool> = sqlx::query_scalar(
+        "SELECT hold_overnight FROM desk.workflow_run
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(r.run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if flagged != Some(true) {
+        return Ok(None);
+    }
+    Ok(crate::run_session::sessions_held(tx, r.run)
+        .await
+        .ok()
+        .map(|held| held.unwrap_or(0)))
+}
+
+/// ON-1: a corporate action of the run's symbol has its ex-date on the session after the run's
+/// current one. Unknown (no next session in the stored calendar, or a failed read) counts as one:
+/// the position is sold rather than carried blind.
+async fn ex_date_next(tx: &mut Tx<'_>, r: &RunRef) -> Result<bool, StorageError> {
+    let Some((symbol, connection)) = &r.market else {
+        return Ok(true);
+    };
+    let connection = domain::ids::ConnectionId::from_uuid(*connection);
+    // The regular open is 13:30 or 14:30 UTC, so its UTC date is its New York date.
+    let today = r.session_start.date_naive();
+    let next = crate::market_data::sessions_between(
+        tx,
+        connection,
+        today + chrono::Days::new(1),
+        today + chrono::Days::new(10),
+    )
+    .await?
+    .into_iter()
+    .next();
+    let Some(next) = next else {
+        return Ok(true);
+    };
+    Ok(
+        crate::corporate_actions::ex_date_on(tx, connection, symbol, next.date)
+            .await
+            .map_or(true, |actions| !actions.is_empty()),
+    )
+}
+
 /// The exit a Market position needs at wall `now`, `closed_bar` being the last closed session
 /// minute: the flatten before the close, then a breached stop, then the pinned rules on the latest
 /// stored bar close; the time stop is due on the wall clock even without bar data.
+///
+/// An overnight position (`overnight` = sessions held, design 5) sends orders inside the regular
+/// session only: its session time stop, then the corporate-action sale from the last full bar,
+/// then a breached stop. No flatten before the close, and no minute-bar rule: the daily engine
+/// simulates only the native stop and the session time stop (design 17), so `time_stop_bar` (the
+/// entry session's close) and the scale-out / trailing levels are never read.
 #[allow(clippy::too_many_arguments)]
 async fn market_exit(
     tx: &mut Tx<'_>,
@@ -1166,6 +1249,7 @@ async fn market_exit(
     closed_bar: u32,
     now: DateTime<Utc>,
     open: i64,
+    overnight: Option<u32>,
 ) -> Result<Option<(Rule, i64, Decimal, Option<Decimal>)>, StorageError> {
     if open <= 0 {
         return Ok(None);
@@ -1174,13 +1258,23 @@ async fn market_exit(
         .unwrap_or(u32::MAX)
         .min(r.last_bar);
     let close = market_close(tx, r, closed_bar).await?;
-    if wall_bar >= market_flatten_bar(r.last_bar) {
-        return Ok(Some((
-            Rule::SessionClose,
-            open,
-            close.unwrap_or(Decimal::ZERO),
-            close,
-        )));
+    let flatten_due = wall_bar >= market_flatten_bar(r.last_bar);
+    let at = close.unwrap_or(Decimal::ZERO);
+    if let Some(held) = overnight {
+        if now < r.session_start || now >= bar_time(r.session_start, r.last_bar + 1) {
+            return Ok(None);
+        }
+        if flatten_due && execution::overnight::flattens_at_close(policy) {
+            return Ok(Some((Rule::SessionClose, open, at, close)));
+        }
+        if execution::overnight::time_stop_due(policy, held) {
+            return Ok(Some((Rule::TimeStop, open, at, close)));
+        }
+        if flatten_due && ex_date_next(tx, r).await? {
+            return Ok(Some((Rule::CorporateAction, open, at, close)));
+        }
+    } else if flatten_due {
+        return Ok(Some((Rule::SessionClose, open, at, close)));
     }
     let trigger = policy.protective_stop.trigger;
     // Ennead_8: an entry filled at or below the person's amended stop is sold at once, never
@@ -1199,6 +1293,9 @@ async fn market_exit(
                 }
             }
         }
+    }
+    if overnight.is_some() {
+        return Ok(None);
     }
     Ok(match close {
         Some(close) => exit_rule(policy, state, scale_out_again, closed_bar, close, open)
@@ -1386,16 +1483,40 @@ fn after_close_ref(run: RunId) -> String {
 /// One still held at or after the regular close opens a critical break, so that new exposure is
 /// blocked and an operator is paged; the exit keeps being retried every minute. The break
 /// resolves itself once nothing is held.
+///
+/// Overnight-paper design 9: an overnight position is carried on purpose, so its break opens
+/// only while no working stop at the venue covers every held share, and resolves once one does.
 async fn held_after_close(
     tx: &mut Tx<'_>,
     tenant: TenantId,
     r: &RunRef,
     episode: &Episode,
     now: DateTime<Utc>,
+    overnight: bool,
 ) -> Result<(), StorageError> {
     let close = bar_time(r.session_start, r.last_bar + 1);
     let reference = after_close_ref(r.run);
-    if episode.held > 0 && now >= close {
+    let covered = overnight && {
+        let working: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(leaves_qty), 0)::bigint FROM desk.order_intent
+              WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND kind = 'protective'
+                AND state IN ('acknowledged','partially_filled')",
+        )
+        .bind(r.run.as_uuid())
+        .fetch_one(&mut **tx)
+        .await?;
+        working >= episode.held
+    };
+    if covered {
+        resolve_break(
+            tx,
+            r.account,
+            "position_mismatch",
+            &reference,
+            "A working stop covers the overnight position.",
+        )
+        .await?;
+    } else if episode.held > 0 && now >= close {
         open_break(
             tx,
             tenant,
@@ -1654,8 +1775,11 @@ async fn supervise_tx(
     let Some(episode) = load_episode(tx, run).await? else {
         return Ok(expired);
     };
+    let policy: ExitPolicy = serde_json::from_value(episode.exit_policy.clone())
+        .map_err(|e| StorageError::Conflict(format!("pinned exit policy: {e}")))?;
+    let overnight = overnight_held(tx, &r, &policy).await?;
     if let Some(now) = market_now {
-        held_after_close(tx, tenant, &r, &episode, now).await?;
+        held_after_close(tx, tenant, &r, &episode, now, overnight.is_some()).await?;
     }
     // On a real venue fills carry the venue's wall time: coverage is aged against the wall clock
     // the caller passes in (a Market run's clock already is). m7: it is required there; storage
@@ -1687,8 +1811,6 @@ async fn supervise_tx(
     {
         return Ok(0);
     }
-    let policy: ExitPolicy = serde_json::from_value(episode.exit_policy.clone())
-        .map_err(|e| StorageError::Conflict(format!("pinned exit policy: {e}")))?;
     let trigger = policy.protective_stop.trigger;
     // Reducing orders first follow the position down: no sell may exceed what is held.
     let mut commands = expired + clamp_exits(tx, episode.held, &mut live).await?;
@@ -1717,7 +1839,7 @@ async fn supervise_tx(
     if let (Some(bar), Some(now)) = (close_of.filter(|_| !episode.closed), market_now) {
         let open = episode.held - pending;
         let policy = ratchet_chandelier(tx, tenant, &r, episode.id, policy.clone(), bar).await?;
-        exit = market_exit(tx, &r, &policy, state, again, bar, now, open)
+        exit = market_exit(tx, &r, &policy, state, again, bar, now, open, overnight)
             .await?
             .map(|(rule, qty, at, close)| (bar, rule, qty, at, close));
     } else if let Some(bar) = close_of.filter(|_| !episode.closed) {
@@ -1826,7 +1948,9 @@ async fn supervise_tx(
             Rule::ScaleOut => Some("exit.scale_out"),
             Rule::FinalTarget => Some("exit.final_target"),
             Rule::Trailing => Some("exit.trailing"),
-            Rule::TimeStop | Rule::SessionClose | Rule::StopBreached => None,
+            Rule::TimeStop | Rule::SessionClose | Rule::StopBreached | Rule::CorporateAction => {
+                None
+            }
         };
         let display = template
             .map(|name| {

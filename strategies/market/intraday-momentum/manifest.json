@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "strategy_uuid": "00000000-0000-4000-8000-0000000000eb",
+  "strategy_version_id": "intraday-momentum@1",
+  "name": "Intraday momentum",
+  "semver": "1.0.0",
+  "version": 1,
+  "implementation": "intraday_momentum",
+  "source_commit": "local",
+  "build_toolchain": "rustc-stable",
+  "feature_dependencies": [
+    "spread_bp",
+    "dollar_volume",
+    "open_return_bp"
+  ],
+  "instrument_class": "us_equity_long_only_cash",
+  "horizon": "Intraday",
+  "parameters": {
+    "min_open_return_bp": {
+      "value": "0",
+      "min": "-100",
+      "max": "200",
+      "unit": "bp"
+    }
+  },
+  "warmup_bars": 5,
+  "session_rules": {
+    "regular_session_only": true
+  },
+  "cost_assumptions": {
+    "fee_per_execution": "0.10",
+    "adverse_execution_per_share": "0.07"
+  },
+  "sizing": {
+    "method": "min_of_caps",
+    "lot_size": 1,
+    "sizing_ceiling_qty": 500
+  },
+  "exit_policy": {
+    "protective_stop": {
+      "trigger": "49.78",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_close_gte": "100.06",
+      "quantity": 40
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_close_lte": "49.90"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_bar": 385
+  },
+  "requires_native_protection": true,
+  "training_window": "none",
+  "validation_window": "none",
+  "calibration_artifact": "none",
+  "monitoring_rules": [
+    "stale_evidence",
+    "failed_stress_test"
+  ],
+  "capacity": {
+    "max_participation_pct": "5",
+    "max_qty": 500
+  },
+  "status": "draft",
+  "reviewer": "unreviewed",
+  "run_sources": [
+    "market"
+  ],
+  "relative_exit": {
+    "protective_stop": {
+      "offset_bp": "-50.00",
+      "order_type": "stop",
+      "native_required": true
+    },
+    "scale_out": {
+      "trigger_offset_bp": "10000.00",
+      "fraction_of_filled": "1"
+    },
+    "trailing_exit": {
+      "after_scale_out": true,
+      "trigger_offset_bp": "-25.00"
+    },
+    "review_after_entry_bars": 2,
+    "time_stop_after_entry_minutes": 25
+  },
+  "notes": "Unvalidated research version for Market runs only: not backtested, not paper tested, no calibration artifact, so it abstains with NO_MODEL_SUPPORT until a person approves the version and its calibration. Intended for index ETFs (any symbol may be calibrated). Entry, long only, at most once a day: on the bar that closes at 15:30 New York (session bar 359), enter if the return from the prior session's close to 10:00 (open_return_bp) is above min_open_return_bp (0: the sign of the first half hour, as published) and the close at 15:30 is not below the close at 12:00 (the last bar at or before bar 149). Evidence: Gao, Han, Li and Zhou (2018), the first half hour's return predicts the last half hour's on index ETFs; the effect is a few bp a day and has weakened since publication, so with measured costs it may well fail calibration. Exits relative to the average entry: native stop -50.00 bp; time stop 25 minutes after entry (fill at 15:31, out at 15:56, before the last full bar); no scale-out (the scale-out sits at +10000.00 bp, a doubling, and the trailing exit waits for it, so neither acts); flat before the session close. exit_policy holds reference geometry at an average entry of 50.03 only (stop 49.78 = -50 bp, trailing 49.90 = -25 bp, scale-out 100.06, time stop bar 385 for an entry fill at bar 360); a Market run resolves relative_exit from its own fills. Never run against real Alpaca; the Alpaca history it would be calibrated on was never exercised against the real service.",
+  "content_digest": "sha256:ad0ae9d9b45ef82cf687b1526cc9a9e6fb3f5b9edf8224348b305f19f0f07857",
+  "signature": "unsigned-local"
+}

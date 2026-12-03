@@ -718,6 +718,63 @@
       }
     },
     {
+      "name": "measured_spread_facts",
+      "_doc": "Finding-edge 3.3: spread_bp is 2 x the median sample of the last 5 sessions (MEA 1.20, from cost-model.json discovery_spread nine_samples_from_three_sessions); fewer than 9 samples from 3 sessions is unknown, so NO_DATA even when a snapshot quote was good; a measured spread over max_spread_bp is SPREAD_WIDE.",
+      "policy": {},
+      "facts": [
+        {
+          "symbol": "MEA",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "9000000.00",
+          "spread_bp": "1.20",
+          "has_history": true
+        },
+        {
+          "symbol": "UNM",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "8000000.00",
+          "has_history": true
+        },
+        {
+          "symbol": "WID",
+          "origins": [
+            "base"
+          ],
+          "tradable": true,
+          "listed": true,
+          "last_price": "100.00",
+          "prev_dollar_volume": "7000000.00",
+          "spread_bp": "10.02",
+          "has_history": true
+        }
+      ],
+      "expect": {
+        "watch": [
+          "MEA"
+        ],
+        "skipped": [
+          {
+            "symbol": "UNM",
+            "reason": "NO_DATA"
+          },
+          {
+            "symbol": "WID",
+            "reason": "SPREAD_WIDE"
+          }
+        ]
+      }
+    },
+    {
       "name": "empty",
       "policy": {},
       "facts": [],

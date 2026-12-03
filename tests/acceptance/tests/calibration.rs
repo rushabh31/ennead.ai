@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 
 const VERSION: &str = "range-breakout@3";
 const SESSION_MINUTES: i64 = 60;
-/// 60 trading sessions in the evaluation window plus 30 in the selection window.
-const SESSIONS: i64 = 90;
+/// 120 trading sessions in the evaluation window plus 60 in the selection window (calib@2).
+const SESSIONS: i64 = 180;
 
 fn repo(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -611,8 +611,8 @@ async fn paper_edge_history_to_booked_fills(owner: PgPool) {
     assert!(pair.support_reasons.is_empty(), "{pair:?}");
     assert!(pair.created);
     assert_eq!(
-        pair.trades, 60,
-        "one trade in each of the 60 evaluation sessions"
+        pair.trades, 120,
+        "one trade in each of the 120 evaluation sessions"
     );
     let (lower, es95) = (pair.lower_bound.unwrap(), pair.es95.unwrap());
     assert!(lower > Decimal::ZERO && es95 > Decimal::ZERO, "{pair:?}");
@@ -709,7 +709,7 @@ async fn paper_edge_history_to_booked_fills(owner: PgPool) {
         pinned["scoring_source"]
             .as_str()
             .unwrap()
-            .starts_with(&format!("calibration {label} · 60 trades")),
+            .starts_with(&format!("calibration {label} · 120 trades")),
         "{pinned}"
     );
     assert_eq!(
@@ -1835,7 +1835,7 @@ async fn live_with_every_condition_met_routes_to_the_alpaca_live_stub(owner: PgP
     let (_, digest, label) = stored_calibration(&d.w).await;
     assert!(
         out.scoring_source
-            .starts_with(&format!("calibration {label} · 60 trades")),
+            .starts_with(&format!("calibration {label} · 120 trades")),
         "{out:?}"
     );
     // The run pins the approved calibration and records its live use.

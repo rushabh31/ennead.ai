@@ -36,7 +36,7 @@ use storage::calibration as cal;
 
 const VERSION: &str = "range-breakout@3";
 const SESSION_MINUTES: i64 = 60;
-const SESSIONS: i64 = 90;
+const SESSIONS: i64 = 180;
 
 /// Fills at the live stub (the ten constructed paper trades carry executions of their own).
 const LIVE_EXECUTIONS: &str = "SELECT count(*) FROM desk.execution WHERE environment = 'live'";

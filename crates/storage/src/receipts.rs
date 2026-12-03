@@ -63,23 +63,40 @@ pub async fn export(tx: &mut Tx<'_>, run: RunId) -> Result<Option<(String, Value
     let Some(receipt) = latest(tx, run).await? else {
         return Ok(None);
     };
-    let (display_id, environment, status, pins, bar): (String, String, String, Value, Option<i32>) =
-        sqlx::query_as(
-            "SELECT r.display_id, r.environment::text, r.status, r.profile_pins, c.bar
+    type Head = (String, String, String, Value, Option<i32>, bool);
+    let (display_id, environment, status, pins, bar, overnight): Head = sqlx::query_as(
+        "SELECT r.display_id, r.environment::text, r.status, r.profile_pins, c.bar,
+                    r.hold_overnight
                FROM desk.workflow_run r
                LEFT JOIN desk.run_clock c USING (tenant_id, run_id)
               WHERE r.tenant_id = desk.current_tenant() AND r.run_id = $1",
-        )
-        .bind(run.as_uuid())
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(StorageError::NotFound("run"))?;
-    let tape: Vec<(i32, i16, String, Option<String>, i32, Decimal)> = sqlx::query_as(
-        "SELECT display_bar, display_role, display_title, display_detail, display_qty, display_price
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(StorageError::NotFound("run"))?;
+    // Overnight (design 9, 11): the clock rolls back to bar 0 each session, so the bar neither
+    // bounds nor orders the tape on its own: rows sort by their New York date and minute (from
+    // `occurred_at`, the wall clock of a Market run) and print both. Both are absent for every intraday run, whose export is unchanged.
+    type TapeRow = (
+        i32,
+        i16,
+        String,
+        Option<String>,
+        i32,
+        Decimal,
+        Option<String>,
+    );
+    let tape: Vec<TapeRow> =
+        sqlx::query_as(
+        "SELECT display_bar, display_role, display_title, display_detail, display_qty, display_price,
+                CASE WHEN $3 THEN to_char(occurred_at AT TIME ZONE 'America/New_York',
+                                          'YYYY-MM-DD HH24:MI')
+                END AS minute_ny
            FROM desk.trace_event
           WHERE tenant_id = desk.current_tenant() AND run_id = $1 AND tape
-            AND ($2::int IS NULL OR display_bar <= $2)
-          ORDER BY display_bar,
+            AND ($2::int IS NULL OR $3 OR display_bar <= $2)
+          ORDER BY minute_ny NULLS FIRST, display_bar,
                    CASE WHEN producer IN ('research.outcome_reviewer', 'research.position_monitor') THEN 2
                         WHEN producer LIKE 'research.%' THEN 0
                         ELSE 1 END,
@@ -87,13 +104,15 @@ pub async fn export(tx: &mut Tx<'_>, run: RunId) -> Result<Option<(String, Value
     )
     .bind(run.as_uuid())
     .bind(bar)
+    .bind(overnight)
     .fetch_all(&mut **tx)
     .await?;
     let traces: Vec<Value> = tape
         .into_iter()
-        .map(|(bar, role, title, detail, qty, price)| {
+        .map(|(bar, role, title, detail, qty, price, minute_ny)| {
             json!({
-                "minute_et": bar_label_et(bar.unsigned_abs()), "actor": actor(role),
+                "minute_et": minute_ny.unwrap_or_else(|| bar_label_et(bar.unsigned_abs())),
+                "actor": actor(role),
                 "event": title, "summary": detail.unwrap_or_default(), "shares": qty,
                 "price": (!price.is_zero()).then(|| fmt2(price)),
             })

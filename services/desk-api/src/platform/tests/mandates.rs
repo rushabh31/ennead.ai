@@ -320,3 +320,35 @@ async fn scopes_are_enforced(pool: PgPool) {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
     }
 }
+
+/// Finding edge 7 (X-1), lock point 3: the API refuses exploration on a live mandate with 403
+/// (gate EXPLORATION_NOT_PAPER) whatever the confirmation; a paper mandate needs the exact typed
+/// confirmation to turn it on, none to turn it off.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn exploration_is_paper_only_and_typed(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    let live_path = format!("/v1/accounts/{}/mandates", app.seeded.ids.live_account);
+    let (status, live) = app.post(&live_path, input("Live idea"), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{live}");
+    let path = |m: &str| format!("/v1/mandates/{m}/exploration");
+    let on = json!({"enabled": true, "confirmation": "EXPLORE PAPER"});
+    let (status, err) = app
+        .post(&path(live["mandate_id"].as_str().unwrap()), on.clone(), &[])
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["code"], "FORBIDDEN");
+    let paper = app.seeded.ids.mandate.to_string();
+    let (status, err) = app.post(&path(&paper), json!({"enabled": true}), &[]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let (status, body) = app.post(&path(&paper), on, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["exploration"],
+        json!({"enabled": true, "entries_used": 0, "entries_limit": 20, "notional_cap": "200.00"})
+    );
+    let (status, body) = app
+        .post(&path(&paper), json!({"enabled": false}), &[])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["exploration"]["enabled"], false);
+}

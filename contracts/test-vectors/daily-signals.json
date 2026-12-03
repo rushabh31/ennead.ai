@@ -1,0 +1,496 @@
+{
+ "_doc": "Golden values for finding-edge design 5.3 (slice SW1, decision D-S part 1): strategy::signals::{daily_reversal,relative_strength}::signal, relative_strength::peer_rank and the daily engine calibration::daily::backtest (method calib-d@1). Hand-derived; asserted by crates/strategy/tests/daily_signals.rs and crates/calibration/tests/daily.rs. Do not re-derive in a test. Bars: one per calendar day from Monday 2026-01-05 (bar i starts 2026-01-05T14:30:00Z + i days), open = high = low = close unless overridden, volume 1000000. `params` override the manifest's parameter values; `remove` deletes parameters (absent is unsupported_implementation:<implementation>, never a default). `expected` is {side, reasons} or {abstain: MarketSignalAbstain::code()}. daily_reversal: parameters trend_sessions, rsi_period, max_rsi; rules in order: not_daily_bars, insufficient_history (no SMA or RSI), below_trend (close <= SMA(trend_sessions)), rsi_not_oversold (Wilder RSI(rsi_period) >= max_rsi); enter reason daily_reversal. Derivations: after 100..120, RSI(2) gains/losses are (1, 0); -3 gives (0.5, 1.5) = 25; -3 gives (0.25, 2.25) = 10; -3 gives (0.125, 2.625) = 4.55; -4 instead gives (0.125, 3.125). SMA(24) of 100..120,117,114,111 = 2652/24 = 110.5; of ...,110 = 2651/24 = 110.46; SMA(23) of 100..120,117,114 = 2541/23 = 110.48. relative_strength: parameters lookback_sessions, top_n; feature peer_rank (absent: feature_unavailable:peer_rank); rules in order: not_daily_bars, not_rebalance_day (the last bar's ISO week equals the previous bar's), rank_below_top (rank > top_n); enter reason relative_strength. peer_rank: rank by close[date] / close[date - lookback] among all 11 PEER_GROUP members (1 = best, ties share the better rank); null when the symbol is not in the group or any member lacks the bars. peer_rank cases: member k (PEER_GROUP order, 0..10) closes [100, 100, 100 + k] unless `closes` overrides; `drop` removes members. engine: manifest daily-reversal@1 with trend_sessions 24 and warmup_bars 24, zero costs (no spread, slippage, stop slippage or fee), reserved 2000.00, sizing 500 shares; bars 0..23 are 100..120,117,114,111 (signal at the close of bar 23), bars 24..n-1 are 112 flat (RSI(2) 30 afterwards, so no second signal); `set` overrides [i, open, low, close] (high = max(open, close)). Entry at the next open; time stop at the open of entry day + max_hold_sessions (5); stop = entry - 300 bp = 108.64 at 112, checked on the low, a gap fills at the open; a position open on the last bar closes at its close (data_end). Trade `session` is the Monday of the entry day's ISO week. gross_usd = 500 x (exit - entry).",
+ "daily_reversal": [
+  {
+   "name": "pullback_above_trend_enters",
+   "params": {
+    "trend_sessions": "24"
+   },
+   "closes": [
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120,
+    117,
+    114,
+    111
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": [
+     "daily_reversal"
+    ]
+   }
+  },
+  {
+   "name": "rsi_equal_to_max_holds",
+   "params": {
+    "trend_sessions": "23"
+   },
+   "closes": [
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120,
+    117,
+    114
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": [
+     "rsi_not_oversold"
+    ]
+   }
+  },
+  {
+   "name": "rsi_just_below_max_enters",
+   "params": {
+    "trend_sessions": "23",
+    "max_rsi": "10.01"
+   },
+   "closes": [
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120,
+    117,
+    114
+   ],
+   "expected": {
+    "side": "enter_long",
+    "reasons": [
+     "daily_reversal"
+    ]
+   }
+  },
+  {
+   "name": "close_below_trend_holds",
+   "params": {
+    "trend_sessions": "24"
+   },
+   "closes": [
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120,
+    117,
+    114,
+    110
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": [
+     "below_trend"
+    ]
+   }
+  },
+  {
+   "name": "too_short_for_the_average",
+   "params": {
+    "trend_sessions": "24"
+   },
+   "closes": [
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120,
+    117,
+    114
+   ],
+   "expected": {
+    "side": "hold",
+    "reasons": [
+     "insufficient_history"
+    ]
+   }
+  },
+  {
+   "name": "missing_parameter_is_unsupported",
+   "remove": [
+    "max_rsi"
+   ],
+   "closes": [
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100,
+    100
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:daily_reversal"
+   }
+  }
+ ],
+ "relative_strength": [
+  {
+   "name": "first_session_of_week_top_3_enters",
+   "bars": 8,
+   "peer_rank": 3,
+   "expected": {
+    "side": "enter_long",
+    "reasons": [
+     "relative_strength"
+    ]
+   }
+  },
+  {
+   "name": "rank_4_holds",
+   "bars": 8,
+   "peer_rank": 4,
+   "expected": {
+    "side": "hold",
+    "reasons": [
+     "rank_below_top"
+    ]
+   }
+  },
+  {
+   "name": "tuesday_is_not_a_rebalance_day",
+   "bars": 9,
+   "peer_rank": 1,
+   "expected": {
+    "side": "hold",
+    "reasons": [
+     "not_rebalance_day"
+    ]
+   }
+  },
+  {
+   "name": "no_rank_abstains",
+   "bars": 8,
+   "peer_rank": null,
+   "expected": {
+    "abstain": "feature_unavailable:peer_rank"
+   }
+  },
+  {
+   "name": "missing_top_n_is_unsupported",
+   "bars": 8,
+   "peer_rank": 1,
+   "remove": [
+    "top_n"
+   ],
+   "expected": {
+    "abstain": "unsupported_implementation:relative_strength"
+   }
+  }
+ ],
+ "peer_rank": [
+  {
+   "name": "steepest_ranks_first",
+   "symbol": "XLY",
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": 1
+  },
+  {
+   "name": "middle_member",
+   "symbol": "XLK",
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": 6
+  },
+  {
+   "name": "flattest_ranks_last",
+   "symbol": "XLB",
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": 11
+  },
+  {
+   "name": "outside_the_group",
+   "symbol": "SPY",
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": null
+  },
+  {
+   "name": "lookback_longer_than_history",
+   "symbol": "XLK",
+   "date": "2026-01-07",
+   "lookback": 3,
+   "expected": null
+  },
+  {
+   "name": "ties_share_the_better_rank",
+   "symbol": "XLV",
+   "closes": {
+    "XLV": [
+     100,
+     100,
+     110
+    ]
+   },
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": 1
+  },
+  {
+   "name": "tie_partner_also_first",
+   "symbol": "XLY",
+   "closes": {
+    "XLV": [
+     100,
+     100,
+     110
+    ]
+   },
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": 1
+  },
+  {
+   "name": "a_missing_member_ranks_nothing",
+   "symbol": "XLK",
+   "drop": [
+    "XLB"
+   ],
+   "date": "2026-01-07",
+   "lookback": 2,
+   "expected": null
+  }
+ ],
+ "engine": [
+  {
+   "name": "time_stop_at_the_open_after_the_fifth_close",
+   "days": 40,
+   "set": [
+    [
+     29,
+     115,
+     112,
+     112
+    ]
+   ],
+   "expected": {
+    "signals": 1,
+    "unfilled": 0,
+    "unresolved": 0,
+    "trades": [
+     {
+      "signal_bar": 23,
+      "entry_bar": 24,
+      "exit_bar": 29,
+      "rule": "time_stop",
+      "entry_price": "112",
+      "exit_price": "115",
+      "session": "2026-01-26",
+      "gross_usd": "1500"
+     }
+    ]
+   }
+  },
+  {
+   "name": "gap_through_the_stop_fills_at_the_open",
+   "days": 40,
+   "set": [
+    [
+     25,
+     100,
+     99,
+     105
+    ]
+   ],
+   "expected": {
+    "signals": 1,
+    "unfilled": 0,
+    "unresolved": 0,
+    "trades": [
+     {
+      "signal_bar": 23,
+      "entry_bar": 24,
+      "exit_bar": 25,
+      "rule": "stop",
+      "entry_price": "112",
+      "exit_price": "100",
+      "session": "2026-01-26",
+      "gross_usd": "-6000"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a_touch_fills_at_the_stop",
+   "days": 40,
+   "set": [
+    [
+     26,
+     112,
+     108,
+     112
+    ]
+   ],
+   "expected": {
+    "signals": 1,
+    "unfilled": 0,
+    "unresolved": 0,
+    "trades": [
+     {
+      "signal_bar": 23,
+      "entry_bar": 24,
+      "exit_bar": 26,
+      "rule": "stop",
+      "entry_price": "112",
+      "exit_price": "108.64",
+      "session": "2026-01-26",
+      "gross_usd": "-1680"
+     }
+    ]
+   }
+  },
+  {
+   "name": "data_end_closes_at_the_last_close",
+   "days": 27,
+   "expected": {
+    "signals": 1,
+    "unfilled": 0,
+    "unresolved": 0,
+    "trades": [
+     {
+      "signal_bar": 23,
+      "entry_bar": 24,
+      "exit_bar": 26,
+      "rule": "data_end",
+      "entry_price": "112",
+      "exit_price": "112",
+      "session": "2026-01-26",
+      "gross_usd": "0"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a_last_day_signal_is_unfilled",
+   "days": 24,
+   "expected": {
+    "signals": 1,
+    "unfilled": 1,
+    "unresolved": 0,
+    "trades": []
+   }
+  },
+  {
+   "name": "no_hold_in_sessions_is_unresolved",
+   "days": 40,
+   "remove": [
+    "max_hold_sessions"
+   ],
+   "expected": {
+    "signals": 1,
+    "unfilled": 0,
+    "unresolved": 1,
+    "trades": []
+   }
+  }
+ ]
+}

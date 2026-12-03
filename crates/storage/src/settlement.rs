@@ -598,6 +598,150 @@ fn with_calibration(mut body: Value, fact: &Option<Value>) -> Value {
     body
 }
 
+/// Finding edge 7 (X-1): an exploration run's receipt says so (`lane`); every other receipt, and
+/// its digest, is unchanged.
+fn with_lane(mut body: Value, exploring: bool) -> Value {
+    if let (true, Some(o)) = (exploring, body.as_object_mut()) {
+        o.insert("lane".into(), json!(crate::admission::exploration::LANE));
+    }
+    body
+}
+
+/// Overnight-paper design 11 (`receipt.v1.json#/properties/overnight`): the receipt of a run that
+/// holds overnight (paper only) and has an entry fill. `None` for every other run, so intraday
+/// receipts and their digests are unchanged. Every value is a recorded fact read in SQL:
+/// - `entry_date` / `exit_date`: New York dates of the first buy fill and, once `closed`, the last
+///   sell fill.
+/// - `sessions_held`: `desk.run_session` rows - 1 (0 while none is recorded).
+/// - `exit_rule`: a fill of the resting stop is `stop`; otherwise the rule of the `exit.triggered`
+///   event that named the filling intent, kept only when the contract names it (`time_stop`,
+///   `stop_breached` -> `stop`, `corporate_action`, `signal`). A person's flatten, a scale-out or
+///   a trailing exit has no contract value, so the field is omitted, never invented.
+/// - `entry_vs_open_bp`: (average entry - official open) / open x 10000, 2 dp half-even, from the
+///   stored daily bar of the entry date (`calibration_bar_daily`, adjusted prices; sip preferred).
+///   Omitted when no bar is stored, never zero.
+///
+/// Alpaca paper overnight holds, gtc stops and corporate actions were never exercised against the
+/// real service.
+pub async fn overnight_fact(
+    tx: &mut Tx<'_>,
+    run: RunId,
+    closed: bool,
+) -> Result<Option<Value>, StorageError> {
+    let head: Option<(bool, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT hold_overnight, market_connection_id, market_symbol FROM desk.workflow_run
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((true, connection, symbol)) = head else {
+        return Ok(None);
+    };
+    let fills = "FROM desk.execution e
+           JOIN desk.order_intent i USING (tenant_id, account_id, environment, intent_id)
+          WHERE e.tenant_id = desk.current_tenant() AND i.run_id = $1 AND e.status <> 'busted'";
+    let entry: Option<(Option<String>, Option<Decimal>)> = sqlx::query_as(&format!(
+        "SELECT (array_agg(to_char(e.venue_time AT TIME ZONE 'America/New_York', 'YYYY-MM-DD')
+                           ORDER BY e.venue_time, e.received_at, e.broker_execution_id))[1],
+                SUM(e.quantity * e.price_usd) / NULLIF(SUM(e.quantity), 0)
+         {fills} AND e.side = 'buy'"
+    ))
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((Some(entry_date), average)) = entry else {
+        return Ok(None);
+    };
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM desk.run_session
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    let mut fact = json!({ "entry_date": entry_date, "sessions_held": (rows - 1).max(0) });
+    if closed {
+        let last: Option<(String, String, Uuid)> = sqlx::query_as(&format!(
+            "SELECT to_char(e.venue_time AT TIME ZONE 'America/New_York', 'YYYY-MM-DD'),
+                    i.kind, i.intent_id
+             {fills} AND e.side = 'sell'
+             ORDER BY e.venue_time DESC, e.received_at DESC, e.broker_execution_id DESC LIMIT 1"
+        ))
+        .bind(run.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((exit_date, kind, intent)) = last {
+            fact["exit_date"] = json!(exit_date);
+            let rule: Option<String> = if kind == "protective" {
+                Some("stop".into())
+            } else {
+                sqlx::query_scalar(
+                    "SELECT payload->>'rule' FROM desk.trace_event
+                      WHERE tenant_id = desk.current_tenant() AND run_id = $1
+                        AND event_type = $2 AND payload->>'intent_id' = $3
+                      ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(run.as_uuid())
+                .bind(EventType::ExitTriggered.as_str())
+                .bind(intent.to_string())
+                .fetch_optional(&mut **tx)
+                .await?
+                .flatten()
+            };
+            let rule = match rule.as_deref() {
+                Some("stop" | "stop_breached") => Some("stop"),
+                Some("time_stop") => Some("time_stop"),
+                Some("corporate_action") => Some("corporate_action"),
+                Some("signal") => Some("signal"),
+                _ => None,
+            };
+            if let Some(rule) = rule {
+                fact["exit_rule"] = json!(rule);
+            }
+        }
+    }
+    if let (Some(connection), Some(symbol), Some(average)) = (connection, symbol, average) {
+        let open: Option<Decimal> = sqlx::query_scalar(
+            "SELECT open FROM desk.calibration_bar_daily
+              WHERE tenant_id = desk.current_tenant() AND connection_id = $1 AND symbol = $2
+                AND session_date = $3::date
+              ORDER BY feed DESC LIMIT 1",
+        )
+        .bind(connection)
+        .bind(symbol)
+        .bind(&entry_date)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(open) = open.filter(|o| o.is_sign_positive() && !o.is_zero()) {
+            fact["entry_vs_open_bp"] = json!(fmt2((average - open) / open * Decimal::from(10_000)));
+        }
+    }
+    Ok(Some(fact))
+}
+
+/// Adds the optional `overnight` fact; omitted when there is none. A bp figure already published
+/// is kept, and once a receipt is final its presence is frozen too: the daily bar is adjusted data
+/// that may arrive or be restated later, which must not read as a correction of a final receipt.
+fn with_overnight(mut body: Value, fact: &Option<Value>, previous: Option<&Value>) -> Value {
+    if let (Some(f), Some(o)) = (fact, body.as_object_mut()) {
+        let mut f = f.clone();
+        let published = previous.and_then(|p| p["overnight"].get("entry_vs_open_bp"));
+        let final_ = previous.is_some_and(|p| p["status"] == "final");
+        match (published, f.as_object_mut()) {
+            (Some(bp), Some(m)) => {
+                m.insert("entry_vs_open_bp".into(), bp.clone());
+            }
+            (None, Some(m)) if final_ => {
+                m.remove("entry_vs_open_bp");
+            }
+            _ => {}
+        }
+        o.insert("overnight".into(), f);
+    }
+    body
+}
+
 /// Evidence a Market run saw at its start: the vendor-news refs of its `run.created` snapshot.
 async fn market_evidence(tx: &mut Tx<'_>, run: RunId) -> Result<Vec<String>, StorageError> {
     let refs: Option<Value> = sqlx::query_scalar(
@@ -1016,9 +1160,18 @@ pub async fn settle_receipt(
         reconciled_at: (status == "final").then_some(at),
     };
     let calibration = calibration_fact(tx, run_id).await?;
-    let mut body = with_calibration(
-        market_body(project_receipt(&inputs), fx.is_none()),
-        &calibration,
+    let exploring = crate::admission::exploration::run_is_exploration(tx, run_id).await?;
+    let overnight = overnight_fact(tx, run_id, trade).await?;
+    let mut body = with_overnight(
+        with_lane(
+            with_calibration(
+                market_body(project_receipt(&inputs), fx.is_none()),
+                &calibration,
+            ),
+            exploring,
+        ),
+        &overnight,
+        previous.as_ref(),
     );
     if previous
         .as_ref()
@@ -1036,9 +1189,16 @@ pub async fn settle_receipt(
             "previous_net_contribution": p["net_contribution"],
             "net_contribution": body["net_contribution"],
         }));
-        body = with_calibration(
-            market_body(project_receipt(&inputs), fx.is_none()),
-            &calibration,
+        body = with_overnight(
+            with_lane(
+                with_calibration(
+                    market_body(project_receipt(&inputs), fx.is_none()),
+                    &calibration,
+                ),
+                exploring,
+            ),
+            &overnight,
+            previous.as_ref(),
         );
     }
     let event = trace::append(
@@ -1084,4 +1244,32 @@ pub async fn settle_receipt(
     .execute(&mut **tx)
     .await?;
     Ok(Some(revision))
+}
+
+#[cfg(test)]
+mod overnight_tests {
+    use super::*;
+
+    #[test]
+    fn the_overnight_fact_is_omitted_when_absent_and_keeps_a_published_open_gap() {
+        let body = json!({ "net_contribution": "1.00" });
+        assert_eq!(with_overnight(body.clone(), &None, None), body);
+        let fact = Some(json!({ "entry_date": "2026-12-01", "sessions_held": 1,
+                                "entry_vs_open_bp": "12.00" }));
+        let out = with_overnight(body.clone(), &fact, None);
+        assert_eq!(out["overnight"]["entry_vs_open_bp"], "12.00");
+        // A restated daily bar never changes a figure already on the receipt.
+        let previous = json!({ "overnight": { "entry_vs_open_bp": "9.00" } });
+        let out = with_overnight(body.clone(), &fact, Some(&previous));
+        assert_eq!(out["overnight"]["entry_vs_open_bp"], "9.00");
+        assert_eq!(out["overnight"]["sessions_held"], 1);
+        // A bar stored after the receipt went final adds nothing to it.
+        let final_without = json!({ "status": "final", "overnight": { "sessions_held": 1 } });
+        let out = with_overnight(body.clone(), &fact, Some(&final_without));
+        assert!(out["overnight"].get("entry_vs_open_bp").is_none());
+        // A provisional receipt still picks it up.
+        let provisional = json!({ "status": "provisional", "overnight": { "sessions_held": 1 } });
+        let out = with_overnight(body, &fact, Some(&provisional));
+        assert_eq!(out["overnight"]["entry_vs_open_bp"], "12.00");
+    }
 }
