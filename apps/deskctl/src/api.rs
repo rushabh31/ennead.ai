@@ -16,6 +16,24 @@ const MAX_SKEW_MS: i64 = 5_000;
 const DOCTOR_WAIT: Duration = Duration::from_secs(45);
 const REPLAY_WAIT: Duration = Duration::from_secs(180);
 
+/// Present only inside the API container (a compose secret).
+const API_ROLE_SECRET: &str = "/run/secrets/db_api";
+
+#[derive(Debug, PartialEq)]
+enum TokenSource {
+    Given(String),
+    InProcess,
+    ComposeExec,
+}
+
+fn token_source(given: Option<String>, api_secret_present: bool) -> TokenSource {
+    match given {
+        Some(token) => TokenSource::Given(token),
+        None if api_secret_present => TokenSource::InProcess,
+        None => TokenSource::ComposeExec,
+    }
+}
+
 pub struct Api {
     http: reqwest::Client,
     base: String,
@@ -25,12 +43,20 @@ pub struct Api {
 }
 
 impl Api {
-    /// `DESK_API_TOKEN`, else a one-hour session minted inside the running API container.
-    pub fn connect(compose: &Compose) -> anyhow::Result<Self> {
+    /// `DESK_API_TOKEN`, else a one-hour session: minted in this process inside the API
+    /// container (it holds the API role's secret), else inside the running API container.
+    pub async fn connect(compose: &Compose) -> anyhow::Result<Self> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let (token, minted) = match var("DESK_API_TOKEN") {
-            Some(token) => (token, false),
-            None => (
+        let source = token_source(var("DESK_API_TOKEN"), Path::new(API_ROLE_SECRET).is_file());
+        let (token, minted) = match source {
+            TokenSource::Given(token) => (token, false),
+            TokenSource::InProcess => (
+                crate::migrate::mint_session()
+                    .await
+                    .context("get a session inside the API container")?,
+                true,
+            ),
+            TokenSource::ComposeExec => (
                 compose
                     .output(&["exec", "-T", "api", "deskctl", "session-token"])
                     .context("get a session from the running desk (is the stack up?)")?,
@@ -889,19 +915,42 @@ pub async fn switch_connection(api: &Api, broker: &str, reason: &str) -> anyhow:
 
 // ---- market data ----------------------------------------------------------
 
-/// `connection`, else the paper Alpaca connection.
-async fn market_connection(api: &Api, connection: Option<String>) -> anyhow::Result<String> {
-    if let Some(connection) = connection {
-        return Ok(connection);
-    }
-    let tiles = api.get("/v1/connections").await?;
+/// The Alpaca paper connection's id; never a live one.
+fn paper_alpaca(tiles: &Value) -> anyhow::Result<String> {
     let found = tiles["items"]
         .as_array()
         .context("connection list has no items")?
         .iter()
         .find(|c| c["broker"] == "alpaca" && c["environment"] == "paper")
-        .context("no paper Alpaca connection (pass --connection)")?;
+        .context("no paper Alpaca connection")?;
     Ok(text(found, "connection_id")?.to_owned())
+}
+
+/// `connection`, else the paper Alpaca connection.
+async fn market_connection(api: &Api, connection: Option<String>) -> anyhow::Result<String> {
+    if let Some(connection) = connection {
+        return Ok(connection);
+    }
+    paper_alpaca(&api.get("/v1/connections").await?).context("pass --connection")
+}
+
+fn paper_setup_draft() -> Value {
+    json!({
+        "environment": "Paper",
+        "alias": "Paper account",
+        "ref": "vault:broker/alpaca",
+        "endpoint": "https://paper-api.alpaca.markets",
+    })
+}
+
+/// Saves the Alpaca paper connection's setup (the key files hold the key). A replace, so a rerun
+/// changes nothing.
+pub async fn save_paper_setup(api: &Api) -> anyhow::Result<()> {
+    let id = paper_alpaca(&api.get("/v1/connections").await?)?;
+    api.put(&format!("/v1/connections/{id}"), &paper_setup_draft())
+        .await?;
+    println!("Saved the Alpaca paper setup.");
+    Ok(())
 }
 
 pub async fn set_universe(
@@ -1392,5 +1441,29 @@ mod tests {
         ];
         assert_eq!(newest_terminal(&runs).unwrap()["run_id"], "new");
         assert!(newest_terminal(&runs[2..3]).is_none());
+    }
+
+    #[test]
+    fn the_in_container_session_is_used_only_when_no_token_is_set() {
+        let token = || Some("t".to_string());
+        assert_eq!(token_source(token(), true), TokenSource::Given("t".into()));
+        assert_eq!(token_source(token(), false), TokenSource::Given("t".into()));
+        assert_eq!(token_source(None, true), TokenSource::InProcess);
+        // The host keeps asking the running API container.
+        assert_eq!(token_source(None, false), TokenSource::ComposeExec);
+    }
+
+    #[test]
+    fn paper_setup_selects_the_alpaca_paper_connection_and_never_a_live_one() {
+        let tile = |id: &str, broker: &str, env: &str| json!({"connection_id": id, "broker": broker, "environment": env});
+        let both = json!({"items": [tile("l", "alpaca", "live"), tile("s", "simulator", "paper"),
+                                    tile("p", "alpaca", "paper")]});
+        assert_eq!(paper_alpaca(&both).unwrap(), "p");
+        let no_paper =
+            json!({"items": [tile("l", "alpaca", "live"), tile("s", "simulator", "paper")]});
+        assert!(paper_alpaca(&no_paper).is_err());
+        let body = paper_setup_draft();
+        assert_eq!(body["environment"], "Paper");
+        assert_eq!(body["endpoint"], "https://paper-api.alpaca.markets");
     }
 }

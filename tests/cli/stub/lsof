@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stub: the port holder PID from STUB_LSOF, if any.
+[ -n "${STUB_LSOF:-}" ] && echo "$STUB_LSOF"
+exit 0

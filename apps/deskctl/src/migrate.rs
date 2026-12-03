@@ -310,6 +310,12 @@ pub async fn register_setup_token(file: &Path, database_url: Option<String>) -> 
 /// host commands call it through `docker compose exec`, so whoever can run it already controls
 /// the installation.
 pub async fn session_token() -> anyhow::Result<()> {
+    println!("{}", mint_session().await?);
+    Ok(())
+}
+
+/// A one-hour owner session of the seed workspace, minted with the API role's secret.
+pub async fn mint_session() -> anyhow::Result<String> {
     let url = database_url_from_env("desk_api", "/run/secrets/db_api")?;
     let pool = storage::connect(&url, 1).await?;
     let w = load_session(&dir_from_env("DESK_FIXTURES_DIR", "fixtures"))?.seed_workspace;
@@ -321,8 +327,7 @@ pub async fn session_token() -> anyhow::Result<()> {
         1,
     )
     .await?;
-    println!("{token}");
-    Ok(())
+    Ok(token)
 }
 
 #[cfg(test)]

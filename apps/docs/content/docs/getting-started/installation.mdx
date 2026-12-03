@@ -5,6 +5,12 @@ description: "Prerequisites and the toolchain versions pinned in the repository.
 
 The desk is a Rust workspace, a Python service, a React app and a PostgreSQL database. This page lists what to install and where each version is pinned. The reference environment is macOS arm64; the containers build for linux/amd64 and linux/arm64.
 
+<Callout type="info" title="Only running the desk? You need Docker only">
+
+To run the desk with `./ennead paper` or `./ennead live`, you need Docker Desktop and the code, nothing else: Docker builds everything. On Windows, use WSL2 with Docker Desktop's WSL integration. See [Alpaca paper trading](/docs/getting-started/paper-trading). Rust, Python, Node and PostgreSQL below are needed only for development, and Rust also for `deskctl backup` and `deskctl restore`, the two commands that still run on your computer.
+
+</Callout>
+
 ## Prerequisites
 
 | Tool | Version | Where it is pinned | Needed for |
@@ -16,7 +22,7 @@ The desk is a Rust workspace, a Python service, a React app and a PostgreSQL dat
 | uv | any recent; the image uses 0.10.8 | `Dockerfile.research` | Python environments (`uv run --frozen`) |
 | Node | 25 | `Dockerfile.desk` (`node:25-slim`) | `apps/desk-web` |
 | pnpm | 11 (image installs 11.5.2) | `Dockerfile.desk` | `apps/desk-web`, `apps/docs` |
-| Docker | 29 (reference) | Plan section 0.1 | Compose stack and image builds only |
+| Docker | 29 (reference); Compose 2.20 or newer | Plan section 0.1 | Compose stack, image builds and `./ennead` |
 
 You also need `psql`, `createdb`, `dropdb` and `pg_isready` on `PATH` (they ship with the Homebrew `postgresql@16` formula), and `openssl` for the token in the quickstart.
 

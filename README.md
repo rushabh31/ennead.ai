@@ -107,24 +107,34 @@ No outcome is guaranteed. This is research software.
 
 ## Run it
 
-Pick one. Each page is a list of commands you copy from top to bottom.
+Pick one.
 
 | I want to | Follow | Needs |
 |---|---|---|
 | Look at the UI only, with sample data | `cd apps/desk-web && pnpm install --frozen-lockfile && VITE_MOCK=1 pnpm dev`, then open http://127.0.0.1:5173 | Node, pnpm |
 | Run the whole desk on the built-in simulator | [Run it locally](apps/docs/content/docs/getting-started/run-locally.mdx) (Docker Compose) | Docker, Rust |
-| Trade with **Alpaca paper** (fake money, real prices) | [Run with Alpaca paper trading](apps/docs/content/docs/getting-started/paper-trading.mdx) | Docker, Rust, an Alpaca paper key |
-| Trade with **Alpaca live** (real money) | [Run with Alpaca live trading](apps/docs/content/docs/getting-started/live-trading.mdx), after paper | The above, plus an Alpaca live key |
+| Trade with **Alpaca paper** (fake money, real prices) | `./ennead paper`. See [Run with Alpaca paper trading](apps/docs/content/docs/getting-started/paper-trading.mdx) | Docker, an Alpaca paper key |
+| Trade with **Alpaca live** (real money) | `./ennead live`, after paper. See [Run with Alpaca live trading](apps/docs/content/docs/getting-started/live-trading.mdx) | The above, plus an Alpaca live key |
 
-The quickest real desk, on the simulator:
+Quick start on your Alpaca paper account. You need Docker Desktop, running, and an Alpaca paper API key. On Windows, use WSL2.
 
 ```bash
-cargo run -p deskctl --locked -- init
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml up -d --wait --build
-echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+git clone https://github.com/rushabh31/ennead.ai.git
+cd ennead.ai
+./ennead paper
 ```
 
-Live trading is off unless you follow the live page. Alpaca live has never been exercised against the real service.
+It asks for your paper key (nothing shows while you paste), builds and starts the desk (the first build takes several minutes), and prints a sign-in link. Then:
+
+```bash
+./ennead status   # is it running and healthy
+./ennead logs     # watch it
+./ennead open     # a new sign-in link
+./ennead stop     # stop it; your data is kept
+./ennead help     # every command
+```
+
+Live trading is off unless you run `./ennead live` and then unlock it yourself in the app. Alpaca live has never been exercised against the real service.
 
 ## Documentation
 

@@ -102,3 +102,10 @@ Plan: `docs/superpowers/plans/2026-12-01-live-readiness-plan.md` (package table 
 | `tests/ui-parity/stack.sh` (stub phase), `e2e/stack/{t1-71-live-reject,81-live-on}.spec.ts` (with session bc) | P7b (blocked on calibration) |
 
 W0 touched, mechanically and without changing any assertion, every `BrokerReading { .. }` literal (added `positions: Vec::new()`) in `crates/storage/tests/*`, `services/desk-api/src/{routes/live_access,trading/plan_options}.rs`, `services/account-worker/src/{lib,supervisor}.rs`, `tests/acceptance/tests/market_proofs.rs`, plus one exhaustive-match arm in `crates/brokers/src/alpaca_data.rs`.
+
+## One-command setup (2026-12-03)
+Design: `docs/superpowers/specs/2026-12-03-one-command-setup-design.md`. No contract, migration, compose file, API, worker or UI change.
+
+| Path | Owner |
+|---|---|
+| `ennead`, `tests/cli/**`, `apps/deskctl/src/{api,main}.rs` (in-container session, `connection save-paper-setup`), `.github/workflows/ci.yml` and `Makefile` (shellcheck and the script tests), `apps/docs/content/docs/getting-started/*.mdx`, `apps/docs/content/docs/index.mdx`, `README.md`, `docs/runbooks/live.md`, `deploy/env.example` | ONECMD |

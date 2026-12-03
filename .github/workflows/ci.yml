@@ -127,6 +127,16 @@ jobs:
       - run: pip install pyyaml==6.0.3 jsonschema==4.26.0
       - run: python tests/contract/validate_contracts.py
 
+  cli:
+    name: ennead script (shellcheck, stub tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # shellcheck and python3 (the pty driver) come with the runner image.
+      - run: shellcheck --shell=sh ennead tests/cli/test_ennead.sh tests/cli/stub/*
+      - run: sh tests/cli/test_ennead.sh
+
   web:
     name: Web (typecheck, unit, build, UI parity)
     runs-on: ubuntu-latest
@@ -182,7 +192,7 @@ jobs:
   ci-ok:
     name: CI ok
     if: always()
-    needs: [rust-lint, rust-test, python, contracts, web, docs]
+    needs: [rust-lint, rust-test, python, contracts, cli, web, docs]
     runs-on: ubuntu-latest
     steps:
       - run: '[ "${{ !contains(needs.*.result, ''failure'') && !contains(needs.*.result, ''cancelled'') }}" = true ]'

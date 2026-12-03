@@ -8,6 +8,8 @@ Agents and the research worker can never unlock live, change live limits or wide
 
 ## Operator commands (run on the host, against the Compose stack)
 
+With the one-command setup, run each one inside the API container as `./ennead ctl <command>`, for example `./ennead ctl doctor` or `./ennead ctl live revoke --reason "..."`; no Rust is needed on the host. The exception is `live-check`: `./ennead live` runs it, read-only, before it changes anything. `deskctl backup` and `restore` drive Docker from the host and still need `cargo run -p deskctl --locked --`.
+
 | Command | What it does |
 |---|---|
 | `deskctl live-check` | Read-only pre-flight of the live account: `GET /v2/account`, `/v2/account/configurations`, `/v2/positions`, `/v2/clock`. Prints the last four characters of the account id, status, `no_shorting`, cash and the position count. Never prints a key, sends no order, unlocks nothing. Exit 1 when the account is not ACTIVE or not USD, `no_shorting` is off, the account holds a short, or any read fails. Reads the key files named by `--key-id-file` / `--secret-file` (or `DESK_ALPACA_LIVE_KEY_ID_FILE` / `DESK_ALPACA_LIVE_SECRET_FILE`), default `deploy/secrets/alpaca_live_key_id` and `alpaca_live_secret`. This is the only command that contacts the real live host. |
@@ -17,6 +19,8 @@ Agents and the research worker can never unlock live, change live limits or wide
 | `deskctl live revoke --reason "..."` | Revokes live authority through the same endpoint as the app. Use it when the UI is down. |
 
 ## First-session checklist
+
+`./ennead live` does steps 1, 3 and 4 in one go: it asks for the keys (hidden), refuses a live key equal to the paper key, runs `live-check`, writes the file names to `deploy/.env` and starts the live overlay. It sets the flag only if you type `ENABLE LIVE ORDERS` at its prompt, and it never does any step in the app.
 
 1. Put the Alpaca live order key id and secret in two files under `deploy/secrets`, and name them in `deploy/.env` (`ALPACA_LIVE_KEY_ID_FILE`, `ALPACA_LIVE_SECRET_FILE`, and `ALPACA_PAPER_KEY_ID_FILE` for the paper key id: the worker refuses a live key id equal to the paper one). Do the same for the live data key. Never put a key value in `.env`.
 2. Leave `DESK_ALPACA_LIVE_SYMBOL_MAP` unset. Market symbols are real tickers. A map that sends a desk symbol to another ticker would buy the wrong stock; the live adapter refuses every entry for such a symbol.
@@ -41,8 +45,8 @@ Agents and the research worker can never unlock live, change live limits or wide
 In this order. Each step leaves something behind.
 
 1. **Revoke** (`deskctl live revoke --reason "..."` or Revoke in the app). Entries stop at once; entry orders not yet filled are cancelled (unsent ones withdrawn locally, working ones cancelled at the venue). Stops, exits, cancels and flatten keep routing. Positions are not sold. Live access is locked until a person types GO LIVE again.
-2. **Flag off**: unset `DESK_LIVE_TRADING` in `deploy/.env` and recreate the API and the live worker. The worker drops to exits-only: it still supervises existing exposure (stops, exits, flatten) and never sends an entry. Unlock is refused.
-3. **Stop the live worker**: `docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml stop account-worker-live`. This is the only hard stop. On a clean stop the worker first cancels every working live entry ("worker stopping"). After that **nothing moves, replaces or supervises anything**: an open position is left on the stop already resting at Alpaca. Place any exit by hand at the venue if you need one, and restart the worker (exits-only is fine) to supervise again.
+2. **Flag off**: `./ennead live off`, or unset `DESK_LIVE_TRADING` in `deploy/.env` and recreate the API and the live worker by hand. The worker drops to exits-only: it still supervises existing exposure (stops, exits, flatten) and never sends an entry. Unlock is refused.
+3. **Stop the live worker**: `docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml stop account-worker-live`. `./ennead stop` does the same for the whole desk (it asks you to type `STOP` and refuses without a terminal); the direct command above never asks and is the one to use from a script. This is the only hard stop. On a clean stop the worker first cancels every working live entry ("worker stopping"). After that **nothing moves, replaces or supervises anything**: an open position is left on the stop already resting at Alpaca. Place any exit by hand at the venue if you need one, and restart the worker (exits-only is fine) to supervise again.
 
 A killed worker (no clean shutdown) sends no cancel: a working entry keeps working at the venue, and shares it filled stay without a stop until a worker runs again. Restart the worker, or cancel the order at the venue by hand.
 

@@ -1,0 +1,624 @@
+#!/bin/sh
+# ./ennead: one command to run the desk on Alpaca paper, one to add the Alpaca live worker.
+# Needs only Docker. deploy/.env and deploy/secrets are the whole install state.
+# Design: docs/superpowers/specs/2026-12-03-one-command-setup-design.md
+# This script never unlocks live trading. Only a person can, in the app, by typing GO LIVE.
+# SC2015: `a && b || die` is meant: die when any step fails.
+# shellcheck disable=SC2015
+set -u
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+cd "$ROOT" || exit 1
+D="$ROOT/deploy"
+ENV="$D/.env"
+SEC="$D/secrets"
+
+# Only deploy/.env configures the stack: compose would otherwise take these from the caller's shell
+# (an exported DESK_LIVE_TRADING=enabled would turn the flag on with nothing typed).
+unset DESK_LIVE_TRADING DESK_WORKSPACE DESK_DISCOVERY DESK_MARKET_SCAN DESK_MARKET_SCAN_LIVE \
+  DESK_MARKET_DATA DESK_MARKET_DATA_LIVE DESK_MARKET_POLL_SECS DESK_MARKET_FEED \
+  DESK_ALPACA_SYMBOL_MAP DESK_ALPACA_LIVE_SYMBOL_MAP DESK_IMAGE RESEARCH_IMAGE PG_IMAGE OLLAMA_IMAGE \
+  ALPACA_DATA_PAPER_KEY_ID_FILE ALPACA_DATA_PAPER_SECRET_FILE ALPACA_PAPER_KEY_ID_FILE \
+  ALPACA_LIVE_KEY_ID_FILE ALPACA_LIVE_SECRET_FILE ALPACA_DATA_LIVE_KEY_ID_FILE ALPACA_DATA_LIVE_SECRET_FILE \
+  MODEL_ANTHROPIC_KEY_FILE MODEL_CUSTOM_KEY_FILE MODEL_GOOGLE_KEY_FILE MODEL_GROQ_KEY_FILE \
+  MODEL_OPENAI_KEY_FILE MODEL_OPENROUTER_KEY_FILE MODEL_PRICE_TABLE_FILE \
+  COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+
+PROJECT=research-desk
+SWITCH_REASON="paper trading set up by ennead paper"
+URL_BASE="http://127.0.0.1:8080/setup?token="
+# Inside the 0700 secrets directory. Linux bind mounts keep the host owner, so the container user
+# (uid 10001) needs the read bit; Docker Desktop on macOS maps ownership. Same rule as deskctl init.
+if [ "$(uname -s)" = Linux ]; then SECRET_MODE=644; else SECRET_MODE=600; fi
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/ennead.XXXXXX") || exit 1
+ECHO_OFF=0
+cleanup() {
+  if [ "$ECHO_OFF" = 1 ]; then stty echo 2>/dev/null; fi
+  rm -rf "$TMPD"
+}
+trap cleanup EXIT
+trap 'echo; exit 130' INT TERM HUP
+
+say() { printf '%s\n' "$*"; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# ---- install state -------------------------------------------------------------------------
+
+live_set_up() { [ -f "$ENV" ] && grep -q '^ALPACA_LIVE_KEY_ID_FILE=' "$ENV"; }
+paper_key_set() { [ -s "$SEC/alpaca_key_id" ]; }
+# A model provider key named in .env: keep the research worker's model egress on every rerun.
+models_set() { [ -f "$ENV" ] && grep -q '^MODEL_[A-Z]*_KEY_FILE=' "$ENV"; }
+flag_on() { [ -f "$ENV" ] && grep -qx 'DESK_LIVE_TRADING=enabled' "$ENV"; }
+need_install() { [ -f "$ENV" ] || die "No desk is set up here. Run ./ennead paper first."; }
+
+# The one overlay list every command uses (design 3.1).
+dc() {
+  if live_set_up; then set -- -f "$D/compose.live.yaml" --profile live "$@"; fi
+  if paper_key_set; then set -- -f "$D/compose.paper-broker.yaml" "$@"; fi
+  if models_set; then set -- -f "$D/compose.model-egress.yaml" "$@"; fi
+  docker compose -f "$D/compose.yaml" -f "$D/compose.build.yaml" "$@"
+}
+overlay_text() {
+  t="docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml"
+  if models_set; then t="$t -f deploy/compose.model-egress.yaml"; fi
+  if paper_key_set; then t="$t -f deploy/compose.paper-broker.yaml"; fi
+  if live_set_up; then t="$t -f deploy/compose.live.yaml --profile live"; fi
+  printf '%s' "$t"
+}
+ctl() { dc exec -T api deskctl "$@" </dev/null; }
+
+# Rewrites .env through a temporary file: drops every line for the key, then adds one.
+env_set() {
+  tmp="$D/.env.tmp.$$"
+  { grep -v "^$1=" "$ENV" || true; printf '%s=%s\n' "$1" "$2"; } >"$tmp" &&
+    chmod 600 "$tmp" && mv "$tmp" "$ENV" || die "Could not write deploy/.env."
+}
+env_unset() {
+  tmp="$D/.env.tmp.$$"
+  { grep -v "^$1=" "$ENV" || true; } >"$tmp" && chmod 600 "$tmp" && mv "$tmp" "$ENV" ||
+    die "Could not write deploy/.env."
+}
+env_has() { grep -q "^$1=" "$ENV"; }
+
+write_secret() { # file value; printf is a builtin, so the value never shows in a process list
+  tmp="$1.tmp.$$"
+  (umask 077 && printf '%s' "$2" >"$tmp") && chmod "$SECRET_MODE" "$tmp" && mv "$tmp" "$1" ||
+    die "Could not write $1."
+}
+
+# ---- terminal --------------------------------------------------------------------------------
+
+need_tty() { [ -t 0 ] || die "This step needs you at a terminal. ${1:-}"; }
+
+# Hidden input into REPLY. Rejects empty values and values with white space.
+ask_hidden() {
+  while :; do
+    stty -echo
+    ECHO_OFF=1
+    printf '%s' "$1"
+    IFS= read -r REPLY || REPLY=
+    stty echo
+    ECHO_OFF=0
+    printf '\n'
+    case $REPLY in
+      '' | *[[:space:]]*) say "That is empty or has spaces in it. Paste it again." ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+ask_line() { printf '%s' "$1"; IFS= read -r REPLY || REPLY=; }
+
+confirm_phrase() { # phrase, message
+  say "$2"
+  ask_line "> "
+  [ "$REPLY" = "$1" ]
+}
+
+# ---- checks ----------------------------------------------------------------------------------
+
+check_docker() {
+  command -v docker >/dev/null 2>&1 ||
+    die "Docker is not installed. Install Docker Desktop from docker.com, start it, then run this again."
+  docker info >/dev/null 2>&1 ||
+    die "Docker is installed but not running. Start Docker Desktop, wait until it says it is running, then run this again."
+  v=$(docker compose version --short 2>/dev/null) || v=
+  v=${v#v}
+  major=${v%%.*}
+  rest=${v#*.}
+  minor=${rest%%.*}
+  case "$major$minor" in '' | *[!0-9]*) die "Update Docker Desktop, then run this again." ;; esac
+  if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 20 ]; }; then
+    die "Update Docker Desktop, then run this again."
+  fi
+}
+
+# The project name is fixed, so two checkouts share containers and volumes.
+other_copy() { # prints the other working directory, if any; $1 = docker ps flags
+  # shellcheck disable=SC2086
+  docker ps $1 --filter "label=com.docker.compose.project=$PROJECT" \
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null |
+    sort -u | grep -vxF "$D" | grep -v '^$' | head -1
+}
+
+check_other_copy() {
+  other=$(other_copy "")
+  [ -z "$other" ] || die "Another copy of the desk is running from ${other%/deploy}. Run ./ennead stop there first."
+}
+
+check_port() {
+  holder=$(docker ps --filter publish=8080 \
+    --format '{{.Label "com.docker.compose.project"}}/{{.Label "com.docker.compose.service"}} {{.Names}}' 2>/dev/null | head -1)
+  case $holder in
+    "$PROJECT/api "*) return 0 ;;
+    ?*) die "Port 8080 is in use by the container ${holder#* }. Stop that program, then run this again." ;;
+  esac
+  command -v lsof >/dev/null 2>&1 || return 0
+  pid=$(lsof -nP -iTCP:8080 -sTCP:LISTEN -t 2>/dev/null | head -1)
+  [ -n "$pid" ] || return 0
+  cmd=$(ps -p "$pid" -o command= 2>/dev/null)
+  hint=""
+  case $cmd in *deskctl*serve*) hint=" It looks like a desk started by scripts/dev-up.sh." ;; esac
+  die "Port 8080 is in use by PID $pid ($cmd).$hint Stop that program, then run this again."
+}
+
+check_disk() {
+  free=$(df -Pk . 2>/dev/null | awk 'NR==2 {print $4}')
+  case $free in '' | *[!0-9]*) return 0 ;; esac
+  [ "$free" -ge 10485760 ] || say "Warning: less than 10 GB free on this disk. The build may run out of space."
+}
+
+# A rerun may recreate the live worker (for example after a code change).
+confirm_restart() {
+  live_set_up || return 0
+  need_tty "Without a terminal nothing was restarted."
+  confirm_phrase RESTART "The live worker restarts. For a few seconds an open live position relies only on the stop order resting at Alpaca. Type RESTART to continue." ||
+    die "Nothing was restarted."
+}
+
+# ---- running steps ---------------------------------------------------------------------------
+
+# Runs a command, shows its output and keeps a copy in $TMPD/$1.log. Returns its exit code.
+run_logged() {
+  log="$TMPD/$1.log"
+  shift
+  { "$@"; echo $? >"$log.rc"; } 2>&1 | tee "$log"
+  return "$(cat "$log.rc")"
+}
+
+# Maps a failed start to its message (design section 7). Never returns.
+explain_failure() {
+  log="$TMPD/$1.log"
+  if grep -qiE 'port is already allocated|address already in use' "$log"; then
+    die "Port 8080 is in use by another program. Stop that program, then run this again. A leftover scripts/dev-up.sh is the usual cause."
+  fi
+  if grep -qi 'no space left on device' "$log"; then
+    die "Docker ran out of disk space. Free space in Docker Desktop (Settings, Resources, or 'Clean up'), then run this again."
+  fi
+  [ "$1" = build ] || migrate_failure
+  die "That step failed (output above). Run ./ennead logs for more."
+}
+
+migrate_failure() {
+  dc logs --no-color migrate >"$TMPD/migrate.log" 2>&1
+  if grep -q 'was previously applied but has been modified' "$TMPD/migrate.log"; then
+    if live_set_up; then
+      die "This database was made by another version of the desk and cannot be upgraded. It holds your live records: follow docs/runbooks/live.md (backup and restore). Nothing was deleted."
+    fi
+    die "This database was made by an older version and cannot be upgraded. Your options: go back to that version, or delete the desk data with ./ennead reset and run ./ennead paper again."
+  fi
+  if grep -q 'password authentication failed' "$TMPD/migrate.log"; then
+    die "The database on this computer belongs to another install (another copy of this project, or an older deploy/secrets folder). Use that copy, or put back its deploy/secrets folder."
+  fi
+  if grep -q 'This database holds the demo' "$TMPD/migrate.log"; then
+    die "This database holds the demo workspace and stays demo. To trade your Alpaca paper account, run ./ennead reset, then ./ennead paper."
+  fi
+}
+
+start_stack() {
+  say "Starting the desk (this builds anything that changed)..."
+  run_logged up dc up -d --build || explain_failure up
+}
+
+wait_healthy() {
+  printf 'Waiting for the desk to answer'
+  i=0
+  until dc exec -T api deskctl health --local </dev/null >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -ge 60 ]; then
+      printf '\n'
+      migrate_failure
+      die "The desk did not become healthy in 5 minutes. Run ./ennead logs for more."
+    fi
+    printf '.'
+    sleep 5
+  done
+  printf ' ok\n'
+}
+
+# doctor exits non-zero on any unhealthy row (the market feed is not ok while the market is
+# closed), so its output is read and its exit code is not.
+doctor_text() { ctl doctor 2>&1; }
+on_alpaca_paper() { printf '%s\n' "$1" | grep -Eq '^gateway .*alpaca_paper,'; }
+
+new_link() {
+  token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+  [ ${#token} -eq 64 ] || die "Could not make a random sign-in token."
+  write_secret "$SEC/setup_token" "$token"
+  dc run --rm --no-deps migrate register-setup-token /run/secrets/setup_token >"$TMPD/token.log" 2>&1 || {
+    cat "$TMPD/token.log" >&2
+    die "Could not register the sign-in link. Run ./ennead logs for more."
+  }
+  LINK="$URL_BASE$token"
+}
+
+print_link() {
+  say ""
+  say "Open this link to sign in (it works once, for 24 hours):"
+  say "  $LINK"
+  say "Used it already? Run ./ennead open for a new link."
+}
+
+# ---- paper -----------------------------------------------------------------------------------
+
+ensure_install() {
+  if [ ! -e "$ENV" ] && [ ! -e "$SEC" ]; then
+    say "First run: creating the install (passwords and settings in deploy/)."
+    docker run --rm --user "$(id -u):$(id -g)" -v "$D:/deploy" desk:local --deploy-dir /deploy init \
+      >"$TMPD/init.log" 2>&1 || { cat "$TMPD/init.log" >&2; die "Could not create the install."; }
+    if [ "$SECRET_MODE" = 600 ]; then chmod 600 "$SEC"/*; fi
+  elif [ ! -e "$ENV" ]; then
+    die "deploy/secrets exists but deploy/.env is missing. Restore it from your copy. If there is no desk data to keep, remove deploy/secrets and run this again."
+  elif [ ! -e "$SEC" ]; then
+    die "deploy/.env exists but deploy/secrets is missing. Restore it from your copy. If there is no desk data to keep, remove deploy/.env and run this again."
+  elif ! env_has DESK_IMAGE; then
+    die "deploy/.env has no DESK_IMAGE line. Restore it from your copy."
+  else
+    say "Existing install found, keeping it."
+  fi
+}
+
+paper_key() { # $1 = 1 to replace the key
+  if [ "$1" = 0 ] && [ -s "$SEC/alpaca_key_id" ] && [ -s "$SEC/alpaca_secret" ]; then
+    say "Alpaca paper key found, keeping it."
+  else
+    need_tty "Run ./ennead paper yourself, in a terminal, to enter your Alpaca paper key."
+    say "Paste your Alpaca PAPER key (from the Paper Trading dashboard at alpaca.markets)."
+    say "Nothing shows while you paste. That is on purpose."
+    ask_hidden "Key id: "
+    write_secret "$SEC/alpaca_key_id" "$REPLY"
+    ask_hidden "Secret: "
+    write_secret "$SEC/alpaca_secret" "$REPLY"
+    REPLY=
+    say "Saved."
+  fi
+  env_has ALPACA_DATA_PAPER_KEY_ID_FILE || env_set ALPACA_DATA_PAPER_KEY_ID_FILE ./secrets/alpaca_key_id
+  env_has ALPACA_DATA_PAPER_SECRET_FILE || env_set ALPACA_DATA_PAPER_SECRET_FILE ./secrets/alpaca_secret
+}
+
+point_at_paper() {
+  if on_alpaca_paper "$(doctor_text)"; then
+    say "The desk already routes to Alpaca paper."
+    return 0
+  fi
+  say "Pointing the desk at Alpaca paper..."
+  ctl connection save-paper-setup >"$TMPD/save.log" 2>&1 || {
+    cat "$TMPD/save.log" >&2
+    die "Could not save the Alpaca paper setup. Run ./ennead logs for more."
+  }
+  n=0
+  while :; do
+    n=$((n + 1))
+    if ctl connection switch --to alpaca --reason "$SWITCH_REASON" >"$TMPD/switch.log" 2>&1; then
+      return 0
+    fi
+    if grep -q 'Order routing cannot change while' "$TMPD/switch.log"; then
+      cat "$TMPD/switch.log" >&2
+      die "Close everything at the simulator first, then run this again."
+    fi
+    if ! grep -q 'has not read the paper account' "$TMPD/switch.log" || [ "$n" -ge 6 ]; then
+      cat "$TMPD/switch.log" >&2
+      say "Last lines of the account worker log:" >&2
+      dc logs --no-color --tail 20 account-worker >&2 2>&1
+      die "If you see 401, 'forbidden' or 'authorization expired', Alpaca refused the key: run ./ennead paper --new-key. Check that it is a PAPER key."
+    fi
+    say "The worker has not read your Alpaca paper account yet. Trying again in 10 seconds ($n of 6)."
+    sleep 10
+  done
+}
+
+wait_paper_gateway() {
+  n=0
+  while :; do
+    report=$(doctor_text)
+    on_alpaca_paper "$report" && break
+    n=$((n + 1))
+    [ "$n" -lt 12 ] || {
+      printf '%s\n' "$report"
+      die "The desk does not route to Alpaca paper yet. Run ./ennead logs for more."
+    }
+    sleep 10
+  done
+  say ""
+  say "Health report:"
+  printf '%s\n' "$report"
+  if printf '%s\n' "$report" | grep -Eq '^market feed +UNHEALTHY'; then
+    say "(A 'market feed' row that is not ok is normal while the US market is closed.)"
+  fi
+}
+
+cmd_paper() {
+  new_key=0
+  case "${1:-}" in
+    '') ;;
+    --new-key) new_key=1 ;;
+    *) usage ;;
+  esac
+  check_docker
+  check_other_copy
+  check_port
+  confirm_restart
+  check_disk
+  say "Building the desk image. The first build takes several minutes."
+  run_logged build docker build -f Dockerfile.desk -t desk:local . || explain_failure build
+  ensure_install
+  paper_key "$new_key"
+  start_stack
+  wait_healthy
+  migrate_failure
+  point_at_paper
+  wait_paper_gateway
+  new_link
+  cat <<'EOF'
+
+Your desk is running on your Alpaca PAPER account: real prices, fake money.
+Nothing here can send a real-money order.
+EOF
+  print_link
+  cat <<'EOF'
+
+What happens now:
+- Before the US market opens each trading day (about 09:00 New York time) the crew scans
+  the market. The status card on the Desk shows what it found.
+- When a stock qualifies, the crew proposes a trade and waits for you to approve it.
+  Nothing is sent without your approval.
+- "No trade today" is the normal answer. Days without a trade are expected.
+
+./ennead status   check it      ./ennead logs   watch it
+./ennead open     new sign-in link      ./ennead stop   stop it (your data is kept)
+EOF
+}
+
+# ---- live ------------------------------------------------------------------------------------
+
+LIVE_BANNER='REAL MONEY. This sets up the worker that can send real orders to your Alpaca LIVE account.
+Alpaca live has never been exercised against the real service by this project.
+Treat the first sessions as tests: the smallest limits, one position, and you watching.
+This command does not unlock live trading. Only you can, in the app, by completing the
+five Live access steps and typing GO LIVE.'
+
+same_as_paper_key() { cmp -s "$SEC/alpaca_live_key_id" "$SEC/alpaca_key_id"; }
+PAPER_KEY_AGAIN="That is your paper key. Generate a key in your Alpaca LIVE account and run ./ennead live --new-key."
+
+cmd_live() {
+  new_key=0
+  case "${1:-}" in
+    '') ;;
+    --new-key) new_key=1 ;;
+    off) cmd_live_off; return ;;
+    *) usage ;;
+  esac
+  need_tty "./ennead live has no unattended mode."
+  say "$LIVE_BANNER"
+  say ""
+  { [ -f "$ENV" ] && paper_key_set; } || die "Run ./ennead paper first."
+  if [ "$new_key" = 0 ] && [ -s "$SEC/alpaca_live_key_id" ] && same_as_paper_key; then
+    die "$PAPER_KEY_AGAIN"
+  fi
+  check_docker
+  check_other_copy
+  confirm_restart
+  dc exec -T api deskctl health --local >/dev/null 2>&1 || die "The desk is not running. Run ./ennead paper first."
+  on_alpaca_paper "$(doctor_text)" || die "The desk does not route to Alpaca paper yet. Run ./ennead paper first."
+
+  if [ "$new_key" = 0 ] && [ -s "$SEC/alpaca_live_key_id" ] && [ -s "$SEC/alpaca_live_secret" ]; then
+    say "Alpaca live key found, keeping it."
+  else
+    say "Paste your Alpaca LIVE key (from the Live Trading dashboard at alpaca.markets)."
+    say "Nothing shows while you paste. That is on purpose."
+    ask_hidden "Live key id: "
+    write_secret "$SEC/alpaca_live_key_id" "$REPLY"
+    ask_hidden "Live secret: "
+    write_secret "$SEC/alpaca_live_secret" "$REPLY"
+    REPLY=
+    say "Saved."
+  fi
+  same_as_paper_key && die "$PAPER_KEY_AGAIN"
+
+  say "Checking the live account (read only, nothing is sent)..."
+  docker run --rm -v "$SEC/alpaca_live_key_id:/run/k:ro" -v "$SEC/alpaca_live_secret:/run/s:ro" \
+    desk:local live-check --key-id-file /run/k --secret-file /run/s ||
+    die "Fix this in Alpaca first. Nothing was started."
+
+  env_set ALPACA_PAPER_KEY_ID_FILE ./secrets/alpaca_key_id
+  env_set ALPACA_LIVE_KEY_ID_FILE ./secrets/alpaca_live_key_id
+  env_set ALPACA_LIVE_SECRET_FILE ./secrets/alpaca_live_secret
+  env_set ALPACA_DATA_LIVE_KEY_ID_FILE ./secrets/alpaca_live_key_id
+  env_set ALPACA_DATA_LIVE_SECRET_FILE ./secrets/alpaca_live_secret
+
+  say ""
+  if flag_on; then
+    say "Live orders are already allowed by the operator flag. Turn it off with ./ennead live off."
+  else
+    cat <<'EOF'
+The operator flag is OFF. The live worker will run exits-only: it can route stops, targets,
+time stops and a flatten for a live position that already exists, and never a new entry.
+
+Turning the flag on lets the desk send REAL-MONEY orders to Alpaca live once you have also
+completed the five Live access steps in the app and typed GO LIVE there.
+This has never been exercised against the real Alpaca service.
+
+To turn it on, type exactly:  ENABLE LIVE ORDERS
+To leave it off, press Enter.
+EOF
+    ask_line "> "
+    if [ "$REPLY" = "ENABLE LIVE ORDERS" ]; then
+      env_set DESK_LIVE_TRADING enabled
+      say "The operator flag is ON."
+    else
+      say "The operator flag stays OFF. The live worker runs exits-only."
+    fi
+  fi
+
+  start_stack
+  wait_healthy
+  say ""
+  doctor_text
+  ctl worker-health 2>&1
+  cat <<'EOF'
+
+The live worker is running. Live trading is still LOCKED.
+Next, in the app (./ennead open for a sign-in link): Administration, Live access. Do the five
+steps yourself: broker, paper proof, limits, authority, then type GO LIVE. Start with the
+smallest limits and "Review every proposal".
+Live needs at least one closed paper trade, and a calibration approval needs 10, so today may
+be too early to unlock.
+
+To stop, from gentlest to hardest:
+  ./ennead ctl live revoke --reason "..."   new entries stop
+  ./ennead live off                         operator flag off (the worker goes exits-only)
+  ./ennead stop                             hard stop (an open position relies on its resting stop)
+EOF
+}
+
+cmd_live_off() {
+  need_install
+  check_docker
+  env_unset DESK_LIVE_TRADING
+  say "The operator flag is OFF. Recreating the API and the workers..."
+  run_logged up dc up -d || explain_failure up
+  say "Done. The live worker runs exits-only. The flag is not a full kill switch: the hard stop is ./ennead stop."
+}
+
+# ---- companions ------------------------------------------------------------------------------
+
+cmd_status() {
+  need_install
+  check_docker
+  dc ps
+  report=$(doctor_text)
+  say ""
+  printf '%s\n' "$report"
+  say ""
+  if dc ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx account-worker-live; then
+    if printf '%s\n' "$report" | grep -Eq '^live mode .*operator flag on'; then
+      say "Mode: paper + live worker (live orders allowed by the operator flag)"
+    else
+      say "Mode: paper + live worker (exits-only)"
+    fi
+  else
+    say "Mode: paper"
+  fi
+}
+
+cmd_logs() {
+  need_install
+  check_docker
+  if [ $# -gt 0 ]; then
+    dc logs -f --tail 100 "$@"
+  elif live_set_up; then
+    dc logs -f --tail 100 api account-worker research account-worker-live
+  else
+    dc logs -f --tail 100 api account-worker research
+  fi
+}
+
+cmd_open() {
+  need_install
+  check_docker
+  new_link
+  print_link
+  if [ "$(uname -s)" = Darwin ]; then
+    open "$LINK" >/dev/null 2>&1
+  elif grep -qi microsoft /proc/version 2>/dev/null; then
+    : # WSL: no browser from here, the link is printed
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$LINK" >/dev/null 2>&1
+  fi
+}
+
+cmd_stop() {
+  need_install
+  check_docker
+  if live_set_up; then
+    if [ ! -t 0 ]; then
+      say "This also stops the live worker and needs you at a terminal. To stop only the live worker:" >&2
+      say "  $(overlay_text) stop account-worker-live" >&2
+      exit 1
+    fi
+    confirm_phrase STOP "This also stops the live worker. An open live position then relies only on the stop order resting at Alpaca. Type STOP to continue." ||
+      die "Nothing was stopped."
+  fi
+  dc down
+  say "The desk is stopped. Your data is kept. Start it again with ./ennead paper."
+}
+
+cmd_reset() {
+  need_install
+  check_docker
+  refuse="Reset is refused: see backup and restore in docs/runbooks/live.md."
+  live_set_up && die "This install has live trading set up, and the database holds the real-money ledger. $refuse"
+  [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter label=com.docker.compose.service=account-worker-live 2>/dev/null)" ] ||
+    die "A live worker exists on this computer. $refuse"
+  other=$(other_copy -a)
+  [ -z "$other" ] || die "The desk containers were made from another copy at ${other%/deploy}. $refuse"
+  need_tty "Nothing was deleted."
+  cat <<'EOF'
+This deletes the desk database on this computer, including one made from another copy of this
+project: every run and trade record. Alpaca keeps its own history. deploy/secrets is kept.
+EOF
+  confirm_phrase "DELETE MY DESK DATA" "Type DELETE MY DESK DATA to continue." || die "Nothing was deleted."
+  dc down -v
+  say "The desk data is deleted. Run ./ennead paper to start again."
+}
+
+cmd_ctl() {
+  need_install
+  check_docker
+  ctl "$@"
+}
+
+usage() {
+  cat <<'EOF'
+./ennead paper            set up and start paper trading (safe to rerun)
+./ennead live             add the Alpaca live worker (real money, gated)
+./ennead live off         turn the operator flag off (live worker goes exits-only)
+./ennead status           is it running, is it healthy, what is it doing
+./ennead logs [service]   follow the logs (default: api and the workers)
+./ennead open             make a new sign-in link and open it
+./ennead stop             stop the desk; data is kept
+./ennead reset            delete the database (typed phrase; refused when live is set up)
+./ennead ctl <args...>    run deskctl inside the API container (doctor, breaks, live revoke ...)
+./ennead help
+
+paper --new-key and live --new-key ask for the key again.
+EOF
+  exit "${1:-2}"
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case $cmd in
+  paper) [ $# -le 1 ] || usage; cmd_paper "$@" ;;
+  live) [ $# -le 1 ] || usage; cmd_live "$@" ;;
+  status) cmd_status ;;
+  logs) cmd_logs "$@" ;;
+  open) cmd_open ;;
+  stop) cmd_stop ;;
+  reset) cmd_reset ;;
+  ctl) cmd_ctl "$@" ;;
+  help | -h | --help) usage 0 ;;
+  *) usage ;;
+esac

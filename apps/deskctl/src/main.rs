@@ -205,6 +205,8 @@ enum ConnectionAction {
         #[arg(long, value_parser = reason)]
         reason: String,
     },
+    /// Save the Alpaca paper connection's setup (paper only; safe to run again).
+    SavePaperSetup,
 }
 
 #[derive(Subcommand)]
@@ -402,7 +404,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{url}");
         }
         Command::Doctor => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let ok = api::doctor(&api).await;
             api.close().await;
             return Ok(passed(ok?));
@@ -419,25 +421,25 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     stop: approve_stop,
                     target2: approve_target2,
                 });
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = api::replay(&api, &fixture_dir, seed, variant, plan).await;
             api.close().await;
             result?;
         }
         Command::Receipt { run, .. } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = api::receipt(&api, run).await;
             api.close().await;
             result?;
         }
         Command::Reconcile { confirm } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let ok = api::reconcile(&api, confirm).await;
             api.close().await;
             return Ok(passed(ok?));
         }
         Command::Resume { account, reason } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = api::resume(&api, account, &reason).await;
             api.close().await;
             result?;
@@ -445,8 +447,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Connection {
             action: ConnectionAction::Switch { to, reason },
         } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = api::switch_connection(&api, &to, &reason).await;
+            api.close().await;
+            result?;
+        }
+        Command::Connection {
+            action: ConnectionAction::SavePaperSetup,
+        } => {
+            let api = api::Api::connect(&compose).await?;
+            let result = api::save_paper_setup(&api).await;
             api.close().await;
             result?;
         }
@@ -455,7 +465,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             all,
             action,
         } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = match action {
                 None => api::breaks(&api, account, all).await,
                 Some(BreaksAction::Dispose {
@@ -484,7 +494,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 },
         } => discover::run(connection, dry_run).await?,
         Command::Market { action } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = match action {
                 MarketAction::Universe {
                     action:
@@ -517,7 +527,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Live {
             action: LiveAction::Revoke { reason },
         } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let result = api::revoke_live(&api, &reason).await;
             api.close().await;
             result?;
@@ -527,7 +537,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             live::worker_health_local(&cfg.database_url).await?;
         }
         Command::WorkerHealth { local: false } => {
-            let api = api::Api::connect(&compose)?;
+            let api = api::Api::connect(&compose).await?;
             let ok = api::worker_health(&api).await;
             api.close().await;
             return Ok(passed(ok?));
@@ -749,6 +759,13 @@ mod tests {
         }
         assert!(full("alpaca", "short").is_err());
         assert!(parse(&["connection", "switch", "--to", "alpaca"]).is_err());
+        assert!(matches!(
+            parse(&["connection", "save-paper-setup"]),
+            Ok(Command::Connection {
+                action: ConnectionAction::SavePaperSetup
+            })
+        ));
+        assert!(parse(&["connection", "save-paper-setup", "--connection", "c1"]).is_err());
     }
 
     #[test]

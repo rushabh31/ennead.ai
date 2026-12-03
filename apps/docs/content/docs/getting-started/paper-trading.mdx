@@ -1,98 +1,125 @@
 ---
 title: Run with Alpaca paper trading
-description: Copy each block in order, from top to bottom. At the end the crew scans the market and trades your Alpaca paper account (fake money) with real market data.
+description: One command sets up the desk on your Alpaca paper account (fake money, real prices). The crew then scans the market every trading day.
 ---
 
 Paper trading uses Alpaca's paper account: real market prices, fake money. Nothing here can send a real-money order.
 
 This setup creates a **real workspace**: no recorded demo sessions, no synthetic symbols, only what Alpaca and the desk itself record. Nothing here promises a trade or a profit. The Alpaca screener, snapshot and asset endpoints the crew uses to find candidates have never been exercised against the real service. If the screener fails, the scan records it and carries on with the base list and your pins; if the asset list or the snapshots fail, the scan fails and is retried five minutes later.
 
-Run every block from the root of the repository, in one terminal, in order. Blocks 5 and 6 share shell variables, so keep the same terminal open from block 5 onwards.
-
 ## What you need
 
-- **Docker Desktop** (or Docker Engine) with Compose v2. Check: `docker compose version`.
-- **Rust stable** (install from rustup.rs). Check: `cargo --version`.
-- **Python 3** (preinstalled on macOS). Check: `python3 --version`.
+- **Docker Desktop**, installed and running. On Windows, use WSL2 with Docker Desktop's WSL integration turned on, and run every command from the WSL shell (Git Bash is not supported).
+- **The code**: `git clone https://github.com/rushabh31/ennead.ai.git`, or download the ZIP from GitHub and unzip it.
 - An **Alpaca paper** API key: sign in at alpaca.markets, switch to the **Paper** account, and generate an API key. Keep the key id and secret at hand.
+
+That is all. You do not need Rust, Python, Node, curl or openssl: Docker builds the desk.
 
 Orders fill only while the US market is open (9:30 to 16:00 New York time, weekdays).
 
-## 1. Get the code
+## Start it
+
+<Steps>
+<Step>
+
+### Open a terminal in the code folder
 
 ```bash
-git clone https://github.com/rushabh31/ennead.ai.git
 cd ennead.ai
 ```
 
-## 2. Create the installation (first time only)
+</Step>
+<Step>
+
+### Run one command
 
 ```bash
-cargo run -p deskctl --locked -- init
+./ennead paper
 ```
 
-It writes `deploy/.env` and random passwords under `deploy/secrets/`. If it says `refusing to overwrite an existing installation`, you already did this: go on.
+The first run builds the desk, which takes several minutes and a few GB of disk. Later runs take seconds.
 
-## 3. Save your Alpaca paper key
+</Step>
+<Step>
 
-Each command asks for one value and stores it in a file. Nothing is printed.
+### Paste your Alpaca paper key when asked
 
-```bash
-read -r -p "Alpaca PAPER key id: " K && printf '%s' "$K" > deploy/secrets/alpaca_key_id && unset K
-read -r -s -p "Alpaca PAPER secret: " S && echo && printf '%s' "$S" > deploy/secrets/alpaca_secret && unset S
-chmod 644 deploy/secrets/alpaca_key_id deploy/secrets/alpaca_secret
+It asks for the key id, then the secret. Nothing shows while you paste, and it prints only `saved`. The key goes into `deploy/secrets`, a private folder that git ignores. It is asked once; to replace it later, run `./ennead paper --new-key`.
+
+</Step>
+<Step>
+
+### Open the sign-in link it prints
+
+The link works once, for 24 hours. For a new one, run `./ennead open`.
+
+</Step>
+</Steps>
+
+`./ennead paper` is safe to run again at any time. It keeps your data and your key, rebuilds only what changed, and prints a fresh sign-in link.
+
+## What you will see
+
+At the end it prints:
+
+```text
+Your desk is running on your Alpaca PAPER account: real prices, fake money.
+Nothing here can send a real-money order.
+
+Open this link to sign in (it works once, for 24 hours):
+  http://127.0.0.1:8080/setup?token=...
+
+What happens now:
+- Before the US market opens each trading day (about 09:00 New York time) the crew scans
+  the market. The status card on the Desk shows what it found.
+- When a stock qualifies, the crew proposes a trade and waits for you to approve it.
+  Nothing is sent without your approval.
+- "No trade today" is the normal answer. Days without a trade are expected.
 ```
 
-The folder `deploy/secrets` is private to you (mode 0700) and ignored by git.
+Before that it shows the `doctor` report. A `market feed` row that is not ok while the market is closed is normal.
 
-## 4. Settings for paper trading
+## Everyday commands
 
-```bash
-cat >> deploy/.env <<'EOF'
-# Alpaca paper: real market data with the same paper key
-DESK_MARKET_DATA=paper
-ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
-ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_secret
-EOF
-```
+| Command | What it does |
+|---|---|
+| `./ennead status` | Is it running, is it healthy, and which mode it is in |
+| `./ennead logs` | Follow the logs (Ctrl-C to stop watching). Add a service name for one, for example `./ennead logs account-worker` |
+| `./ennead open` | Make a new sign-in link and open it in the browser |
+| `./ennead stop` | Stop the desk. Your data is kept |
+| `./ennead paper` | Start it again |
+| `./ennead ctl doctor` | Run a `deskctl` command inside the desk (here: the health report) |
+| `./ennead reset` | Delete the desk's data and start empty (asks you to type `DELETE MY DESK DATA`) |
+| `./ennead help` | List the commands |
 
-The paper overlay also turns on, by default, a real workspace (`DESK_WORKSPACE=real`), the crew's daily scan (`DESK_DISCOVERY=on`) and the per-bar scan of paper mandates (`DESK_MARKET_SCAN=paper`). `deploy/env.example` lists each with its "off" value.
+`reset` deletes every run and trade record in the desk. Alpaca keeps its own history, and `deploy/secrets` (your key and passwords) is kept. It is refused on an install with live trading set up. The database is shared by every copy of this project on the computer, so `reset` can also delete a database made from another copy.
 
-## 5. Build and start the desk
+## If something goes wrong
 
-The first build takes several minutes.
+Each error prints what happened and the one fix. The common ones:
 
-```bash
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
-```
+| You see | Do this |
+|---|---|
+| Docker is not installed | Install Docker Desktop from docker.com, start it, then run the command again. |
+| Docker is installed but not running | Start Docker Desktop, wait until it says it is running, then run the command again. |
+| Update Docker Desktop | Your Docker Compose is too old. Update Docker Desktop, then run the command again. |
+| Port 8080 is in use by ... | Stop that program, then run the command again. A leftover developer server (`scripts/dev-up.sh`) is the usual cause. The command never stops anything for you. |
+| Another copy of the desk is running from ... | Run `./ennead stop` in that folder first. |
+| This database was made by an older version | Go back to that version, or delete the desk data with `./ennead reset` and run `./ennead paper` again. |
+| The database on this computer belongs to another install | Use that copy of the project, or put back its `deploy/secrets` folder. |
+| `deploy/.env` or `deploy/secrets` is missing | Restore it from your copy. If there is no desk data to keep, remove the other one and run the command again. |
+| The switch keeps failing, with 401 or "forbidden" in the log | Alpaca refused the key. Run `./ennead paper --new-key` and check that it is a **paper** key. |
+| The switch is refused: open positions or orders | Close everything at the simulator first, then run the command again. |
+| This database holds the demo workspace and stays demo | See "Moving an existing install to a real workspace" below. |
+| Docker ran out of disk space | Free space in Docker Desktop (Settings, Resources, or "Clean up"), then run the command again. |
+| This step needs you at a terminal | Run the command yourself in a terminal window, not from a script. |
+| The sign-in link does not work | It works once. Run `./ennead open` for a new one. |
+| Orders never fill | The US market is closed, or the ticker's price is far from the order's limit. |
+| The Desk says no trade, day after day | The scan found no pair with an edge. That is the calibration bar working, not a fault. |
 
-Until block 7, the log of `account-worker` repeats `the Alpaca paper worker cannot start: account ... routes to simulator`. That is expected.
+Anything else: the command prints the failing step's own output. Run `./ennead logs` for more.
 
-## 6. Point the desk at your Alpaca paper account
-
-```bash
-until docker compose -f deploy/compose.yaml exec -T api deskctl health --local >/dev/null 2>&1; do sleep 2; done
-TOKEN=$(docker compose -f deploy/compose.yaml exec -T api deskctl session-token)
-ALPACA_ID=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/connections \
-  | python3 -c 'import sys,json; print(next(c["connection_id"] for c in json.load(sys.stdin)["items"] if c["broker"]=="alpaca" and c["environment"]=="paper"))')
-curl -s -o /dev/null -w "saved Alpaca paper setup: HTTP %{http_code}\n" -X PUT \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"environment":"Paper","alias":"Paper account","ref":"vault:broker/alpaca","endpoint":"https://paper-api.alpaca.markets"}' \
-  "http://127.0.0.1:8080/v1/connections/$ALPACA_ID"
-```
-
-You should see `saved Alpaca paper setup: HTTP 200`.
-
-## 7. Switch trading from the simulator to Alpaca paper
-
-```bash
-for i in 1 2 3 4 5 6; do
-  cargo run -q -p deskctl --locked -- connection switch --to alpaca --reason "paper trading" && break
-  echo "waiting for the worker to read the paper account, retrying in 10 s"; sleep 10
-done
-```
-
-## 8. Let the crew find the stocks
+## How the crew finds stocks
 
 You do not type a symbol list. Once per trading day, before the open, the crew:
 
@@ -113,34 +140,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml exec -
 
 **"No trade today"** is the normal answer. The Desk then reads something like "No trade today: none of 12 showed an edge". The desk never lowers its bar to find a trade. Days or weeks without one are possible.
 
-## 9. Check that everything is healthy
-
-```bash
-until cargo run -q -p deskctl --locked -- doctor | grep -q "gateway .*alpaca_paper"; do sleep 5; done
-cargo run -q -p deskctl --locked -- doctor
-```
-
-Every line should say `ok`, with `gateway ... alpaca_paper` and `market feed ... market`.
-
-## 10. Open the app
-
-```bash
-echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
-```
-
-Open the printed link. It signs this browser in for 12 hours; until then `http://127.0.0.1:8080` opens the desk directly. The link works only once.
-
-**Signed out later?** Make a new link (it works once, within 24 hours):
-
-```bash
-openssl rand -hex 32 > deploy/secrets/setup_token
-docker compose -f deploy/compose.yaml run --rm --no-deps migrate register-setup-token /run/secrets/setup_token
-echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
-```
-
-The desk now routes every order to your Alpaca paper account. You can follow orders and fills in Alpaca's paper dashboard too.
-
-## 11. Calibrations
+## Calibrations
 
 The daily scan runs the calibrations itself: a replay of each Market strategy over past sessions, kept only when it shows an edge after costs. A calibration with support is a **draft**: paper runs may use it. Pairs without support are listed on the Desk with the reason; that is the desk declining to trade them. To list them from the host:
 
@@ -152,17 +152,128 @@ In the app, **Strategy library** shows each strategy's calibrations. Each closed
 
 ## Moving an existing install to a real workspace
 
-An install made before the real workspace holds the **demo** workspace (recorded session R-1042, synthetic `SYN:KITE`, and any paper fills it made). It stays demo, with a banner on the Desk saying so, until you move it: `migrate` never converts it. Move it to a fresh database:
+An install made before the real workspace holds the **demo** workspace (recorded session R-1042, synthetic `SYN:KITE`, and any paper fills it made). It stays demo, with a banner on the Desk saying so, until you move it: `migrate` never converts it, and `./ennead paper` stops with "This database holds the demo workspace and stays demo".
+
+To keep a copy first, take a backup. Backup and restore are the two commands that still need Rust on your computer:
 
 ```bash
 cargo run -q -p deskctl --locked -- backup backups/before-real
-docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -v
+```
+
+Then delete the desk data and start again:
+
+```bash
+./ennead reset
+./ennead paper
+```
+
+Alpaca keeps its own paper history, and the new desk starts from the broker's current cash.
+
+## Manual setup
+
+For developers who want to run each step by hand. `./ennead paper` does all of this for you. These blocks need Rust and Python 3 on your computer, and must run from the root of the repository in one terminal, in order (blocks 5 and 6 share shell variables).
+
+<Accordions type="single">
+<Accordion title="Manual setup, block by block">
+
+**1. Get the code**
+
+```bash
+git clone https://github.com/rushabh31/ennead.ai.git
+cd ennead.ai
+```
+
+**2. Create the installation (first time only)**
+
+```bash
+cargo run -p deskctl --locked -- init
+```
+
+It writes `deploy/.env` and random passwords under `deploy/secrets/`. If it says `refusing to overwrite an existing installation`, you already did this: go on.
+
+**3. Save your Alpaca paper key**
+
+Each command asks for one value and stores it in a file. Nothing is printed.
+
+```bash
+read -r -p "Alpaca PAPER key id: " K && printf '%s' "$K" > deploy/secrets/alpaca_key_id && unset K
+read -r -s -p "Alpaca PAPER secret: " S && echo && printf '%s' "$S" > deploy/secrets/alpaca_secret && unset S
+chmod 644 deploy/secrets/alpaca_key_id deploy/secrets/alpaca_secret
+```
+
+The folder `deploy/secrets` is private to you (mode 0700) and ignored by git.
+
+**4. Settings for paper trading**
+
+```bash
+cat >> deploy/.env <<'EOF'
+# Alpaca paper: real market data with the same paper key
+DESK_MARKET_DATA=paper
+ALPACA_DATA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
+ALPACA_DATA_PAPER_SECRET_FILE=./secrets/alpaca_secret
+EOF
+```
+
+The paper overlay also turns on, by default, a real workspace (`DESK_WORKSPACE=real`), the crew's daily scan (`DESK_DISCOVERY=on`) and the per-bar scan of paper mandates (`DESK_MARKET_SCAN=paper`). `deploy/env.example` lists each with its "off" value.
+
+**5. Build and start the desk**
+
+The first build takes several minutes.
+
+```bash
 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
 ```
 
-`down -v` deletes the database volume (every run and trade record; the backup keeps them). Alpaca keeps its own paper history, and the new desk starts from the broker's current cash. Then repeat blocks 6, 7 and 10: the old sign-in link does not work on the new database.
+Until block 7, the log of `account-worker` repeats `the Alpaca paper worker cannot start: account ... routes to simulator`. That is expected.
 
-## Everyday commands
+**6. Point the desk at your Alpaca paper account**
+
+```bash
+until docker compose -f deploy/compose.yaml exec -T api deskctl health --local >/dev/null 2>&1; do sleep 2; done
+TOKEN=$(docker compose -f deploy/compose.yaml exec -T api deskctl session-token)
+ALPACA_ID=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/connections \
+  | python3 -c 'import sys,json; print(next(c["connection_id"] for c in json.load(sys.stdin)["items"] if c["broker"]=="alpaca" and c["environment"]=="paper"))')
+curl -s -o /dev/null -w "saved Alpaca paper setup: HTTP %{http_code}\n" -X PUT \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"environment":"Paper","alias":"Paper account","ref":"vault:broker/alpaca","endpoint":"https://paper-api.alpaca.markets"}' \
+  "http://127.0.0.1:8080/v1/connections/$ALPACA_ID"
+```
+
+You should see `saved Alpaca paper setup: HTTP 200`.
+
+**7. Switch trading from the simulator to Alpaca paper**
+
+```bash
+for i in 1 2 3 4 5 6; do
+  cargo run -q -p deskctl --locked -- connection switch --to alpaca --reason "paper trading" && break
+  echo "waiting for the worker to read the paper account, retrying in 10 s"; sleep 10
+done
+```
+
+**8. Check that everything is healthy**
+
+```bash
+until cargo run -q -p deskctl --locked -- doctor | grep -q "gateway .*alpaca_paper"; do sleep 5; done
+cargo run -q -p deskctl --locked -- doctor
+```
+
+Every line should say `ok`, with `gateway ... alpaca_paper` and `market feed ... market`.
+
+**9. Open the app**
+
+```bash
+echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+Open the printed link. It signs this browser in for 12 hours; until then `http://127.0.0.1:8080` opens the desk directly. The link works only once. To make a new one (it works once, within 24 hours):
+
+```bash
+openssl rand -hex 32 > deploy/secrets/setup_token
+docker compose -f deploy/compose.yaml run --rm --no-deps migrate register-setup-token /run/secrets/setup_token
+echo "Open: http://127.0.0.1:8080/setup?token=$(cat deploy/secrets/setup_token)"
+```
+
+**Everyday commands by hand**
 
 ```bash
 # status and logs
@@ -175,24 +286,19 @@ docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down
 
 # start again (the switch to Alpaca is remembered)
 docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml up -d --build
-```
 
-**Start over from an empty desk** (deletes every run and trade record, then repeat from block 5; the new database is a real workspace):
-
-```bash
+# start over from an empty desk: deletes every run and trade record, then repeat from block 5
 docker compose -f deploy/compose.yaml -f deploy/compose.paper-broker.yaml down -v
 ```
 
-## If something goes wrong
-
 | You see | Do this |
 |---|---|
-| `service "migrate" didn't complete ... exit 1` and `migration N was previously applied but has been modified` | The database was made by an older build. Start over (the block above), then block 5. |
+| `service "migrate" didn't complete ... exit 1` and `migration N was previously applied but has been modified` | The database was made by an older build. Start over (the last command above), then block 5. |
 | Block 7: `Save the Alpaca paper setup before switching to it.` | Block 6 did not print `HTTP 200`. Run block 6 again. |
 | Block 7 keeps waiting | `docker compose -f deploy/compose.yaml logs account-worker`: a key error means block 3 has a typo. Fix it, then repeat block 5. |
 | `doctor` shows `market feed` not ok | Block 4's data key lines are missing, or the market is closed. |
-| Orders never fill | The US market is closed, or the ticker's price is far from the order's limit. |
-| `migrate` log: `This database holds the demo workspace. It stays demo.` | The database predates the real workspace. See "Moving an existing install to a real workspace". |
-| The Desk says no trade, day after day | The scan found no pair with an edge. That is the calibration bar working, not a fault. |
+
+</Accordion>
+</Accordions>
 
 Next: [Run with Alpaca live trading](/docs/getting-started/live-trading) (real money).

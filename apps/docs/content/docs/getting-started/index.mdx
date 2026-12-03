@@ -11,10 +11,11 @@ Live trading is off by default and gated by an operator flag plus a multi-step u
 
 </Callout>
 
-## Two ways to run
+## Ways to run
 
 | Path | Use it for | Entry point |
 |---|---|---|
+| One command | Running the desk on your Alpaca paper account, then live, with only Docker installed: `./ennead paper`, `./ennead live` | [Alpaca paper](/docs/getting-started/paper-trading), then [Alpaca live](/docs/getting-started/live-trading) |
 | Host development | Working on the code: `cargo run`, `uv run`, `pnpm dev`, Postgres from Homebrew | [Quickstart](/docs/getting-started/quickstart) |
 | Compose stack | Running the desk as containers (Postgres, migrate, API with embedded UI, account worker, research worker) | [Run it locally](/docs/getting-started/run-locally), then [Alpaca paper](/docs/getting-started/paper-trading) and [Alpaca live](/docs/getting-started/live-trading) |
 
@@ -23,8 +24,8 @@ The base stack and the host path make a **demo** workspace (recorded sessions on
 <Cards>
   <Card title="Quickstart" href="/docs/getting-started/quickstart">The shortest real path to a running paper desk with fixtures.</Card>
   <Card title="Run it locally" href="/docs/getting-started/run-locally">Step by step with Docker Compose: mock UI, Simulator, real models, Alpaca paper, Alpaca live.</Card>
-  <Card title="Alpaca paper trading" href="/docs/getting-started/paper-trading">A real workspace on your Alpaca paper account, copy-paste blocks in order.</Card>
-  <Card title="Alpaca live trading" href="/docs/getting-started/live-trading">Real money behind every gate, starting with you approving each trade.</Card>
+  <Card title="Alpaca paper trading" href="/docs/getting-started/paper-trading">A real workspace on your Alpaca paper account with one command: `./ennead paper`. Needs Docker and an Alpaca paper key.</Card>
+  <Card title="Alpaca live trading" href="/docs/getting-started/live-trading">Real money behind every gate: `./ennead live` adds the worker, you unlock in the app. Never exercised against the real Alpaca service.</Card>
   <Card title="Installation" href="/docs/getting-started/installation">Prerequisites and the versions pinned in the repo.</Card>
   <Card title="Configuration" href="/docs/getting-started/configuration">Every environment variable the code reads, grouped by component, with defaults.</Card>
   <Card title="Project layout" href="/docs/getting-started/project-layout">The repository tree and what each path owns.</Card>

@@ -10,8 +10,8 @@ Pick the level you need. Each level builds on the one before it. Everything runs
 | 1. Mock UI | The whole Ennead UI with made-up data, no backend | Node + pnpm |
 | 2. Simulator (Compose) | The desk's services (API, worker, research crew, Postgres) on a **demo** workspace: recorded sessions and a built-in simulator | Docker, Rust |
 | 3. Real models | The research crew calls a real model (for example Groq) | Level 2 + a model API key |
-| 4. Alpaca paper | A **real** workspace: the crew scans the market daily and orders go to your Alpaca **paper** account (fake money): [its own page](/docs/getting-started/paper-trading) | Docker, Rust, Alpaca paper key |
-| 5. Alpaca live | **Real money.** Off by default and gated: [its own page](/docs/getting-started/live-trading) | Level 4 + Alpaca live key |
+| 4. Alpaca paper | A **real** workspace: the crew scans the market daily and orders go to your Alpaca **paper** account (fake money). One command: `./ennead paper` ([its own page](/docs/getting-started/paper-trading)) | Docker, Alpaca paper key |
+| 5. Alpaca live | **Real money.** Off by default and gated. One command adds the live worker: `./ennead live` ([its own page](/docs/getting-started/live-trading)) | Level 4 + Alpaca live key |
 
 Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints have never been exercised against the real service. Treat level 5 as an experiment with the smallest limits. Nothing here promises a trade or a profit.
 
@@ -20,7 +20,7 @@ Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints
 ## Before you start
 
 - **Docker Desktop** (or Docker Engine) with Compose v2: `docker compose version`.
-- **Rust stable** (`rustup`), for the `deskctl` command: `cargo --version`.
+- **Rust stable** (`rustup`), for the `deskctl` command at levels 2 and 3: `cargo --version`. Levels 4 and 5 need only Docker.
 - **Node 25 and pnpm** for the mock UI only: `pnpm --version`.
 - Clone the repo and run every command from its root.
 
@@ -118,10 +118,15 @@ Model calls cost money on your provider account. See [Model gateway](/docs/resea
 
 ## Level 4 and 5: Alpaca paper and live
 
-Each has its own copy-from-top-to-bottom page:
+Each is one command, run from the repository root, with its own page:
 
-- [Run with Alpaca paper trading](/docs/getting-started/paper-trading): fake money, real market prices.
-- [Run with Alpaca live trading](/docs/getting-started/live-trading): real money, after paper.
+```bash
+./ennead paper   # fake money, real market prices
+./ennead live    # real money, after paper; you still unlock live yourself in the app
+```
+
+- [Run with Alpaca paper trading](/docs/getting-started/paper-trading): what `./ennead paper` does, the everyday commands, and the manual steps.
+- [Run with Alpaca live trading](/docs/getting-started/live-trading): what `./ennead live` does, the unlock in the app, and how to stop.
 
 ## Developer setup without Docker
 

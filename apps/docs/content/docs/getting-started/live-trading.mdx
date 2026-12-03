@@ -1,6 +1,6 @@
 ---
 title: Run with Alpaca live trading (real money)
-description: Copy each block in order. Live trading sends real-money orders to your Alpaca live account, behind every safety gate. Start with you approving each trade.
+description: One command adds the live worker. You then unlock live yourself, in the app. Live trading sends real-money orders to your Alpaca live account, behind every safety gate.
 ---
 
 <Callout type="error" title="Real money, never exercised against the real service">
@@ -11,119 +11,115 @@ Alpaca live, live Target 2 and the Alpaca screener, snapshot and asset endpoints
 
 ## Before you start
 
-1. Finish [Run with Alpaca paper trading](/docs/getting-started/paper-trading) completely, and close at least one paper trade on Alpaca paper. Live access checks this paper record.
-2. For Market strategies (real quotes): a calibration needs **10 closed paper trades** before you can approve it for live. The Strategy library shows the count.
+1. Finish [Run with Alpaca paper trading](/docs/getting-started/paper-trading): `./ennead paper` must have run, and at least one paper trade must have closed on Alpaca paper. Live access checks this paper record.
+2. For Market strategies (real quotes): a calibration needs **10 closed paper trades** before you can approve it for live. The Strategy library shows the count. So on your first days it may be too early to unlock.
 3. An **Alpaca live** account with money in it, and a **live** API key (in Alpaca, switch to the live account and generate a key). It must not be your paper key; the desk refuses that.
 4. Live trading runs only while the US market is open.
 
-Run every block from the root of the repository, in order.
+## 1. Add the live worker
 
-## 1. Save your Alpaca live key
-
-```bash
-read -r -p "Alpaca LIVE key id: " K && printf '%s' "$K" > deploy/secrets/alpaca_live_key_id && unset K
-read -r -s -p "Alpaca LIVE secret: " S && echo && printf '%s' "$S" > deploy/secrets/alpaca_live_secret && unset S
-chmod 644 deploy/secrets/alpaca_live_key_id deploy/secrets/alpaca_live_secret
-```
-
-## 2. Check the live account, without trading
-
-Read-only: it reads the account, its configuration, positions and the market clock. It sends nothing and prints no key.
+Run it yourself, in a terminal:
 
 ```bash
-cargo run -q -p deskctl --locked -- live-check
+./ennead live
 ```
 
-It must end without an error: account `ACTIVE`, currency `USD`, `no_shorting` on, and no short position. Fix anything it reports in Alpaca first.
+It first shows:
 
-## 3. Turn on live trading in the settings
-
-```bash
-cat >> deploy/.env <<'EOF'
-# Alpaca live (real money)
-ALPACA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
-ALPACA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
-ALPACA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
-ALPACA_DATA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
-ALPACA_DATA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
-DESK_LIVE_TRADING=enabled
-EOF
+```text
+REAL MONEY. This sets up the worker that can send real orders to your Alpaca LIVE account.
+Alpaca live has never been exercised against the real service by this project.
+Treat the first sessions as tests: the smallest limits, one position, and you watching.
+This command does not unlock live trading. Only you can, in the app, by completing the
+five Live access steps and typing GO LIVE.
 ```
 
-`ALPACA_PAPER_KEY_ID_FILE` lets the live worker check that the live key is not the paper key.
+Then it:
 
-## 4. Start the desk with the live worker
+1. checks that paper trading works (otherwise: "Run ./ennead paper first");
+2. asks for your Alpaca **live** key id and secret (nothing shows while you paste) and refuses your paper key;
+3. reads the live account without trading (`live-check`: account `ACTIVE`, currency `USD`, `no_shorting` on, no short position). If that fails, it stops and nothing was started. Fix the problem in Alpaca first;
+4. asks about the operator flag (below);
+5. starts the live worker and shows the `doctor` and `worker-health` reports.
 
-This keeps the paper worker and adds the live worker.
+It never unlocks live, never fills in a live-access step, and never changes limits, authority, mandates, approvals or the live symbol list. To replace the live key later, run `./ennead live --new-key`.
 
-```bash
-docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml \
-  -f deploy/compose.live.yaml --profile live up -d --build
+### The operator flag
+
+The command shows exactly:
+
+```text
+The operator flag is OFF. The live worker will run exits-only: it can route stops, targets,
+time stops and a flatten for a live position that already exists, and never a new entry.
+
+Turning the flag on lets the desk send REAL-MONEY orders to Alpaca live once you have also
+completed the five Live access steps in the app and typed GO LIVE there.
+This has never been exercised against the real Alpaca service.
+
+To turn it on, type exactly:  ENABLE LIVE ORDERS
+To leave it off, press Enter.
+>
 ```
 
-## 5. Check the live rows
+Only the exact text `ENABLE LIVE ORDERS` turns it on. Anything else, a typo or lower case included, leaves it off. No option or environment variable can answer for you. The flag stays on across stops and restarts until you run `./ennead live off`. With the flag on and nothing else done, every live order is still refused: the unlock in the app is the real gate.
 
-```bash
-cargo run -q -p deskctl --locked -- doctor
-```
+## 2. Fill in live access, but do not unlock yet (you, in the browser)
 
-`live mode` should read the operator flag as on and live access as not ready yet. Everything else stays `ok`.
-
-## 6. Fill in live access, but do not unlock yet (you, in the browser)
-
-Open `http://127.0.0.1:8080`, sign in, and go to **Administration → Live access**. Do steps 1 to 4 only:
+Run `./ennead open` for a sign-in link, and go to **Administration → Live access**. Do steps 1 to 4 only:
 
 1. **Broker**: Broker **Alpaca**, Account alias `Main live account`, Credential reference `vault:broker/alpaca-live`. Save.
 2. **Paper proof**: nothing to fill in. It turns green on its own when a paper trade has closed on Alpaca paper.
 3. **Limits**: start tiny. For example Live allocation `500.00`, Planned loss per trade `5.00`, Gap stress limit `15.00`, Daily loss ceiling `20.00`. Save.
 4. **What the crew may do**: **Review every proposal** (you approve every trade). Authority expires: **At the end of this session**. Save.
 
-## 7. The stocks for live Market runs
+## 3. The stocks for live Market runs
 
 The live worker runs the same daily scan as paper and shows its ranked list on the live book, each candidate marked "in your live symbols" or not. The crew adds a symbol to the live list by itself, without locking live access again, only when a person approved a calibration for that symbol (and an approved strategy version) and the live limits are unchanged. Any other change to the live list, and any change to the live connection's scan rules (pins, excludes, filters), locks live access again until you type GO LIVE once more.
 
-So you need not type symbols. If you want specific stocks in the live list from the start, set them now, before GO LIVE (a later change re-locks):
+So you need not type symbols. If you want specific stocks in the live list from the start, set them now, before GO LIVE (a later change re-locks). This block needs `curl` and `python3`:
 
 ```bash
 TOKEN=$(docker compose -f deploy/compose.yaml exec -T api deskctl session-token)
 LIVE_ID=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/connections \
   | python3 -c 'import sys,json; print(next(c["connection_id"] for c in json.load(sys.stdin)["items"] if c["broker"]=="alpaca" and c["environment"]=="live"))')
-cargo run -q -p deskctl --locked -- market universe set --connection "$LIVE_ID" AAPL MSFT SPY
+./ennead ctl market universe set --connection "$LIVE_ID" AAPL MSFT SPY
 ```
 
-## 8. Unlock: type GO LIVE (you, in the browser)
+## 4. Unlock: type GO LIVE (you, in the browser)
 
 Back in **Live access**, step 5: type **GO LIVE** and confirm. The desk reads your live account once (id and cash) and records what it held at that moment.
 
-## 9. Approve what may trade live (you, in the browser)
+## 5. Approve what may trade live (you, in the browser)
 
 1. **Strategy library**: open the Market strategy you want, click **Approve for live**.
 2. In the same card, **Calibrations**: approve a calibration that shows support and at least 10 paper trades, by typing the phrase it shows.
 3. **Mandates**: create or edit the live mandate with that strategy, authority **Review every proposal**. Save mandate.
 
-## 10. Trade, and watch
+## 6. Trade, and watch
 
 With **Review every proposal**, the crew's scan proposes live trades on watched pairs (at most one per mandate, symbol and day) and you approve each one in the **Agent Room**; you can also start a Market run yourself from the **Desk**. Keep a terminal open:
 
 ```bash
-cargo run -q -p deskctl --locked -- worker-health
-cargo run -q -p deskctl --locked -- breaks
-docker compose -f deploy/compose.yaml logs -f account-worker-live
+./ennead ctl worker-health
+./ennead ctl breaks
+./ennead logs account-worker-live
 ```
 
 The app's health banner shows any live problem: an unprotected position, holdings that drifted from GO LIVE, or a venue that cannot be read. While any of those is open, new entries are refused; stops and exits still go out.
 
 ## How to stop
 
-```bash
-# Stop new entries now (stops, exits and closing an open position still go out):
-cargo run -q -p deskctl --locked -- live revoke --reason "end of session"
+Three ways, from gentle to hard:
 
-# Hard stop: stop the live worker. An open position then relies on its stop resting at Alpaca.
-docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live stop account-worker-live
-```
+| Command | What it does |
+|---|---|
+| `./ennead ctl live revoke --reason "end of session"` | New entries stop now. Stops, exits and closing an open position still go out. Live is locked until you type GO LIVE again. |
+| `./ennead live off` | Turns the operator flag off and restarts the API and the live worker. The worker runs exits-only: it still routes stops and exits for an open position, never a new entry. The flag is not a full kill switch. |
+| `./ennead stop` | The hard stop: stops the whole desk, live worker included. It asks you to type `STOP`. An open live position then relies only on the stop order resting at Alpaca. |
 
-To turn live off for good, delete the `DESK_LIVE_TRADING=enabled` line from `deploy/.env` and run block 4 again. A worker that still holds a live position keeps routing its stops and exits (exits-only mode).
+To stop only the live worker without a prompt (for example from a script), use the direct command from the [live runbook](https://github.com/rushabh31/ennead.ai/blob/main/docs/runbooks/live.md#kill-procedure).
+
+Starting the desk again on a live install (`./ennead paper` or `./ennead live`) restarts the live worker. It asks you to type `RESTART` first, because for a few seconds an open live position relies only on its resting stop.
 
 ## Autonomous live
 
@@ -140,6 +136,92 @@ The owner decided on 2026-12-02 that the crew's scan may start live runs by itse
 
 **When it trades:** a calibration from the daily scan is valid for 7 days, and live use needs a person-approved calibration that is still valid, so unattended live trading pauses until a person approves the next one. Most days the scan finds no pair with an edge and the Desk says no trade; that is the bar working.
 
-**Turn the live scan off** (a person then starts each live run): add `DESK_MARKET_SCAN_LIVE=paper` to `deploy/.env` and run block 4 again. Revoking live access (above) stops entries at once. The **hard stop** is stopping the live worker; open positions then rely on their stops resting at Alpaca.
+**Turn the live scan off** (a person then starts each live run): add `DESK_MARKET_SCAN_LIVE=paper` to `deploy/.env` and run `./ennead paper` again. Revoking live access (above) stops entries at once. The **hard stop** is stopping the live worker; open positions then rely on their stops resting at Alpaca.
+
+## If something goes wrong
+
+| You see | Do this |
+|---|---|
+| Run ./ennead paper first | Paper trading is not working yet. Run `./ennead paper` and check its report. |
+| That is your paper key | Generate a key in your Alpaca **live** account and run `./ennead live --new-key`. |
+| `live-check` fails, then "Fix this in Alpaca first. Nothing was started." | Fix what it names in Alpaca (account not ACTIVE, shorting allowed, a short position, a failed read), then run `./ennead live` again. |
+| This step needs you at a terminal | `./ennead live` has no unattended mode. Run it yourself in a terminal window. |
 
 See [docs/runbooks/live.md](https://github.com/rushabh31/ennead.ai/blob/main/docs/runbooks/live.md) for the full checklist and failure handling.
+
+## Manual setup
+
+For developers who want to run each step by hand. `./ennead live` does blocks 1 to 4 for you, and asks before it turns the flag on. These blocks need Rust on your computer.
+
+<Accordions type="single">
+<Accordion title="Manual setup, block by block">
+
+**1. Save your Alpaca live key**
+
+```bash
+read -r -p "Alpaca LIVE key id: " K && printf '%s' "$K" > deploy/secrets/alpaca_live_key_id && unset K
+read -r -s -p "Alpaca LIVE secret: " S && echo && printf '%s' "$S" > deploy/secrets/alpaca_live_secret && unset S
+chmod 644 deploy/secrets/alpaca_live_key_id deploy/secrets/alpaca_live_secret
+```
+
+**2. Check the live account, without trading**
+
+Read-only: it reads the account, its configuration, positions and the market clock. It sends nothing and prints no key.
+
+```bash
+cargo run -q -p deskctl --locked -- live-check
+```
+
+It must end without an error: account `ACTIVE`, currency `USD`, `no_shorting` on, and no short position. Fix anything it reports in Alpaca first.
+
+**3. Turn on live trading in the settings**
+
+```bash
+cat >> deploy/.env <<'EOF'
+# Alpaca live (real money)
+ALPACA_PAPER_KEY_ID_FILE=./secrets/alpaca_key_id
+ALPACA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
+ALPACA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
+ALPACA_DATA_LIVE_KEY_ID_FILE=./secrets/alpaca_live_key_id
+ALPACA_DATA_LIVE_SECRET_FILE=./secrets/alpaca_live_secret
+DESK_LIVE_TRADING=enabled
+EOF
+```
+
+`ALPACA_PAPER_KEY_ID_FILE` lets the live worker check that the live key is not the paper key. Leave out the `DESK_LIVE_TRADING=enabled` line to run the live worker exits-only.
+
+**4. Start the desk with the live worker**
+
+This keeps the paper worker and adds the live worker.
+
+```bash
+docker compose -f deploy/compose.yaml -f deploy/compose.build.yaml -f deploy/compose.paper-broker.yaml \
+  -f deploy/compose.live.yaml --profile live up -d --build
+```
+
+**5. Check the live rows**
+
+```bash
+cargo run -q -p deskctl --locked -- doctor
+```
+
+`live mode` should read the operator flag as on and live access as not ready yet. Everything else stays `ok`.
+
+**Watch and stop by hand**
+
+```bash
+cargo run -q -p deskctl --locked -- worker-health
+cargo run -q -p deskctl --locked -- breaks
+docker compose -f deploy/compose.yaml logs -f account-worker-live
+
+# Stop new entries now (stops, exits and closing an open position still go out):
+cargo run -q -p deskctl --locked -- live revoke --reason "end of session"
+
+# Hard stop: stop the live worker. An open position then relies on its stop resting at Alpaca.
+docker compose -f deploy/compose.yaml -f deploy/compose.live.yaml --profile live stop account-worker-live
+```
+
+To turn live off for good, delete the `DESK_LIVE_TRADING=enabled` line from `deploy/.env` and run block 4 again. A worker that still holds a live position keeps routing its stops and exits (exits-only mode).
+
+</Accordion>
+</Accordions>

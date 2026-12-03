@@ -40,7 +40,8 @@ No `deskctl` command unlocks live, sends an entry or enables live broker egress.
 Host commands that call the API (`doctor`, `replay`, `receipt`, `reconcile`, `resume`, `connection`, `breaks`, `market universe|status`, `live revoke`, `worker-health`) get a bearer token like this (`Api::connect` in `api.rs`):
 
 1. If `DESK_API_TOKEN` is set and non-empty, it is used as is.
-2. Otherwise `deskctl` runs `docker compose exec -T api deskctl session-token`, which prints a one-hour owner session minted inside the running API container. When the command ends, the session is logged out (`POST /v1/auth/logout`, best effort).
+2. Otherwise, inside the API container (the secret file `/run/secrets/db_api` exists), the session is minted in process and never printed. This is how `./ennead ctl ...` works.
+3. Otherwise `deskctl` runs `docker compose exec -T api deskctl session-token`, which prints a one-hour owner session minted inside the running API container. When the command ends, the session is logged out (`POST /v1/auth/logout`, best effort).
 
 The API base URL is `DESK_API_URL` (default `http://127.0.0.1:8080`). Requests answered with HTTP 429 are retried once a second, up to 30 times. POST requests carry a fresh `Idempotency-Key` of the form `deskctl-<uuid>`.
 
@@ -248,6 +249,14 @@ deskctl connection switch --to simulator --reason "Back to the local simulator."
 | `--reason <TEXT>` | 10 to 500 characters | Recorded with the switch. |
 
 It finds the connection with that `broker` in `GET /v1/connections` and calls `POST /v1/connections/{id}/activate`. The API refuses while positions, orders, reservations or critical breaks are open, and, for Alpaca, unless the paper account was read recently. See `deploy/compose.paper-broker.yaml` for the full Alpaca paper switch-on procedure, and [Brokers](/docs/trading/brokers).
+
+### connection save-paper-setup
+
+```bash
+deskctl connection save-paper-setup
+```
+
+Saves the Alpaca paper connection's setup draft (`PUT /v1/connections/{id}`: environment Paper, alias "Paper account", ref `vault:broker/alpaca`, endpoint `https://paper-api.alpaca.markets`). It takes no options and only ever selects the Alpaca paper connection. Safe to rerun. `./ennead paper` runs it before every switch, so the switch never fails with 409 for a missing draft.
 
 ### breaks
 

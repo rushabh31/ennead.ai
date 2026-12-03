@@ -1,0 +1,55 @@
+#!/bin/sh
+# Stub docker for tests/cli: records every argument list (calls.log) and environment (env.log)
+# under $STUB_DIR, and answers from canned text chosen by STUB_* variables.
+printf '%s\n' "$*" >>"$STUB_DIR/calls.log"
+{ echo "--- $*"; env; } >>"$STUB_DIR/env.log"
+
+case " $* " in
+  " info ") exit "${STUB_INFO_RC:-0}" ;;
+  " compose version --short ") echo "${STUB_COMPOSE_VERSION:-2.29.7}"; exit 0 ;;
+  " ps "*"publish=8080"*) [ -n "${STUB_PORT_HOLDER:-}" ] && echo "$STUB_PORT_HOLDER"; exit 0 ;;
+  " ps "*"service=account-worker-live"*) [ -n "${STUB_LIVE_CONTAINER:-}" ] && echo "$STUB_LIVE_CONTAINER"; exit 0 ;;
+  " ps "*) [ -n "${STUB_WORKDIRS:-}" ] && printf '%s\n' "$STUB_WORKDIRS"; exit 0 ;;
+  " build "*)
+    [ -n "${STUB_BUILD_OUT:-}" ] && echo "$STUB_BUILD_OUT"
+    exit "${STUB_BUILD_RC:-0}"
+    ;;
+  " run "*" init ")
+    # deskctl init: .env with image lines, the 0700 secrets directory and six secrets.
+    host=$(printf '%s\n' "$*" | sed -n 's/.*-v \([^ ]*\):\/deploy .*/\1/p')
+    mkdir -m 700 "$host/secrets" || exit 1
+    printf 'DESK_IMAGE=desk:local\nRESEARCH_IMAGE=desk-research:local\nPG_IMAGE=postgres:16@sha256:aa\nOLLAMA_IMAGE=ollama@sha256:bb\n' >"$host/.env"
+    for f in db_admin db_api db_worker db_research service_token setup_token; do echo "s-$f" >"$host/secrets/$f"; done
+    echo "http://127.0.0.1:8080/setup?token=init-token"
+    exit 0
+    ;;
+  " run "*" live-check "*)
+    echo "live account ...1234 ACTIVE"
+    exit "${STUB_LIVECHECK_RC:-0}"
+    ;;
+  " compose "*" up -d"*)
+    [ -n "${STUB_UP_OUT:-}" ] && echo "$STUB_UP_OUT"
+    exit "${STUB_UP_RC:-0}"
+    ;;
+  " compose "*" logs "*" migrate ") [ -n "${STUB_MIGRATE_LOG:-}" ] && echo "$STUB_MIGRATE_LOG"; exit 0 ;;
+  " compose "*" logs "*) echo "worker log line"; exit 0 ;;
+  " compose "*" health --local ") exit "${STUB_HEALTH_RC:-0}" ;;
+  " compose "*" deskctl doctor ")
+    if [ -f "$STUB_DIR/switched" ] || [ -n "${STUB_ON_PAPER:-}" ]; then kind=alpaca_paper; else kind=simulator; fi
+    echo "database schema  ok         version 35"
+    echo "gateway          ok         $kind, writer epoch 3"
+    echo "market feed      UNHEALTHY  alpaca_iex"
+    echo "live mode        ok         off, operator flag ${STUB_FLAG:-off}, live access not ready"
+    exit 1
+    ;;
+  " compose "*" connection save-paper-setup ") echo "saved"; exit 0 ;;
+  " compose "*" connection switch "*)
+    if [ -n "${STUB_SWITCH_OUT:-}" ]; then echo "$STUB_SWITCH_OUT" >&2; exit 1; fi
+    touch "$STUB_DIR/switched"
+    echo '{"changed": true}'
+    exit 0
+    ;;
+  " compose "*" register-setup-token "*) echo "setup token registered"; exit 0 ;;
+  " compose "*" ps --status running "*) [ -n "${STUB_RUNNING:-}" ] && printf '%s\n' "$STUB_RUNNING"; exit 0 ;;
+esac
+exit 0
