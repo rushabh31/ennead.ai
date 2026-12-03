@@ -106,7 +106,7 @@ check '[ "$(rc)" = 0 ]' "exit 0 without a terminal (got $(rc)): $(tail -3 "$T/ou
 check '! has "$T/calls.log" " init$"' "no init"
 check '! has "$T/out" "Key id"' "no key prompt"
 check 'every_compose_has "compose.paper-broker.yaml"' "same overlay list"
-check '! has "$T/calls.log" "connection switch"' "already on paper: no switch"
+check 'has "$T/calls.log" "connection switch --to alpaca"' "a rerun switches again (the API answers changed: false)"
 check '! has "$T/calls.log" compose.model-egress.yaml' "no model overlay without a model key"
 printf 'MODEL_GROQ_KEY_FILE=./secrets/model_groq\n' >>"$R/deploy/.env"
 : >"$T/calls.log"

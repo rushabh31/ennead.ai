@@ -240,7 +240,6 @@ wait_healthy() {
 # doctor exits non-zero on any unhealthy row (the market feed is not ok while the market is
 # closed), so its output is read and its exit code is not.
 doctor_text() { ctl doctor 2>&1; }
-on_alpaca_paper() { printf '%s\n' "$1" | grep -Eq '^gateway .*alpaca_paper,'; }
 
 new_link() {
   token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
@@ -297,11 +296,9 @@ paper_key() { # $1 = 1 to replace the key
   env_has ALPACA_DATA_PAPER_SECRET_FILE || env_set ALPACA_DATA_PAPER_SECRET_FILE ./secrets/alpaca_secret
 }
 
+# Saves the setup and switches every time: a switch to where the account already routes answers
+# "changed": false. (doctor's gateway row names the worker's lease, not the routing.)
 point_at_paper() {
-  if on_alpaca_paper "$(doctor_text)"; then
-    say "The desk already routes to Alpaca paper."
-    return 0
-  fi
   say "Pointing the desk at Alpaca paper..."
   ctl connection save-paper-setup >"$TMPD/save.log" 2>&1 || {
     cat "$TMPD/save.log" >&2
@@ -328,18 +325,8 @@ point_at_paper() {
   done
 }
 
-wait_paper_gateway() {
-  n=0
-  while :; do
-    report=$(doctor_text)
-    on_alpaca_paper "$report" && break
-    n=$((n + 1))
-    [ "$n" -lt 12 ] || {
-      printf '%s\n' "$report"
-      die "The desk does not route to Alpaca paper yet. Run ./ennead logs for more."
-    }
-    sleep 10
-  done
+show_health() {
+  report=$(doctor_text)
   say ""
   say "Health report:"
   printf '%s\n' "$report"
@@ -368,7 +355,7 @@ cmd_paper() {
   wait_healthy
   migrate_failure
   point_at_paper
-  wait_paper_gateway
+  show_health
   new_link
   cat <<'EOF'
 
@@ -420,7 +407,7 @@ cmd_live() {
   check_other_copy
   confirm_restart
   dc exec -T api deskctl health --local >/dev/null 2>&1 || die "The desk is not running. Run ./ennead paper first."
-  on_alpaca_paper "$(doctor_text)" || die "The desk does not route to Alpaca paper yet. Run ./ennead paper first."
+  paper_key_set || die "Set up paper trading first: run ./ennead paper."
 
   if [ "$new_key" = 0 ] && [ -s "$SEC/alpaca_live_key_id" ] && [ -s "$SEC/alpaca_live_secret" ]; then
     say "Alpaca live key found, keeping it."
