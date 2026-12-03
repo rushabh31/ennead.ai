@@ -89,6 +89,23 @@ fn from_row(r: sqlx::postgres::PgRow) -> Result<ConnectionDto, StorageError> {
     })
 }
 
+/// Whether the connection's account already routes to `target` (a switch there changes nothing).
+pub async fn routes_to(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    target: GatewayKind,
+) -> Result<bool, StorageError> {
+    let (account, env): (Uuid, String) = sqlx::query_as(
+        "SELECT a.account_id, a.environment::text FROM desk.account a
+           JOIN desk.broker_connection c USING (tenant_id, account_id, environment)
+          WHERE c.tenant_id = desk.current_tenant() AND c.connection_id = $1",
+    )
+    .bind(connection.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(gateway_for_account(tx, AccountId::from_uuid(account), env.parse()?).await? == target)
+}
+
 /// The venue an account's orders go to (SC-3). Withdrawn connections are ignored. A simulator
 /// connection wins over any other, so the seeded Alpaca placeholder never redirects an account to
 /// a venue: withdraw the simulator connection to switch. No connection means the simulator.
@@ -211,6 +228,9 @@ pub struct SwitchInput {
     pub user: UserId,
     pub idempotency_key: String,
     pub request_hash: String,
+    /// False when the caller skipped the venue read because the account already routed there:
+    /// the switch then refuses if routing changed in between (checked under the account lock).
+    pub fresh_read: bool,
 }
 
 fn conflict(message: impl Into<String>) -> StorageError {
@@ -428,6 +448,11 @@ async fn switch_tx(
     let env: Environment = env.parse()?;
     // Refuses a live account.
     let changed = gateway_for_account(tx, account, env).await? != target;
+    if changed && !input.fresh_read {
+        return Err(conflict(
+            "Order routing changed while this switch was checked. Try again.",
+        ));
+    }
     if changed {
         // F: the break that says the account is unserved on Alpaca paper resolves only once it
         // routes elsewhere, so it never holds back the way back to the simulator.

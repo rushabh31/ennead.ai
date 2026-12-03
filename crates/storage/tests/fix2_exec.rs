@@ -373,6 +373,7 @@ async fn concurrent_switches_to_alpaca_paper_admit_one_account(owner: PgPool) {
         user,
         idempotency_key: key.into(),
         request_hash: format!("h-{key}"),
+        fresh_read: true,
     };
     for round in 0..5 {
         let (ra, rb) = tokio::join!(

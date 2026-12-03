@@ -43,6 +43,7 @@ async fn switch(w: &World, broker: &str) -> Result<bool, String> {
         reason: "Switching the venue.".into(),
         user: w.seed.ids.user,
         request_hash: key.clone(),
+        fresh_read: true,
         idempotency_key: key,
     };
     switch_routing(&api, w.tenant(), input)

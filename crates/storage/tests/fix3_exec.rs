@@ -708,6 +708,7 @@ fn switch_input(
         user,
         idempotency_key: key.clone(),
         request_hash: format!("h-{key}"),
+        fresh_read: true,
     }
 }
 

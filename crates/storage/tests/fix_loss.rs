@@ -422,6 +422,7 @@ async fn an_account_with_shared_venue_fills_cannot_return_to_the_simulator(owner
             user: w.t.ids.user,
             idempotency_key: "switch-back".into(),
             request_hash: "h".into(),
+            fresh_read: true,
         },
     )
     .await;

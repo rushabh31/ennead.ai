@@ -229,6 +229,7 @@ async fn activate_connection(
         reason: body.reason,
         user: principal.user,
         idempotency_key: key.required()?,
+        fresh_read: true,
     };
     // A replay answers from the record, whatever the venue says today.
     let mut t = tx::scoped_read(&state.pool, principal.tenant).await?;
@@ -236,8 +237,17 @@ async fn activate_connection(
         return Ok(Json(done));
     }
     let target = connections::get(&mut t, input.connection).await?;
+    let gateway = connections::switch_target(&target)?;
+    // Already routed there: nothing switches, so no fresh venue read is needed (a worker with no
+    // run holds no lease and reads nothing). The switch below still answers changed: false.
+    let current = gateway == GatewayKind::AlpacaPaper
+        && connections::routes_to(&mut t, input.connection, gateway).await?;
     drop(t);
-    if connections::switch_target(&target)? == GatewayKind::AlpacaPaper {
+    let input = SwitchInput {
+        fresh_read: !current,
+        ..input
+    };
+    if gateway == GatewayKind::AlpacaPaper && !current {
         // V-11 (a second desk account on the install's Alpaca paper account) is refused inside
         // switch_routing's transaction. No transaction is held across a venue call.
         require_readable(&state, &principal, &target).await?;

@@ -275,3 +275,57 @@ async fn a_switch_to_alpaca_paper_held_by_another_account_is_refused(pool: PgPoo
         .unwrap();
     assert!(taken);
 }
+
+/// Re-activating the venue the account already routes to changes nothing, so it does not need a
+/// fresh worker read: a worker with no run holds no lease and reads nothing (./ennead paper rerun).
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn reactivating_the_current_route_needs_no_fresh_read(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    ready(&app).await;
+    let (status, body) = activate(&app, "alpaca", "switch-first", REASON).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    sqlx::query("DELETE FROM desk.broker_cursor WHERE stream = 'reconcile'")
+        .execute(&app.pool)
+        .await
+        .expect("stale read");
+    let (status, body) = activate(&app, "alpaca", "switch-again", REASON).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], false, "{body}");
+    assert_eq!(switches(&app).await, 1);
+}
+
+/// The skipped read is re-checked under the account lock: when routing moved away in between, the
+/// switch is refused, never made without a fresh read.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_skipped_read_never_switches_routing(pool: PgPool) {
+    let app = TestApp::new(pool).await;
+    draft(&app, "alpaca", "Paper", PAPER_API).await;
+    let id = tile(&app, "alpaca")
+        .await
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let ids = &app.seeded.ids;
+    let input = storage::connections::SwitchInput {
+        connection: domain::ids::ConnectionId::from_uuid(id.parse().unwrap()),
+        reason: REASON.into(),
+        user: ids.user,
+        idempotency_key: "switch-skipped".into(),
+        request_hash: "h-switch-skipped".into(),
+        fresh_read: false,
+    };
+    // Still routed to the simulator: this is a change, and no read vouched for it.
+    let error = storage::connections::switch_routing(&app.pool, ids.tenant, input)
+        .await
+        .expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("changed while this switch was checked"),
+        "{error}"
+    );
+    assert_eq!(simulator_status(&app).await, "paper_tested");
+    assert_eq!(switches(&app).await, 0);
+}
