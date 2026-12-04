@@ -741,3 +741,210 @@ async fn a_following_live_mandate_is_scanned_only_with_both_settings(pool: PgPoo
         assert!(report.started.is_empty(), "{mode:?} {flag}: {report:?}");
     }
 }
+
+// S1 (plan 2026-12-04): the selection funnel. A scan "no" is archived with its pair codes when
+// its outcome changed; a started run writes its own row with `run_id` and every pair.
+
+impl Desk {
+    /// `(bar, qualified, reason_code, pairs, run_id is set)` of every funnel row, as `desk_worker`.
+    async fn funnel(&self) -> Vec<(i32, bool, Option<String>, serde_json::Value, bool)> {
+        let mut r = tx::scoped(&self.worker, self.t.ids.tenant).await.unwrap();
+        sqlx::query_as(
+            "SELECT bar, qualified, reason_code, pairs, run_id IS NOT NULL
+               FROM desk.selection_funnel ORDER BY bar, recorded_at",
+        )
+        .fetch_all(&mut *r)
+        .await
+        .unwrap()
+    }
+
+    /// Closed bar `i` (a breakout above every earlier high) and a quote one second before `at`.
+    async fn bar_and_quote(&self, symbol: &str, i: i64, at: DateTime<Utc>) {
+        let px = dec!(189.50) + rust_decimal::Decimal::from(i - 29) * dec!(0.10);
+        self.bar_at(symbol, i, at, px).await;
+    }
+
+    /// Closed bar `i` at `px` and a quote one second before `at`.
+    async fn bar_at(&self, symbol: &str, i: i64, at: DateTime<Utc>, px: rust_decimal::Decimal) {
+        let open: DateTime<Utc> = "2026-12-01T14:30:00Z".parse().unwrap();
+        let start = open + Duration::minutes(i);
+        let mut w = tx::scoped(&self.worker, self.t.ids.tenant).await.unwrap();
+        md::record_bars(
+            &mut w,
+            self.connection(),
+            &[MarketBar {
+                symbol: symbol.into(),
+                start,
+                open: px - dec!(0.05),
+                high: px + dec!(0.05),
+                low: px - dec!(0.10),
+                close: px,
+                volume: dec!(1000),
+                trade_count: Some(10),
+                vwap: Some(px),
+                received_at: start + Duration::minutes(1),
+                feed: "iex".into(),
+            }],
+            at,
+        )
+        .await
+        .unwrap();
+        let ts = at - Duration::seconds(1);
+        md::record_quotes(
+            &mut w,
+            self.connection(),
+            &[MarketQuote {
+                symbol: symbol.into(),
+                bid: px - dec!(0.03),
+                ask: px + dec!(0.04),
+                bid_size: dec!(2),
+                ask_size: dec!(3),
+                venue_ts: ts,
+                received_at: ts,
+                feed: "iex".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        w.commit().await.unwrap();
+    }
+}
+
+async fn scan_at(d: &Desk, port: &dyn ScanPort, at: DateTime<Utc>) -> ScanReport {
+    let r = scan(
+        &d.worker,
+        d.t.ids.tenant,
+        d.connection(),
+        ScanMode::Paper,
+        false,
+        port,
+        at,
+    )
+    .await
+    .unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    r
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn market_scan_archives_a_no_only_when_its_codes_change(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "auto_paper").await;
+    // No stored calibration: every scored pair is NO_MODEL_SUPPORT, so the scan says no.
+    let port = StoragePort::new(d.worker.clone(), strategies(), false);
+    let first = scan_at(&d, &port, now()).await;
+    assert!(first.started.is_empty());
+    assert_eq!(first.archived, 1);
+    let rows = d.funnel().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (bar, qualified, reason, pairs, run) = &rows[0];
+    assert_eq!((*bar, *qualified, *run), (29, false, false));
+    assert!(reason.is_some());
+    let pairs = pairs.as_array().unwrap();
+    assert!(!pairs.is_empty());
+    assert!(pairs
+        .iter()
+        .all(|p| p["strategy_version"].is_string() && p["code"].is_string()));
+    // A repeated poll of the same bar: nothing.
+    assert_eq!(scan_at(&d, &port, now()).await.archived, 0);
+    // The same outcome on the next bar: nothing.
+    let next = now() + Duration::minutes(1);
+    d.bar_and_quote("AAPL", 30, next).await;
+    assert_eq!(
+        scan_at(&d, &port, next).await.archived,
+        0,
+        "{:?}",
+        d.funnel().await
+    );
+    assert_eq!(d.funnel().await.len(), 1);
+    // A changed code (a down bar ends the breakout, so its pairs no longer signal): a second
+    // row. (A paper mandate is widened to every approved Market version, so editing its pinned
+    // list would change no pair.)
+    let later = next + Duration::minutes(1);
+    d.bar_at("AAPL", 31, later, dec!(189.00)).await;
+    assert_eq!(
+        scan_at(&d, &port, later).await.archived,
+        1,
+        "{:?}",
+        d.funnel().await
+    );
+    let rows = d.funnel().await;
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [29, 31]);
+    assert_ne!(rows[1].3, rows[0].3);
+    // Measured volume (plan S1): one symbol scanned at every bar to the close of a 60-minute
+    // window with an unchanged outcome adds no row.
+    let mut at = later;
+    for i in 32..92 {
+        at += Duration::minutes(1);
+        d.bar_and_quote("AAPL", i, at).await;
+        scan_at(&d, &port, at).await;
+    }
+    let total = d.funnel().await.len();
+    println!("S1 measured: {total} funnel rows for 63 scanned bars of one symbol");
+    // Changes only, never one row per bar.
+    assert!(total < 20, "{:?}", d.funnel().await);
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn market_scan_started_run_row_carries_its_run_and_every_pair(pool: PgPool) {
+    let d = desk(pool, &["AAPL"], "auto_paper").await;
+    // The pairs a "no" sees, for comparison (the start below scores the same versions).
+    let plain = StoragePort::new(d.worker.clone(), strategies(), false);
+    let verdict = plain
+        .verdict(d.t.ids.tenant, d.t.ids.mandate, "AAPL", now())
+        .await
+        .unwrap();
+    assert!(!verdict.qualified);
+    let mut port = StoragePort::new(d.worker.clone(), strategies(), false);
+    port.scoring = Arc::new(TestCalibration);
+    struct Always<'a>(&'a StoragePort);
+    #[async_trait]
+    impl ScanPort for Always<'_> {
+        async fn would_qualify(
+            &self,
+            _: TenantId,
+            _: MandateId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+
+        async fn start(
+            &self,
+            tenant: TenantId,
+            input: StartMarketRunInput,
+            at: DateTime<Utc>,
+        ) -> Result<MarketRunStart, StorageError> {
+            self.0.start(tenant, input, at).await
+        }
+    }
+    let report = scan_at(&d, &Always(&port), now()).await;
+    assert_eq!(report.started.len(), 1, "{report:?}");
+    let rows = d.funnel().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (bar, qualified, reason, pairs, run) = &rows[0];
+    assert!(*run && *qualified && reason.is_none());
+    assert_eq!(*bar, 30, "the run's own bar");
+    let versions = |v: &serde_json::Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["strategy_version"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let seen: Vec<String> = verdict
+        .pairs
+        .iter()
+        .map(|p| p.strategy_version.clone())
+        .collect();
+    assert_eq!(versions(pairs), seen);
+    let run_id: uuid::Uuid = sqlx::query_scalar("SELECT run_id FROM desk.selection_funnel")
+        .fetch_one(&d.owner)
+        .await
+        .unwrap();
+    let workflow: uuid::Uuid = sqlx::query_scalar("SELECT run_id FROM desk.workflow_run")
+        .fetch_one(&d.owner)
+        .await
+        .unwrap();
+    assert_eq!(run_id, workflow);
+}

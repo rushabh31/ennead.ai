@@ -307,8 +307,30 @@ impl DataHttp {
                 })
             }
         }
+        if let Some((_, asked)) = query.iter().find(|(k, _)| *k == "feed") {
+            check_feed(path, asked, &body)?;
+        }
         serde_json::from_str(&quote_numbers(&body))
             .map_err(|e| BrokerError::SchemaDrift(format!("GET {path}: {e}")))
+    }
+}
+
+/// B1 (§3A, 3C): a reply that names a feed other than the one requested is out of scope, never
+/// data. A reply that names no feed is taken as the feed requested.
+fn check_feed(path: &str, asked: &str, body: &str) -> Result<(), BrokerError> {
+    #[derive(Deserialize)]
+    struct FeedTag {
+        feed: Option<serde_json::Value>,
+    }
+    let named = serde_json::from_str::<FeedTag>(body)
+        .ok()
+        .and_then(|t| t.feed);
+    match named {
+        Some(serde_json::Value::String(f)) if f == asked => Ok(()),
+        None => Ok(()),
+        Some(other) => Err(BrokerError::Scope(format!(
+            "GET {path}: reply names feed {other} but feed {asked:?} was requested"
+        ))),
     }
 }
 

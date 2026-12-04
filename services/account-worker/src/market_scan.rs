@@ -13,19 +13,22 @@
 //! The scan adds no live path: a started run still goes through the live gate at submission, T1
 //! and send, which all fail closed.
 //!
-//! An idle minute writes nothing: the dry [`ScanPort::would_qualify`] runs first and only a run
-//! that would select a pair is started (`trigger = "scan"`, `StoredOrNone` scoring, idempotency
-//! key `scan:{mandate_id}:{symbol}:{session_date}:{bar}`).
+//! The dry [`ScanPort::verdict`] runs first and only a run that would select a pair is started
+//! (`trigger = "scan"`, `StoredOrNone` scoring, idempotency key
+//! `scan:{mandate_id}:{symbol}:{session_date}:{bar}`). A "no" is archived in
+//! `desk.selection_funnel` (S1) with its per-pair codes, but only when the outcome changed since
+//! the last row of that mandate, symbol and day, so an idle minute normally writes nothing.
 use crate::ingest::IngestConfig;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::enums::{Authority, Environment};
-use domain::ids::{ConnectionId, MandateId, TenantId};
+use domain::ids::{AccountId, ConnectionId, MandateId, TenantId};
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
+use storage::funnel::{self, FunnelRow};
 use storage::market_data as md;
-use storage::market_runs::{self, MarketRunStart, StartMarketRunInput};
+use storage::market_runs::{self, MarketRunStart, ScanVerdict, StartMarketRunInput};
 use storage::scoring::{ScoringSource, StoredOrNone};
 use storage::{research, tx, StorageError};
 
@@ -86,6 +89,28 @@ pub trait ScanPort: Send + Sync {
         input: StartMarketRunInput,
         now: DateTime<Utc>,
     ) -> Result<MarketRunStart, StorageError>;
+
+    /// The verdict with its per-pair codes (S1). Default: `would_qualify` with no codes.
+    async fn verdict(
+        &self,
+        tenant: TenantId,
+        mandate: MandateId,
+        symbol: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScanVerdict, StorageError> {
+        Ok(ScanVerdict {
+            qualified: self.would_qualify(tenant, mandate, symbol, now).await?,
+            reason_code: None,
+            pairs: Vec::new(),
+            inputs: serde_json::json!({}),
+        })
+    }
+
+    /// Archives a scan "no" in its own short transaction; `false`: unchanged since the last row.
+    /// Default: writes nothing.
+    async fn archive(&self, _tenant: TenantId, _row: &FunnelRow) -> Result<bool, StorageError> {
+        Ok(false)
+    }
 }
 
 /// Production port: C2's `would_qualify` and `start_market_run`.
@@ -186,6 +211,16 @@ impl ScanPort for StoragePort {
         symbol: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
+        Ok(self.verdict(tenant, mandate, symbol, now).await?.qualified)
+    }
+
+    async fn verdict(
+        &self,
+        tenant: TenantId,
+        mandate: MandateId,
+        symbol: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScanVerdict, StorageError> {
         // Overnight-paper design 10: the scan never starts an overnight run for a live account.
         let state = {
             let mut t = tx::scoped_read(&self.pool, tenant).await?;
@@ -199,10 +234,15 @@ impl ScanPort for StoragePort {
                 manifests.as_deref(),
             ) {
                 tracing::warn!(%mandate, "scan refused: a live mandate allows an overnight version");
-                return Ok(false);
+                return Ok(ScanVerdict {
+                    qualified: false,
+                    reason_code: Some("OVERNIGHT_NOT_PAPER".into()),
+                    pairs: Vec::new(),
+                    inputs: serde_json::json!({}),
+                });
             }
         }
-        market_runs::would_qualify(
+        market_runs::evaluate_for_scan(
             &self.pool,
             tenant,
             mandate,
@@ -211,6 +251,13 @@ impl ScanPort for StoragePort {
             now,
         )
         .await
+    }
+
+    async fn archive(&self, tenant: TenantId, row: &FunnelRow) -> Result<bool, StorageError> {
+        let mut t = tx::scoped(&self.pool, tenant).await?;
+        let wrote = funnel::archive(&mut t, row).await?;
+        t.commit().await?;
+        Ok(wrote)
     }
 
     async fn start(
@@ -270,6 +317,8 @@ pub struct ScanReport {
     pub skipped_mandates: u32,
     /// Starts that failed; the scan carries on with the next mandate.
     pub errors: Vec<String>,
+    /// Scan "no" rows written to the selection funnel (S1).
+    pub archived: u32,
 }
 
 /// One (mandate, symbol) to evaluate at the newest closed bar.
@@ -277,6 +326,11 @@ struct Candidate {
     mandate: MandateId,
     symbol: String,
     key: String,
+    account: AccountId,
+    environment: Environment,
+    session_date: chrono::NaiveDate,
+    /// The newest closed bar, minutes after the open.
+    bar: i32,
 }
 
 /// Called by the ingest loop after a poll that stored at least one new closed bar for the
@@ -344,14 +398,41 @@ pub async fn scan(
     for (_, candidates) in plan {
         for c in candidates {
             report.evaluated += 1;
-            let qualifies = match port.would_qualify(tenant, c.mandate, &c.symbol, now).await {
-                Ok(q) => q,
+            let verdict = match port.verdict(tenant, c.mandate, &c.symbol, now).await {
+                Ok(v) => v,
                 Err(e) => {
                     report.errors.push(format!("{}: {e}", c.key));
                     continue;
                 }
             };
-            if !qualifies {
+            if !verdict.qualified {
+                // A started run writes its own row (inside its start); a "no" is written here.
+                let row = FunnelRow {
+                    mandate_id: c.mandate,
+                    account_id: c.account,
+                    environment: c.environment,
+                    symbol: c.symbol.clone(),
+                    session_date: c.session_date,
+                    bar: c.bar,
+                    scan_key: c.key.clone(),
+                    qualified: false,
+                    codes_digest: funnel::codes_digest(
+                        &verdict.pairs,
+                        false,
+                        verdict.reason_code.as_deref(),
+                    ),
+                    reason_code: verdict.reason_code,
+                    pairs: serde_json::json!(verdict.pairs),
+                    inputs: verdict.inputs,
+                    run_id: None,
+                    as_of: now,
+                };
+                match port.archive(tenant, &row).await {
+                    Ok(true) => report.archived += 1,
+                    Ok(false) => {}
+                    // The archive is a record, never a gate: the scan carries on.
+                    Err(e) => report.errors.push(format!("{} (funnel): {e}", c.key)),
+                }
                 continue;
             }
             let input = StartMarketRunInput {
@@ -456,6 +537,10 @@ async fn plan(
                 key,
                 mandate,
                 symbol,
+                account: state.account_id,
+                environment: state.environment,
+                session_date: session.date,
+                bar: index as i32,
             });
         }
         if !candidates.is_empty() {

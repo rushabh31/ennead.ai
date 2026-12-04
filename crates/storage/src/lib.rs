@@ -25,6 +25,7 @@ pub mod desk_status; // real desk P0 (C2)
 pub mod discovery; // real desk P0 (C1)
 pub mod dispatch; // B1
 pub mod fill_quality; // firm review #4
+pub mod funnel; // rust design W0 stub, S1
 pub mod guards; // BE-GUARDS
 pub mod identity; // D
 pub mod lease; // B1
@@ -37,12 +38,15 @@ pub mod market_data; // BE-MARKET
 pub mod market_proposal; // BE-MARKET4
 pub mod market_runs; // BE-MARKET
 pub mod market_tape; // BE-MARKET4
+pub mod missed; // rust design W0 stub, S3
 pub mod model_routing; // B4 (Ennead model routing)
 pub mod orders; // B2
 pub mod orders_bulk; // BE-GUARDS
 pub mod orders_read; // BE-ROOM
 pub mod plan_options; // Ennead_8 A3
 pub mod pooled_calibration; // firm review #2, D-P (paper only)
+pub mod position_agent; // rust design wave 3, P1
+pub mod position_commands; // rust design W0 stub, S4
 pub mod positions; // B1
 pub mod profiles; // D
 pub mod providers; // D
@@ -50,12 +54,14 @@ pub mod receipts; // G
 pub mod reconcile; // B1
 pub mod research; // A
 pub mod research_read; // BE-ROOM
+pub mod risk_decision; // rust design W0 stub, S2
 pub mod run_evidence; // Ennead_8 A3
 pub mod run_session; // overnight paper N-D (stub by N-P0)
 pub mod runs_read; // D
 pub mod runs_room; // BE-ROOM
 pub mod scan; // LS2
 pub mod scoring; // BE-MARKET
+pub mod sectors; // rust design wave 2, K1
 pub mod settlement; // G
 pub mod spread; // finding edge P0 (stub), C
 pub mod strategy_approval; // FIX-APPROVE

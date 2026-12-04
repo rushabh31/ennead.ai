@@ -124,6 +124,9 @@ export function makeReal(mock: { override: (operation: any, change: (body: any) 
   mock.override('getLatestOpportunities', () => REAL_OPPORTUNITIES);
   mock.override('getDeskStatus', (b) => ({ ...REAL_DESK_STATUS, as_of: b.as_of }));
   mock.override('getDiscovery', (b) => ({ ...b, scan: REAL_SCAN }));
+  // the demo's passed-on rows (rustDesign) are demo data: a real workspace's come from its own scans
+  mock.override('listSelectionFunnel', () => ({ items: [], next_cursor: null }));
+  mock.override('listMissedOpportunities', () => ({ items: [], next_cursor: null }));
 }
 
 export function discovery(w: World): Record<string, Handler> {

@@ -3151,3 +3151,406 @@ REVOKE ALL ON desk.pooled_calibration FROM PUBLIC;
 REVOKE ALL ON desk.pooled_calibration FROM desk_api, desk_worker, desk_research;
 GRANT SELECT, INSERT ON desk.pooled_calibration TO desk_worker;
 GRANT SELECT ON desk.pooled_calibration TO desk_api;
+-- @migration 0043_selection_funnel.sql
+-- 0043: selection funnel (Rust design §5, 20 DoD; plan 2026-12-04 W0/S1). One row per mandate,
+-- symbol, session date and bar where the scan's verdict changed: a scan "no" with its per-pair
+-- codes, or the candidate record of a run that did start (run_id set). `scan_key` is a plain
+-- column: a review mandate reuses one day key across bars, so it cannot be the key.
+-- `pairs` is the PairOutcome list, `inputs` the features, spread and quote age it saw (money as
+-- Decimal strings). `codes_digest` = sha256 of the sorted `strategy_version:code` list plus
+-- `qualified`; a row is written only when it differs from the latest one of that mandate, symbol
+-- and session date. Append-only: the app roles hold SELECT and INSERT, never UPDATE or DELETE.
+CREATE TABLE IF NOT EXISTS desk.selection_funnel (
+    tenant_id uuid NOT NULL,
+    funnel_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    mandate_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    environment desk.environment NOT NULL,
+    symbol text NOT NULL,
+    session_date date NOT NULL,
+    bar integer NOT NULL CHECK (bar BETWEEN 0 AND 389),
+    scan_key text NOT NULL,
+    qualified boolean NOT NULL,
+    reason_code text,
+    pairs jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(pairs) = 'array'),
+    inputs jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(inputs) = 'object'),
+    codes_digest text NOT NULL CHECK (codes_digest LIKE 'sha256:%'),
+    run_id uuid,
+    as_of timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, funnel_id),
+    UNIQUE (tenant_id, mandate_id, symbol, session_date, bar),
+    FOREIGN KEY (tenant_id, mandate_id) REFERENCES desk.mandate,
+    FOREIGN KEY (tenant_id, account_id, environment) REFERENCES desk.account,
+    FOREIGN KEY (tenant_id, run_id) REFERENCES desk.workflow_run
+);
+CREATE INDEX IF NOT EXISTS selection_funnel_by_account
+    ON desk.selection_funnel (tenant_id, account_id, session_date DESC, symbol, bar);
+
+ALTER TABLE desk.selection_funnel ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.selection_funnel FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.selection_funnel;
+CREATE POLICY tenant_scope ON desk.selection_funnel
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.selection_funnel FROM PUBLIC;
+REVOKE ALL ON desk.selection_funnel FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.selection_funnel TO desk_api, desk_worker;
+-- @migration 0044_risk_decision.sql
+-- 0044: risk decision (Rust design §7, 13; plan 2026-12-04 W0/S2). One row per sizing at a site
+-- that writes a decision or a refusal (never a size preview), also when denied: the quantity,
+-- the binding cap, every cap's quantity (`caps`: a JSON object of snake_case Binding name to
+-- whole shares, e.g. {"cash":1999,"planned_loss":1000,"stress":400}), the sizing input (money as
+-- Decimal strings) and the gate refusal if any. `risk_decision_id` is generated and is never put
+-- in a trace event payload (seed-42 replays must stay identical). Append-only.
+CREATE TABLE IF NOT EXISTS desk.risk_decision (
+    tenant_id uuid NOT NULL,
+    risk_decision_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    run_id uuid NOT NULL,
+    decision_id uuid,
+    authorized boolean NOT NULL,
+    quantity bigint NOT NULL CHECK (quantity >= 0),
+    binding text,
+    caps jsonb NOT NULL CHECK (jsonb_typeof(caps) = 'object'),
+    inputs jsonb NOT NULL CHECK (jsonb_typeof(inputs) = 'object'),
+    gate_code text,
+    gate_message text,
+    policy_digest text NOT NULL,
+    as_of timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, risk_decision_id),
+    FOREIGN KEY (tenant_id, run_id) REFERENCES desk.workflow_run,
+    FOREIGN KEY (tenant_id, decision_id) REFERENCES desk.decision
+);
+CREATE INDEX IF NOT EXISTS risk_decision_by_decision
+    ON desk.risk_decision (tenant_id, decision_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS risk_decision_by_run
+    ON desk.risk_decision (tenant_id, run_id, recorded_at DESC);
+
+ALTER TABLE desk.risk_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.risk_decision FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.risk_decision;
+CREATE POLICY tenant_scope ON desk.risk_decision
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.risk_decision FROM PUBLIC;
+REVOKE ALL ON desk.risk_decision FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.risk_decision TO desk_api, desk_worker;
+-- @migration 0045_missed_opportunity.sql
+-- 0045: missed-opportunity ledger (Rust design §3B, 6, 8, 16E-13; plan 2026-12-04 W0/S3). One row
+-- per entry intent that ended unsent, written where the expired or revoked entry is disposed of:
+-- the last refusal code of its attempts, how many send attempts were held (`refusals`), the entry
+-- cap (the decision's limit price), the mandate's slippage tolerance and the last quote seen
+-- (NULL when there was none). Prices use the desk's numeric(24,8) money scale. Keyed on the
+-- intent, so it is written once. Append-only.
+CREATE TABLE IF NOT EXISTS desk.missed_opportunity (
+    tenant_id uuid NOT NULL,
+    intent_id uuid NOT NULL,
+    run_id uuid NOT NULL,
+    decision_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    environment desk.environment NOT NULL,
+    symbol text NOT NULL,
+    code text NOT NULL
+        CHECK (code IN ('SKIPPED_PRICE','STALE_DATA','BID_AT_STOP','ENTRY_EXPIRED')),
+    entry_cap numeric(24,8) NOT NULL CHECK (entry_cap > 0),
+    max_slippage_bp numeric(24,8) NOT NULL CHECK (max_slippage_bp >= 0),
+    bid numeric(24,8),
+    ask numeric(24,8),
+    quote_at timestamptz,
+    refusals integer NOT NULL CHECK (refusals >= 0),
+    at timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, intent_id),
+    FOREIGN KEY (tenant_id, account_id, environment) REFERENCES desk.account,
+    FOREIGN KEY (tenant_id, run_id) REFERENCES desk.workflow_run
+);
+CREATE INDEX IF NOT EXISTS missed_opportunity_by_account
+    ON desk.missed_opportunity (tenant_id, account_id, at DESC);
+
+ALTER TABLE desk.missed_opportunity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.missed_opportunity FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.missed_opportunity;
+CREATE POLICY tenant_scope ON desk.missed_opportunity
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.missed_opportunity FROM PUBLIC;
+REVOKE ALL ON desk.missed_opportunity FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.missed_opportunity TO desk_api, desk_worker;
+-- @migration 0046_position_command.sql
+-- 0046: operator position commands, paper only (Rust design §16C, 16D, 16F, 16G; plan 2026-12-04
+-- W0/S4). desk.position_command: one append-only row per accepted or refused command; the
+-- environment CHECK keeps it paper (live episodes are 403 LIVE_DISABLED at the API, decision D4).
+-- `requested_qty` / `requested_percent_bp` are the user's request (NULL when the action has none);
+-- `accepted_start_qty` is the held quantity the command was accepted against and
+-- `desired_residual_qty` what should remain once it completes (NULL for a refused command).
+-- desk.position_command_event: append-only status rows per command. desk.position_episode gains
+-- the controller (agent | human) and an epoch bumped by TakeControl / ResumeAuto, so a command or
+-- agent exit issued under an older epoch is stale. Commands only ever reduce a position.
+-- The command's foreign key names the episode's own account and environment, so the paper CHECK
+-- below also holds for the episode: a command can never name a live episode.
+ALTER TABLE desk.position_episode DROP CONSTRAINT IF EXISTS position_episode_book_key;
+ALTER TABLE desk.position_episode ADD CONSTRAINT position_episode_book_key
+    UNIQUE (tenant_id, episode_id, account_id, environment);
+
+CREATE TABLE IF NOT EXISTS desk.position_command (
+    tenant_id uuid NOT NULL,
+    command_id uuid NOT NULL,
+    episode_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    environment desk.environment NOT NULL CHECK (environment = 'paper'),
+    action text NOT NULL
+        CHECK (action IN ('TakeProfitQty','TakeProfitPercent','CloseAll','TakeControl','ResumeAuto')),
+    requested_qty bigint CHECK (requested_qty > 0),
+    requested_percent_bp integer CHECK (requested_percent_bp BETWEEN 1 AND 10000),
+    accepted_start_qty bigint CHECK (accepted_start_qty >= 0),
+    desired_residual_qty bigint CHECK (desired_residual_qty >= 0),
+    remainder_owner text NOT NULL CHECK (remainder_owner IN ('agent','human')),
+    actor_user_id uuid NOT NULL,
+    clicked_at timestamptz NOT NULL,
+    accepted_at timestamptz,
+    request_hash text NOT NULL,
+    idempotency_key text NOT NULL,
+    controller_epoch integer NOT NULL CHECK (controller_epoch >= 0),
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, command_id),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, episode_id, account_id, environment)
+        REFERENCES desk.position_episode (tenant_id, episode_id, account_id, environment),
+    FOREIGN KEY (tenant_id, account_id, environment) REFERENCES desk.account,
+    CHECK (desired_residual_qty <= accepted_start_qty)
+);
+CREATE INDEX IF NOT EXISTS position_command_by_episode
+    ON desk.position_command (tenant_id, episode_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS desk.position_command_event (
+    tenant_id uuid NOT NULL,
+    command_id uuid NOT NULL,
+    seq integer NOT NULL CHECK (seq > 0),
+    status text NOT NULL
+        CHECK (status IN ('Accepted','Working','PartFilled','Completed','Expired','AlreadyFlat',
+                          'Rejected','Reconciling')),
+    detail jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(detail) = 'object'),
+    at timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, command_id, seq),
+    FOREIGN KEY (tenant_id, command_id) REFERENCES desk.position_command
+);
+
+ALTER TABLE desk.position_episode ADD COLUMN IF NOT EXISTS controller text NOT NULL DEFAULT 'agent'
+    CHECK (controller IN ('agent','human'));
+ALTER TABLE desk.position_episode ADD COLUMN IF NOT EXISTS controller_epoch integer NOT NULL DEFAULT 0
+    CHECK (controller_epoch >= 0);
+
+ALTER TABLE desk.position_command ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.position_command FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.position_command;
+CREATE POLICY tenant_scope ON desk.position_command
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+ALTER TABLE desk.position_command_event ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.position_command_event FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.position_command_event;
+CREATE POLICY tenant_scope ON desk.position_command_event
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.position_command, desk.position_command_event FROM PUBLIC;
+REVOKE ALL ON desk.position_command, desk.position_command_event
+    FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.position_command, desk.position_command_event TO desk_api, desk_worker;
+-- @migration 0047_position_agent.sql
+-- 0047: the paper position agent (Rust design §8A–8C; plan 2026-12-04 D2 b, P1).
+-- desk.position_episode gains `position_generation`, bumped by a trigger whenever the held
+-- quantity, the state, the pinned exit policy or the controller epoch changes (a fill, a raised
+-- stop, a change of control). The agent's intent names the generation of the frame it decided on;
+-- an older one is refused 409. Callers can never set the column: the trigger owns it.
+-- desk.position_agent_intent: one append-only row per accepted agent exit intent (a queued sell or
+-- a raised stop), keyed by the worker's idempotency key, so a repeat returns the same receipt.
+-- Refusals store nothing. The episode foreign key names its own account and environment and the
+-- environment CHECK keeps it paper: an intent can never name a live episode.
+ALTER TABLE desk.position_episode ADD COLUMN IF NOT EXISTS position_generation bigint NOT NULL
+    DEFAULT 0 CHECK (position_generation >= 0);
+
+CREATE OR REPLACE FUNCTION desk.position_episode_generation() RETURNS trigger
+LANGUAGE plpgsql SET search_path = desk, pg_temp AS $$
+BEGIN
+    NEW.position_generation := OLD.position_generation
+        + CASE WHEN NEW.held_qty IS DISTINCT FROM OLD.held_qty
+                 OR NEW.state IS DISTINCT FROM OLD.state
+                 OR NEW.exit_policy IS DISTINCT FROM OLD.exit_policy
+                 OR NEW.controller_epoch IS DISTINCT FROM OLD.controller_epoch
+               THEN 1 ELSE 0 END;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION desk.position_episode_generation() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS position_episode_generation ON desk.position_episode;
+CREATE TRIGGER position_episode_generation
+    BEFORE UPDATE ON desk.position_episode
+    FOR EACH ROW EXECUTE FUNCTION desk.position_episode_generation();
+
+CREATE TABLE IF NOT EXISTS desk.position_agent_intent (
+    tenant_id uuid NOT NULL,
+    idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 200),
+    episode_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    environment desk.environment NOT NULL CHECK (environment = 'paper'),
+    policy_id text NOT NULL
+        CHECK (policy_id IN ('exit-all/v1','trim/v1','tighten-to-breakeven/v1')),
+    fraction_bp integer CHECK (fraction_bp IN (2500, 5000, 7500)),
+    position_generation bigint NOT NULL CHECK (position_generation >= 0),
+    request_hash text NOT NULL,
+    status text NOT NULL CHECK (status IN ('Queued','StopRaised')),
+    intent_id uuid,
+    quantity bigint CHECK (quantity > 0),
+    stop_from numeric(18,2),
+    stop_to numeric(18,2),
+    reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 200),
+    requested_at timestamptz NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, episode_id, account_id, environment)
+        REFERENCES desk.position_episode (tenant_id, episode_id, account_id, environment),
+    CHECK ((status = 'Queued') = (intent_id IS NOT NULL AND quantity IS NOT NULL)),
+    CHECK ((status = 'StopRaised') = (stop_from IS NOT NULL AND stop_to IS NOT NULL AND stop_to > stop_from))
+);
+CREATE INDEX IF NOT EXISTS position_agent_intent_by_episode
+    ON desk.position_agent_intent (tenant_id, episode_id, recorded_at);
+
+ALTER TABLE desk.position_agent_intent ENABLE ROW LEVEL SECURITY;
+ALTER TABLE desk.position_agent_intent FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_scope ON desk.position_agent_intent;
+CREATE POLICY tenant_scope ON desk.position_agent_intent
+    USING (tenant_id = desk.current_tenant())
+    WITH CHECK (tenant_id = desk.current_tenant());
+
+REVOKE ALL ON desk.position_agent_intent FROM PUBLIC;
+REVOKE ALL ON desk.position_agent_intent FROM desk_api, desk_worker, desk_research;
+GRANT SELECT, INSERT ON desk.position_agent_intent TO desk_api, desk_worker;
+-- @migration 0048_sector_map.sql
+-- 0048: the person-kept sector map and the sector cap (plan 2026-12-04-rust-design-rebuild §2 D10 (a);
+-- spec §7 "sector caps"). One row per symbol of the base list (`market::discovery::BASE_UNIVERSE`),
+-- GICS sector names; the broad index funds, the bond fund and the gold fund have no GICS sector and
+-- carry an explicit non-GICS bucket. Every row is a DRAFT (`reviewed_by` NULL): a person checks it,
+-- and a later change is a new migration. A symbol with no row is its own sector.
+--
+-- Global reference data (no tenant column, so no RLS), read-only to the app roles. desk_mcp reads it
+-- through the grants `.claude/mcp/postgres.sh` applies.
+
+CREATE TABLE IF NOT EXISTS desk.sector_map (
+    symbol text PRIMARY KEY CHECK (symbol ~ '^[A-Z]{1,5}([.][A-Z]{1,2})?$'),
+    sector text NOT NULL CHECK (sector <> ''),
+    source text NOT NULL CHECK (source <> ''),
+    reviewed_by text NULL
+);
+
+INSERT INTO desk.sector_map (symbol, sector, source) VALUES
+    ('SPY', 'Broad Index', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('QQQ', 'Broad Index', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('IWM', 'Broad Index', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('DIA', 'Broad Index', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('TLT', 'Fixed Income', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('GLD', 'Commodities', 'draft 2026-12-03: not a GICS sector, unverified'),
+    ('XLB', 'Materials', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLC', 'Communication Services', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLE', 'Energy', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLF', 'Financials', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLI', 'Industrials', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLK', 'Information Technology', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLP', 'Consumer Staples', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLRE', 'Real Estate', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLU', 'Utilities', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLV', 'Health Care', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('XLY', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector of the fund''s index, unverified'),
+    ('AAPL', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ABBV', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ABT', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ACN', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ADBE', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AMAT', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AMD', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AMGN', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AMT', 'Real Estate', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AMZN', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ANET', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AVGO', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('AXP', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BA', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BAC', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BKNG', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BLK', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BMY', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('BRK.B', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('C', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('CAT', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('CMCSA', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('COF', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('COP', 'Energy', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('COST', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('CRM', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('CSCO', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('CVX', 'Energy', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('DE', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('DHR', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('DIS', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('GE', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('GEV', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('GILD', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('GOOGL', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('GS', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('HD', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('IBM', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('INTC', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('INTU', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ISRG', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('JNJ', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('JPM', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('KO', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('LIN', 'Materials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('LLY', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('LOW', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('LRCX', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MA', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MCD', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MDT', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('META', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MRK', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MS', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MSFT', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('MU', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('NEE', 'Utilities', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('NFLX', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('NOW', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('NVDA', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('ORCL', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PANW', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PEP', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PFE', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PG', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PLTR', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('PM', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('QCOM', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('RTX', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('SCHW', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('T', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('TMO', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('TMUS', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('TSLA', 'Consumer Discretionary', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('TXN', 'Information Technology', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('UBER', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('UNH', 'Health Care', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('UNP', 'Industrials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('V', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('VZ', 'Communication Services', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('WFC', 'Financials', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('WMT', 'Consumer Staples', 'draft 2026-12-03: GICS sector from recall, unverified'),
+    ('XOM', 'Energy', 'draft 2026-12-03: GICS sector from recall, unverified')
+ON CONFLICT (symbol) DO NOTHING;
+
+REVOKE ALL ON desk.sector_map FROM PUBLIC;
+REVOKE ALL ON desk.sector_map FROM desk_api, desk_worker, desk_research;
+GRANT SELECT ON desk.sector_map TO desk_api, desk_worker;

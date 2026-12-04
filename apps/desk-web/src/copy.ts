@@ -261,6 +261,12 @@ export const copy = {
       LIVE_LOCKED: 'Live access is locked',
       NEEDS_APPROVAL: 'Needs a person to approve its calibration for live',
       suspended: 'Suspended: results diverged from the calibration',
+      OVERNIGHT_NOT_PAPER: 'Overnight holds are paper only',
+      // missed opportunities (MissedCode): an entry the desk held back and let expire
+      SKIPPED_PRICE: 'The ask moved past your entry limit',
+      STALE_DATA: 'The quote was too old to send the entry',
+      BID_AT_STOP: 'The bid was at or below the stop',
+      ENTRY_EXPIRED: 'The entry expired before it could be sent',
     } as Record<string, string>,
     skipOther: (code: string) => `Skipped (${code})`,
     expectedLabel: 'expected, after costs, from history',

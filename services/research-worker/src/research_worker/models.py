@@ -158,6 +158,8 @@ type EventType = Literal[
     "writer.fenced",
     "clock.changed",
     "break.dispositioned",
+    "entry.skipped",
+    "operator.command",
 ]
 
 

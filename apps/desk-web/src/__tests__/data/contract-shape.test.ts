@@ -276,6 +276,12 @@ async function scenario(mock: Mock) {
   await post('reconcileAccount', a, {});
   await post('setAccountEgress', a, { enable: true, disposition: 'checked after restore' });
   await get('listAccountBreaks', a, { status: 'all' });
+  await get('listSelectionFunnel', a);
+  await get('listMissedOpportunities', a);
+  await get('getOutcomes', a);
+  const episode = { episodeId: '00000000-0000-4000-8000-0000000000e1' };
+  await get('listOperatorCommands', episode);
+  await post('submitOperatorCommand', episode, { action: 'CloseAll' }, { headers: { 'idempotency-key': 'drift-1' }, status: 404 });
   await post('setBreakDisposition', { accountId, breakId: 'b1' }, { disposition: 'acknowledged', reason: 'seen by operator' });
   await get('getModelCheck', { checkId });
   await post('pauseAccount', a, { reason: 'drift test' });

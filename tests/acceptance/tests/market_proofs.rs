@@ -209,9 +209,10 @@ async fn client_of(w: &World, kind: &str, qty: i64) -> String {
 async fn paper_desk(owner: PgPool) -> World {
     let w = world(owner).await;
     route_paper_to_alpaca(&w).await;
+    // Capital 5,000: the 40% sector cap (2,000) leaves room for the 10 AAPL shares.
     for sql in [
         "UPDATE desk.account SET created_at = '2026-11-01T00:00:00Z'",
-        "UPDATE desk.mandate_version SET strategy_version_ids =
+        "UPDATE desk.mandate_version SET capital_usd = 5000, strategy_version_ids =
            ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
            policy = jsonb_set(jsonb_set(policy, '{trading_window}',
              '{\"start_et\":\"00:00\",\"end_et\":\"23:59\"}'), '{allowed_symbols}', '[\"AAPL\"]')",
@@ -730,7 +731,7 @@ async fn market_live_proof(owner: PgPool) {
         tenant,
         user,
         LiveLimits {
-            capital: dec!(1000),
+            capital: dec!(2500),
             planned_loss: dec!(25),
             stress_limit: dec!(55),
             daily_loss: dec!(100),
@@ -877,7 +878,7 @@ async fn market_live_proof(owner: PgPool) {
     assert_eq!(status, 200, "{view}");
     assert_eq!(view["live_eligible"], true, "{view}");
 
-    // A human-approved Market entry, sized within the live limits (capital 1,000 -> 5 shares).
+    // A human-approved Market entry, sized within the live limits (capital 2,500 -> 40% sector cap 1,000 -> 5 shares).
     let out = start_live("proof-live-0001").await;
     assert_eq!(out.status, "Review ready", "{out:?}");
     let decision = out.decision_id.expect("a decision");

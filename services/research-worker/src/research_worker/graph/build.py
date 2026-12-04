@@ -84,8 +84,18 @@ UPSTREAM_ROLES = {
     "portfolio_planner": ["strategy_selector", "challenger"],
 }
 TOOL_NAMES = ("score", "size_preview", "scenario")
-# The roles that call a model on a Market run (mirrors the desk's `research::MARKET_ROLES`).
+# The roles that call a model on a Market run (mirrors the desk's `usage::market_roles`). Live
+# keeps the News analyst only; on paper the crew adds typed observations (user, 2026-12-03, D7 b),
+# within the desk's $5.00/day Market model cap. Rust still scores, sizes and decides either way.
 MARKET_ROLES = ("news_analyst",)
+# Technical and Quant join once the desk serves Market feature and scenario ids for them to cite.
+PAPER_MARKET_ROLES = ("news_analyst", "challenger")
+
+
+def market_roles(environment: str) -> tuple[str, ...]:
+    return PAPER_MARKET_ROLES if environment == "paper" else MARKET_ROLES
+
+
 # Why a Market role made no model call, as the code the desk turns into the lane's line.
 NO_CALL_CODES = {
     "BUDGET_EXHAUSTED": "budget_exhausted",
@@ -212,7 +222,12 @@ class Nodes:
         features: list[FeatureSet] = []
         if not ctx.is_market and ctx.fixture is not None:
             evidence = self.api.get_snapshot_evidence(ctx.tenant_id, snapshot_id, refresh_ids)
-            evidence = [e for e in evidence if e.ref in ctx.snapshot.evidence_refs]
+            # pinned AND known by the decision time: a pin the desk got wrong never reaches a model
+            evidence = [
+                e
+                for e in evidence
+                if e.ref in ctx.snapshot.evidence_refs and e.known_at <= ctx.snapshot.as_of
+            ]
             session = load_session(self.gateway.settings.fixtures_dir, ctx.fixture)
             features = [
                 self.api.get_snapshot_features(
@@ -351,47 +366,79 @@ class Nodes:
 
     def market(self, state: dict, ctx: RunContext, config: RunnableConfig) -> dict:
         """A Market run (FIX3-NEWS). The server already scored, sized, gated and decided it at
-        start (or abstained it); role output here is commentary and evidence only. Only the News
-        analyst calls a model, on the vendor news pinned in the run's snapshot. Nothing here
-        proposes, sizes, scores or abstains: a refused or failed call is logged and the job ends,
-        so a model's text can never change the run. Every other role's lane already says why it
-        makes no call (the desk writes those lines at start)."""
+        start (or abstained it); role output here is commentary and evidence only. On a live run
+        only the News analyst calls a model, on the vendor news pinned in the run's snapshot; on
+        a paper run the crew (`PAPER_MARKET_ROLES`) adds typed observations of the run's facts.
+        Nothing here proposes, sizes, scores or abstains: a refused or failed call is logged (and
+        its reason recorded) and the job ends, so a model's text can never change the run."""
         done = {"terminal_reason": "MARKET_COMMENTARY", "revision": 1}
-        for role in MARKET_ROLES:
+        roles: list[str] = []
+        for role in market_roles(ctx.environment):
             profile = next((p for p in ctx.profiles if p.role == role), None)
-            if not ctx.snapshot.evidence_refs or profile is None:
-                # the desk wrote this lane's reason at start
+            news = role == "news_analyst"
+            if profile is None or (news and not ctx.snapshot.evidence_refs):
+                # the desk wrote the News analyst's reason at start; a crew lane has none yet
                 log.info("market run %s: no %s call (no pinned news or profile)", ctx.run_id, role)
+                if not news:
+                    self.no_model_call(ctx, role, "profile_revoked")
                 continue
-            if uses_fixture(profile):
+            if uses_fixture(profile) and news:
                 # a fixture-credential profile: the desk wrote this lane's reason at start
                 log.info("market run %s: %s uses the fixture provider", ctx.run_id, role)
                 continue
-            if self.gateway.settings.provider == "fixture":
-                # a real profile, but this worker replays fixtures: only it knows, so it says so
+            if uses_fixture(profile) or self.gateway.settings.provider == "fixture":
+                # the fixture provider has no recording for a Market run: say so, by code
                 self.no_model_call(ctx, role, "fixture_provider")
                 continue
-            deadline = self.gateway.clock() + DEFAULT_DEADLINE_MS / 1000
+            roles.append(role)
+        deadline = self.gateway.clock() + DEFAULT_DEADLINE_MS / 1000
+        # reserve every role's worst case before any call (spec 9); a refused one abstains alone
+        callers: list[str] = []
+        for role in roles:
             try:
-                if not [
+                if role == "news_analyst" and not [
                     s
                     for s in stories_for(self.api, ctx, role)
                     if s.evidence_ref in ctx.snapshot.evidence_refs
                 ]:
                     log.info("market run %s: the snapshot's news is no longer served", ctx.run_id)
                     continue
-                output, meta = self.call(ctx, role, config, deadline=deadline)
-                self.append(ctx, output, meta, config, {})
+                if self.gateway.stored_result(ctx, role, NODE_OF_ROLE[role]) is None:
+                    self.gateway.reserve(ctx, role, NODE_OF_ROLE[role])
+                callers.append(role)
             except Abstain as e:
-                log.warning("market run %s: %s made no model call: %s", ctx.run_id, role, e)
-                code = NO_CALL_CODES.get(e.reason_code)
-                if code is not None:
-                    self.no_model_call(ctx, role, code)
+                self.market_refusal(ctx, role, e)
             except ApiError as e:
                 if e.status >= 500:
                     raise  # transient: the job is retried; stored results are reused
                 log.warning("market run %s: the desk refused %s: %s", ctx.run_id, role, e)
+                if role != "news_analyst":
+                    # a crew lane has no start line: every exit leaves its reason
+                    self.no_model_call(ctx, role, "provider_outage")
+        event_ids: dict[str, str] = {}
+        for role in callers:
+            try:
+                output, meta = self.call(ctx, role, config, deadline=deadline)
+                self.append(ctx, output, meta, config, event_ids)
+            except Abstain as e:
+                self.market_refusal(ctx, role, e)
+            except ApiError as e:
+                if e.status >= 500:
+                    raise  # transient: the job is retried; stored results are reused
+                log.warning("market run %s: the desk refused %s: %s", ctx.run_id, role, e)
+                if role != "news_analyst":
+                    # a crew lane has no start line: every exit leaves its reason
+                    self.no_model_call(ctx, role, "provider_outage")
         return done
+
+    def market_refusal(self, ctx: RunContext, role: str, e: Abstain) -> None:
+        """A Market role that made no model call abstains alone; the run is never touched."""
+        log.warning("market run %s: %s made no model call: %s", ctx.run_id, role, e)
+        code = NO_CALL_CODES.get(e.reason_code)
+        if code is None and role != "news_analyst":
+            code = "provider_outage"  # a crew lane has no start line: always leave a reason
+        if code is not None:
+            self.no_model_call(ctx, role, code)
 
     def no_model_call(self, ctx: RunContext, role: str, code: str) -> None:
         """Records why a Market role made no call; a refusal is logged, never fatal."""
@@ -692,6 +739,7 @@ class Nodes:
             and e.category == "issuer_release"
             and e.syndicated_of is None
             and e.ref in ctx.snapshot.evidence_refs
+            and e.known_at <= ctx.snapshot.as_of
         ]
         if not refs:
             raise Abstain("NO_ELIGIBLE_SCORE", "no confirmed evidence supports the selection")

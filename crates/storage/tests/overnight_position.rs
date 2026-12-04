@@ -156,7 +156,7 @@ async fn desk(owner: PgPool) -> Desk {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE desk.mandate_version SET strategy_version_ids =
+        "UPDATE desk.mandate_version SET capital_usd = 5000, strategy_version_ids =
            ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
            policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\",\"MSFT\"]')",
     )

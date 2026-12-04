@@ -10,7 +10,7 @@ use chrono::{DateTime, Days, NaiveDate, Utc};
 use domain::enums::{Environment, RunStatus};
 use domain::error::{ApiError, ErrorCode};
 use domain::fixture::SessionFixture;
-use domain::ids::{AccountId, ConnectionId, RunId, TradeId};
+use domain::ids::{AccountId, ConnectionId, MandateId, RunId, TradeId};
 use domain::money::{fmt2, serde_money2, Currency};
 use domain::time::bar_time;
 use market::session::SessionState;
@@ -1091,6 +1091,190 @@ pub async fn performance(
         unallocated_research: unallocated,
         pending_cost_attempts: pending,
         by_strategy,
+    })
+}
+
+/// OpenAPI `OutcomeStats` (G1, Rust design §17; report only, decision D9 (a)).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeStatsDto {
+    /// Null on the account total.
+    pub mandate_id: Option<MandateId>,
+    pub closed_positions: i64,
+    pub wins: i64,
+    #[serde(with = "serde_money2")]
+    pub net: Decimal,
+    /// Ratios render with 6 dp half-even; null when the denominator is zero.
+    pub win_rate: Option<String>,
+    pub win_rate_lower_bound: Option<String>,
+    pub above_half: Option<bool>,
+    pub eligible: i64,
+    pub filled: i64,
+    pub abstained: i64,
+    pub fill_rate: Option<String>,
+    pub abstention_rate: Option<String>,
+    #[serde(with = "serde_money2::option")]
+    pub net_per_opportunity: Option<Decimal>,
+}
+
+/// OpenAPI `OutcomeReport`: one account, so one book (paper or live; there is no shadow book).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeReportDto {
+    pub environment: Environment,
+    pub z_one_sided: String,
+    pub total: OutcomeStatsDto,
+    pub by_mandate: Vec<OutcomeStatsDto>,
+}
+
+/// One-sided 95% critical value: the existing `norm_inv(0.95)`, never a 6 dp literal.
+fn z95() -> Decimal {
+    calibration::stats::bonferroni_z(Decimal::new(5, 2), 1).expect("norm_inv(0.95) is finite")
+}
+
+/// Win numbers from closed positions' nets (breakevens count as closed, not won); coverage from
+/// the opportunity counts and `eligible_net`, the net of every eligible run (model spend on
+/// abstained and unfilled runs included).
+pub fn outcome_stats(
+    mandate_id: Option<MandateId>,
+    nets: &[Decimal],
+    eligible: u32,
+    filled: u32,
+    abstained: u32,
+    eligible_net: Decimal,
+) -> OutcomeStatsDto {
+    let w = calibration::win_rate::win_rate(nets, z95());
+    let c = calibration::win_rate::coverage(eligible, filled, abstained, eligible_net);
+    let r6 = |d: Option<Decimal>| d.map(|d| domain::money::fmt_dp(d, 6));
+    OutcomeStatsDto {
+        mandate_id,
+        closed_positions: w.closed.into(),
+        wins: w.wins.into(),
+        net: w.net,
+        win_rate: r6(w.rate),
+        win_rate_lower_bound: r6(w.lower_bound),
+        above_half: w.above_half,
+        eligible: eligible.into(),
+        filled: filled.into(),
+        abstained: abstained.into(),
+        fill_rate: r6(c.as_ref().and_then(|c| c.fill_rate)),
+        abstention_rate: r6(c.as_ref().and_then(|c| c.abstention_rate)),
+        net_per_opportunity: c.and_then(|c| c.net_per_opportunity),
+    }
+}
+
+#[derive(Default)]
+struct OutcomeAcc {
+    nets: Vec<Decimal>,
+    eligible_net: Decimal,
+    eligible: u32,
+    filled: u32,
+    abstained: u32,
+}
+
+impl OutcomeAcc {
+    fn stats(&self, mandate: Option<MandateId>) -> OutcomeStatsDto {
+        outcome_stats(
+            mandate,
+            &self.nets,
+            self.eligible,
+            self.filled,
+            self.abstained,
+            self.eligible_net,
+        )
+    }
+}
+
+#[allow(clippy::type_complexity)] // one-off row shapes
+/// Per account and per mandate. A closed position is a closed episode, its net the run's
+/// ledger net (as in `performance`). Eligible: runs that ended or filled; filled: runs with an
+/// episode; abstained: Abstained or Declined runs.
+pub async fn outcomes(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+) -> Result<OutcomeReportDto, StorageError> {
+    let a = load_account(tx, account).await?;
+    let mut mandates: BTreeMap<Uuid, OutcomeAcc> = sqlx::query_scalar(
+        "SELECT mandate_id FROM desk.mandate
+          WHERE tenant_id = $1 AND account_id = $2 AND environment::text = $3",
+    )
+    .bind(a.tenant)
+    .bind(account.as_uuid())
+    .bind(&a.environment)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|m| (m, OutcomeAcc::default()))
+    .collect();
+    let runs: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+    )> = sqlx::query_as(
+        "SELECT r.mandate_id, r.status, e.state,
+                    COALESCE(-SUM(p.amount) FILTER (WHERE p.ledger_account = $4), 0),
+                    COALESCE(SUM(p.amount) FILTER (WHERE p.ledger_account = $5), 0),
+                    COALESCE(SUM(p.amount) FILTER (WHERE p.ledger_account = $6), 0),
+                    COALESCE(SUM(p.amount) FILTER (WHERE p.ledger_account = $7), 0)
+               FROM desk.workflow_run r
+               LEFT JOIN desk.position_episode e
+                 ON e.tenant_id = r.tenant_id AND e.run_id = r.run_id
+               LEFT JOIN desk.journal_transaction j
+                 ON j.tenant_id = r.tenant_id AND j.run_id = r.run_id
+                AND j.account_id = r.account_id
+               LEFT JOIN desk.posting p
+                 ON p.tenant_id = j.tenant_id AND p.journal_id = j.journal_id
+              WHERE r.tenant_id = $1 AND r.account_id = $2 AND r.environment::text = $3
+              GROUP BY r.tenant_id, r.run_id, e.state",
+    )
+    .bind(a.tenant)
+    .bind(account.as_uuid())
+    .bind(&a.environment)
+    .bind(REALIZED_PNL)
+    .bind(BROKER_FEES)
+    .bind(LLM_EXPENSE)
+    .bind(OTHER_EXPENSE)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut total = OutcomeAcc::default();
+    for (mandate, status, episode, gross, fees, model, other) in runs {
+        let abstained =
+            status == RunStatus::Abstained.as_str() || status == RunStatus::Declined.as_str();
+        let terminal = abstained || status == RunStatus::Closed.as_str();
+        if !terminal && episode.is_none() {
+            continue; // still undecided: not yet an opportunity outcome
+        }
+        let net = Economics {
+            closed: 1,
+            gross,
+            fees,
+            model,
+            other,
+        }
+        .net();
+        for acc in [&mut total, mandates.entry(mandate).or_default()] {
+            acc.eligible += 1;
+            acc.eligible_net += net;
+            acc.filled += u32::from(episode.is_some());
+            acc.abstained += u32::from(abstained);
+            if episode.as_deref() == Some("closed") {
+                acc.nets.push(net);
+            }
+        }
+    }
+    Ok(OutcomeReportDto {
+        environment: a
+            .environment
+            .parse()
+            .map_err(|_| StorageError::NotFound("account"))?,
+        z_one_sided: domain::money::fmt_dp(z95(), 8),
+        total: total.stats(None),
+        by_mandate: mandates
+            .iter()
+            .map(|(m, acc)| acc.stats(Some(MandateId::from_uuid(*m))))
+            .collect(),
     })
 }
 

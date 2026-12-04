@@ -8,6 +8,7 @@ pub mod calibrations; // market calibration E (stub by P0)
 pub mod connections;
 pub mod discovery; // real desk E (stub by P0)
 pub mod economics;
+pub mod funnel; // rust design W0 stub, API1
 pub mod guards;
 pub mod identity;
 pub mod internal_research;
@@ -18,6 +19,8 @@ pub mod mandates;
 pub mod market;
 pub mod model_routing;
 pub mod models;
+pub mod position_agent; // rust design wave 3, P1
+pub mod position_commands; // rust design W0 stub, S4
 pub mod research;
 pub mod runs_read;
 pub mod sse;
@@ -51,4 +54,7 @@ pub fn routes() -> Router<AppState> {
         .merge(agent_exit::routes())
         .merge(calibrations::routes())
         .merge(discovery::routes())
+        .merge(funnel::routes())
+        .merge(position_commands::routes())
+        .merge(position_agent::routes())
 }

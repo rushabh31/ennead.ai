@@ -184,6 +184,11 @@ export const routes: Record<OperationId, readonly [Method, string, true?]> = {
   listRunQuestions: ['GET', '/v1/runs/{runId}/questions'],
   answerRunQuestion: ['POST', '/v1/runs/{runId}/questions/{questionId}/answer'],
   getPlanOptions: ['GET', '/v1/decisions/{decisionId}/plan-options'],
+  listSelectionFunnel: ['GET', '/v1/accounts/{accountId}/selection-funnel'],
+  getOutcomes: ['GET', '/v1/accounts/{accountId}/outcomes'],
+  listMissedOpportunities: ['GET', '/v1/accounts/{accountId}/missed-opportunities'],
+  submitOperatorCommand: ['POST', '/v1/positions/{episodeId}/operator-commands', true],
+  listOperatorCommands: ['GET', '/v1/positions/{episodeId}/operator-commands'],
 };
 
 export const operationIds = Object.keys(routes) as OperationId[];

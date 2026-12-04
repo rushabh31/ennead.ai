@@ -717,6 +717,81 @@ paths:
         '202': { description: Flatten submitted, content: { application/json: { schema: { $ref: '#/components/schemas/FlattenPlan' } } } }
         '409': { $ref: '#/components/responses/Error' }
 
+  /v1/accounts/{accountId}/selection-funnel:
+    get:
+      tags: [research]
+      operationId: listSelectionFunnel
+      x-owner: API1
+      description: |
+        Rust design §5 and 20 DoD. The archived selection funnel of the account (desk.selection_funnel): one row per
+        mandate, symbol, session date and bar where the scan's verdict changed, a scan "no" with its per-pair codes or
+        the candidate record of a run that did start (run_id set). Tenant-scoped; cursor-paged, oldest bar first;
+        `after` is an exclusive bar number within `session_date`. Read only.
+      parameters:
+        - { $ref: '#/components/parameters/AccountId' }
+        - { name: session_date, in: query, required: false, description: 'One session. Omitted: the account''s latest session_date in the archive.', schema: { type: string, format: date } }
+        - { name: symbol, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 16 } }
+        - { name: after, in: query, required: false, schema: { type: integer, minimum: 0, maximum: 389 } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items, next_cursor], additionalProperties: false, properties: { items: { type: array, items: { $ref: '#/components/schemas/FunnelRow' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /v1/accounts/{accountId}/missed-opportunities:
+    get:
+      tags: [research]
+      operationId: listMissedOpportunities
+      x-owner: API1
+      description: |
+        Rust design §3B, 6 and 8. Entry intents of the account that ended unsent (desk.missed_opportunity), newest first:
+        the refusal code, how many send attempts were held, the entry cap, the slippage tolerance and the last quote.
+        Tenant-scoped; cursor-paged. Read only.
+      parameters:
+        - { $ref: '#/components/parameters/AccountId' }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items, next_cursor], additionalProperties: false, properties: { items: { type: array, items: { $ref: '#/components/schemas/MissedOpportunity' } }, next_cursor: { type: [string, 'null'] } } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/positions/{episodeId}/operator-commands:
+    post:
+      tags: [trading]
+      operationId: submitOperatorCommand
+      x-owner: S4
+      description: |
+        Rust design §16C, 16D, 16F and 16G. An operator command on one position episode (scope risk:flatten), paper
+        only and immediate execution only: TakeProfitQty, TakeProfitPercent (rounded down; a zero result is 422),
+        CloseAll (cancels a working entry and sells the rest; held 0 with no working entry answers AlreadyFlat),
+        TakeControl (controller human, epoch +1) and ResumeAuto (controller agent, epoch +1). A command only ever
+        reduces the position: it reuses the supervisor's reducing exit path and never places a buy. Under human control
+        only discretionary agent exits are refused; stops, targets, the time stop and account flatten still fire.
+        A live episode is 403 LIVE_DISABLED (decision D4 pending). Same Idempotency-Key and body returns the stored
+        receipt; same key with another body is 409 IDEMPOTENCY_CONFLICT; an `expected_held_qty` that differs from the
+        held quantity is 409 CONFLICT with `current` = a fresh OperatorCommandPreview.
+      parameters:
+        - { $ref: '#/components/parameters/EpisodeId' }
+        - { $ref: '#/components/parameters/IdempotencyKeyRequired' }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OperatorCommandInput' } } } }
+      responses:
+        '200': { description: Stored receipt of a repeated request, content: { application/json: { schema: { $ref: '#/components/schemas/OperatorCommandReceipt' } } } }
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/OperatorCommandReceipt' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [trading]
+      operationId: listOperatorCommands
+      x-owner: S4
+      description: Operator commands of the episode with their latest status, newest first. Tenant-scoped; read only.
+      parameters: [ { $ref: '#/components/parameters/EpisodeId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, required: [items], additionalProperties: false, properties: { items: { type: array, items: { $ref: '#/components/schemas/OperatorCommandReceipt' } } } } } } }
+        '404': { $ref: '#/components/responses/Error' }
+
   /v1/accounts/{accountId}/receipts:
     get:
       tags: [economics]
@@ -745,6 +820,17 @@ paths:
       parameters: [ { $ref: '#/components/parameters/AccountId' } ]
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Performance' } } } }
+
+  /v1/accounts/{accountId}/outcomes:
+    get:
+      tags: [economics]
+      operationId: getOutcomes
+      x-owner: G1
+      description: 'Rust design §17, report only (D9 (a)). One account is one book (paper or live); there is no shadow book.'
+      parameters: [ { $ref: '#/components/parameters/AccountId' } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OutcomeReport' } } } }
+        '404': { $ref: '#/components/responses/Error' }
 
   /v1/strategy-versions:
     get:
@@ -1533,6 +1619,7 @@ components:
     StrategyVersionId: { name: strategyVersionId, in: path, required: true, schema: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' } }
     ProfileId: { name: profileId, in: path, required: true, schema: { type: string, pattern: '^(paper|live)\.[a-z_]+$' } }
     ConnectionId: { name: connectionId, in: path, required: true, schema: { type: string, format: uuid } }
+    EpisodeId: { name: episodeId, in: path, required: true, schema: { type: string, format: uuid } }
     CalibrationId: { name: calibrationId, in: path, required: true, schema: { type: string, format: uuid } }
     IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string, minLength: 8, maxLength: 200 } }
     IdempotencyKeyRequired: { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 200 } }
@@ -2375,6 +2462,9 @@ components:
                 stress_loss: { $ref: '#/components/schemas/Decimal' }
                 terms_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
                 amended_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        risk:
+          description: Rust design §7 and 13. The stored risk decision of this decision (desk.risk_decision); absent when none was recorded.
+          $ref: '#/components/schemas/RiskDecision'
         effective:
           type: object
           description: Ennead_8. The terms in force; equal to the proposal unless there is an amendment. After approval review.stop_trigger / modeled_gap_loss follow these.
@@ -2562,6 +2652,32 @@ components:
         net_contribution: { type: [string, 'null'] }
         receipt_status: { type: string, enum: [provisional, final] }
         trade_id: { type: [string, 'null'], format: uuid }
+    OutcomeReport:
+      type: object
+      required: [environment, z_one_sided, total, by_mandate]
+      properties:
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        z_one_sided: { type: string, description: 'One-sided 95% critical value used for the bound, 8 dp.', examples: ['1.64485363'] }
+        total: { $ref: '#/components/schemas/OutcomeStats' }
+        by_mandate: { type: array, description: 'Every mandate of the account, including ones with no run.', items: { $ref: '#/components/schemas/OutcomeStats' } }
+    OutcomeStats:
+      type: object
+      description: 'A closed position is a closed position episode; its net is the run''s ledger net (gross - broker fees - model - other). A win is a net above zero; breakevens stay in the denominator. Eligible = runs that ended (Closed, Abstained, Declined) or filled; filled = runs with a position episode; abstained = Abstained or Declined runs (a Declined run is a person''s choice, counted as an abstention). Ratios are 6 dp half-even strings and null when their denominator is zero.'
+      required: [mandate_id, closed_positions, wins, net, win_rate, win_rate_lower_bound, above_half, eligible, filled, abstained, fill_rate, abstention_rate, net_per_opportunity]
+      properties:
+        mandate_id: { type: [string, 'null'], format: uuid, description: 'Null on the account total.' }
+        closed_positions: { type: integer }
+        wins: { type: integer }
+        net: { $ref: '#/components/schemas/Decimal' }
+        win_rate: { type: [string, 'null'], description: 'wins / closed_positions.' }
+        win_rate_lower_bound: { type: [string, 'null'], description: 'One-sided 95% Wilson lower bound of the win rate.' }
+        above_half: { type: [boolean, 'null'], description: 'Lower bound above 0.5. Reported only, never a gate.' }
+        eligible: { type: integer }
+        filled: { type: integer }
+        abstained: { type: integer }
+        fill_rate: { type: [string, 'null'] }
+        abstention_rate: { type: [string, 'null'] }
+        net_per_opportunity: { type: [string, 'null'], description: 'Decimal, 2 dp: the sum of every eligible run''s ledger net / eligible. Unlike net it includes runs without a closed position, so model and other spend on abstained and unfilled runs lowers it.' }
     Performance:
       type: object
       required: [currency, closed_trades, gross_realized, broker_fees, model_charges, other_costs, net_contribution, by_strategy, unallocated_research, pending_cost_attempts]
@@ -3297,3 +3413,105 @@ components:
       additionalProperties: false
       properties:
         confirm: { const: 'GO LIVE' }
+    RiskCaps:
+      type: object
+      description: Every sizing cap's quantity in whole shares, keyed by the snake_case Binding name (test-vectors/rust-design.json#sizing). `stress` is present only when a stress cap applies.
+      propertyNames: { enum: [cash, planned_loss, liquidity, exposure, ceiling, stress] }
+      additionalProperties: { type: integer, minimum: 0 }
+    RiskDecision:
+      type: object
+      required: [authorized, quantity, binding, caps, gate_code, gate_message, policy_digest, as_of]
+      additionalProperties: false
+      properties:
+        authorized: { type: boolean }
+        quantity: { type: integer, minimum: 0 }
+        binding: { oneOf: [ { type: 'null' }, { type: string, enum: [cash, planned_loss, liquidity, exposure, ceiling, stress] } ] }
+        caps: { $ref: '#/components/schemas/RiskCaps' }
+        gate_code: { type: [string, 'null'], description: 'A GateCode, or a Market refusal code (GAP_STRESS, NO_EXECUTABLE_QUOTE, ...).' }
+        gate_message: { type: [string, 'null'] }
+        policy_digest: { type: string }
+        as_of: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    PairOutcome:
+      type: object
+      required: [strategy_version, code]
+      properties:
+        strategy_version: { $ref: '../schemas/defs.v1.json#/$defs/StrategyVersionId' }
+        code: { type: [string, 'null'], description: 'RejectionCode (or another refusal code); null when the pair qualified.' }
+    FunnelRow:
+      type: object
+      required: [mandate_id, account_id, environment, symbol, session_date, bar, scan_key, qualified, reason_code, pairs, inputs, codes_digest, run_id, as_of]
+      additionalProperties: false
+      properties:
+        mandate_id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        symbol: { type: string }
+        session_date: { type: string, format: date }
+        bar: { type: integer, minimum: 0, maximum: 389 }
+        scan_key: { type: string }
+        qualified: { type: boolean }
+        reason_code: { type: [string, 'null'] }
+        pairs: { type: array, items: { $ref: '#/components/schemas/PairOutcome' } }
+        inputs: { type: object, description: 'Features, spread and quote age the scan saw; money and prices as Decimal strings.' }
+        codes_digest: { $ref: '../schemas/defs.v1.json#/$defs/Digest' }
+        run_id: { oneOf: [ { type: 'null' }, { type: string, format: uuid } ] }
+        as_of: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    MissedOpportunity:
+      type: object
+      required: [intent_id, run_id, decision_id, account_id, environment, symbol, code, entry_cap, max_slippage_bp, bid, ask, quote_at, refusals, at]
+      additionalProperties: false
+      properties:
+        intent_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        decision_id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        environment: { $ref: '../schemas/defs.v1.json#/$defs/Environment' }
+        symbol: { type: string }
+        code: { $ref: '../schemas/defs.v1.json#/$defs/MissedCode' }
+        entry_cap: { $ref: '#/components/schemas/Decimal' }
+        max_slippage_bp: { $ref: '#/components/schemas/Decimal' }
+        bid: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+        ask: { oneOf: [ { type: 'null' }, { $ref: '#/components/schemas/Decimal' } ] }
+        quote_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        refusals: { type: integer, minimum: 0 }
+        at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+    OperatorCommandInput:
+      type: object
+      required: [action, expected_held_qty]
+      additionalProperties: false
+      description: '`quantity` is required for TakeProfitQty and `percent_bp` for TakeProfitPercent; both are refused (422) on any other action.'
+      properties:
+        action: { $ref: '../schemas/defs.v1.json#/$defs/OperatorAction' }
+        quantity: { type: integer, minimum: 1 }
+        percent_bp: { type: integer, minimum: 1, maximum: 10000 }
+        expected_held_qty: { type: integer, minimum: 0, description: 'Held quantity the user saw; 409 with a fresh preview when it differs.' }
+        remainder_owner: { $ref: '../schemas/defs.v1.json#/$defs/Controller', description: "Who manages what remains. Default 'agent'." }
+    OperatorCommandPreview:
+      type: object
+      required: [episode_id, held_qty, pending_exit_qty, working_entry, controller, controller_epoch]
+      additionalProperties: false
+      properties:
+        episode_id: { type: string, format: uuid }
+        held_qty: { type: integer, minimum: 0 }
+        pending_exit_qty: { type: integer, minimum: 0 }
+        working_entry: { type: boolean }
+        controller: { $ref: '../schemas/defs.v1.json#/$defs/Controller' }
+        controller_epoch: { type: integer, minimum: 0 }
+    OperatorCommandReceipt:
+      type: object
+      required: [command_id, episode_id, action, status, requested_qty, requested_percent_bp, accepted_start_qty, desired_residual_qty, remainder_owner, controller_epoch, clicked_at, accepted_at]
+      additionalProperties: false
+      properties:
+        command_id: { type: string, format: uuid }
+        episode_id: { type: string, format: uuid }
+        action: { $ref: '../schemas/defs.v1.json#/$defs/OperatorAction' }
+        status: { $ref: '../schemas/defs.v1.json#/$defs/CommandStatus' }
+        requested_qty: { type: [integer, 'null'], minimum: 1 }
+        requested_percent_bp: { type: [integer, 'null'], minimum: 1, maximum: 10000 }
+        accepted_start_qty: { type: [integer, 'null'], minimum: 0 }
+        desired_residual_qty: { type: [integer, 'null'], minimum: 0 }
+        remainder_owner: { $ref: '../schemas/defs.v1.json#/$defs/Controller' }
+        controller_epoch: { type: integer, minimum: 0 }
+        clicked_at: { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' }
+        accepted_at: { oneOf: [ { type: 'null' }, { $ref: '../schemas/defs.v1.json#/$defs/Timestamp' } ] }
+        message: { type: string, description: 'Refusal or completion text; omitted when there is none.' }

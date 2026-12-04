@@ -262,3 +262,22 @@ string_enum!(GatewayKind {
     Simulator => "simulator", AlpacaPaper => "alpaca_paper", RobinhoodMcp => "robinhood_mcp",
     AlpacaLive => "alpaca_live",
 });
+
+// Rust-design rebuild W0 (plan 2026-12-04): operator position commands (0046, paper only), the
+// episode's controller and the missed-opportunity codes (0045). Wire names as in defs.v1.json.
+string_enum!(OperatorAction {
+    TakeProfitQty => "TakeProfitQty", TakeProfitPercent => "TakeProfitPercent", CloseAll => "CloseAll",
+    TakeControl => "TakeControl", ResumeAuto => "ResumeAuto",
+});
+
+string_enum!(CommandStatus {
+    Accepted => "Accepted", Working => "Working", PartFilled => "PartFilled", Completed => "Completed",
+    Expired => "Expired", AlreadyFlat => "AlreadyFlat", Rejected => "Rejected", Reconciling => "Reconciling",
+});
+
+string_enum!(Controller { Agent => "agent", Human => "human" });
+
+string_enum!(MissedCode {
+    SkippedPrice => "SKIPPED_PRICE", StaleData => "STALE_DATA", BidAtStop => "BID_AT_STOP",
+    EntryExpired => "ENTRY_EXPIRED",
+});

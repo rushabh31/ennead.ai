@@ -20,7 +20,7 @@
         "protection.updated", "protection.uncovered", "position.opened", "position.reviewed", "exit.triggered",
         "position.closed", "receipt.published", "usage.recorded", "budget.exhausted", "invalidation.opened",
         "pause.applied", "pause.released", "flatten.planned", "reconciliation.break", "writer.fenced", "clock.changed",
-        "break.dispositioned"
+        "break.dispositioned", "entry.skipped", "operator.command"
       ]
     },
     "seq": { "type": "integer", "minimum": 1 },

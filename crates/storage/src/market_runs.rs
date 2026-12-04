@@ -317,6 +317,8 @@ struct Evaluation {
     /// Overnight-paper design 4: the stored daily bars of the symbol through the prior session
     /// (empty when no allowed version holds overnight).
     daily: Vec<market::Bar>,
+    /// S1: what the funnel row records (features, spread, quote age; Decimals as strings).
+    inputs: serde_json::Value,
 }
 
 /// Overnight-paper design 4: the entry window, in whole minutes after the regular open.
@@ -835,7 +837,17 @@ async fn evaluate(
         )
     };
 
+    let inputs = json!({
+        "bid": quote.bid,
+        "ask": quote.ask,
+        "spread_bp": spread_bp,
+        "quote_age_ms": (now - quote.venue_ts).num_milliseconds().max(0),
+        "closed_bars": bars.len(),
+        "last_close": bars.last().map(|b| b.close),
+        "features": feature_set.as_ref().ok().map(|f| &f.values),
+    });
     Ok(Evaluation {
+        inputs,
         mandate,
         account,
         connection,
@@ -917,6 +929,7 @@ async fn start_in_tx(
         stored,
         exploration,
         daily,
+        inputs,
     } = evaluate(
         tx,
         input.mandate_id,
@@ -1078,6 +1091,29 @@ async fn start_in_tx(
     .bind(!qualified)
     .execute(&mut **tx)
     .await?;
+    // S1: the candidate record of this run, at the run's own bar (minutes since the open). A scan
+    // keys its rows on the newest closed bar, always earlier, so a scan row never takes a run's.
+    let reason_code = (!qualified).then(|| code.clone());
+    crate::funnel::archive(
+        tx,
+        &crate::funnel::FunnelRow {
+            mandate_id: input.mandate_id,
+            account_id: account,
+            environment: mandate.environment,
+            symbol: symbol.to_string(),
+            session_date: open.date,
+            bar,
+            scan_key: input.idempotency_key.clone(),
+            qualified,
+            codes_digest: crate::funnel::codes_digest(&outcomes, qualified, reason_code.as_deref()),
+            reason_code,
+            pairs: json!(outcomes),
+            inputs,
+            run_id: Some(run_id),
+            as_of: now,
+        },
+    )
+    .await?;
 
     // The calibration the selected pair was scored from, for the monitor and the paper record.
     // An exploration run is never evidence: it records no use.
@@ -1174,13 +1210,7 @@ async fn start_in_tx(
     // `usage.recorded` (no usage), an event type no decision, gate or read model consumes. The
     // News analyst's own factual line (what vendor news the run saw) follows its no-call line,
     // so it is that lane's newest line until the worker appends its commentary.
-    for role in RoleKey::ALL {
-        let reason = if role == RoleKey::NewsAnalyst {
-            news_refusal.clone()
-        } else {
-            Some(market_role_reason(role, &label))
-        };
-        let Some(reason) = reason else { continue };
+    let no_call_line = |role: RoleKey, reason: String| {
         let mut line = ev(
             EventType::UsageRecorded,
             &no_call_key(role),
@@ -1190,7 +1220,27 @@ async fn start_in_tx(
             format!("{NO_MODEL_CALL}: {reason}"),
         );
         line.payload = json!({"role": role.key(), "model_call": false, "reason": reason});
-        trace::append(tx, tenant, line).await?;
+        line
+    };
+    // A paper crew role (M1) calls a model itself on a run the worker resumes (a qualified one),
+    // so it gets no line here; if the proposal then abstains, the run is never resumed and the
+    // line is written after all (below).
+    let mut crew_waiting = Vec::new();
+    for role in RoleKey::ALL {
+        if qualified
+            && role != RoleKey::NewsAnalyst
+            && crate::usage::market_roles(mandate.environment).contains(&role)
+        {
+            crew_waiting.push(role);
+            continue;
+        }
+        let reason = if role == RoleKey::NewsAnalyst {
+            news_refusal.clone()
+        } else {
+            Some(market_role_reason(role, &label))
+        };
+        let Some(reason) = reason else { continue };
+        trace::append(tx, tenant, no_call_line(role, reason)).await?;
     }
     trace::append(tx, tenant, news).await?;
     if qualified {
@@ -1222,6 +1272,13 @@ async fn start_in_tx(
         // a Market run (the server refuses its role events for any other role), so nothing it
         // does can change what follows. An abstained run is not resumed: it spends no model
         // turn (firm review #8).
+        if matches!(started.status.as_str(), "Abstained" | "Declined") {
+            // Fable wave-2 #3: never resumed, so a waiting crew lane says why now.
+            for role in &crew_waiting {
+                let reason = market_role_reason(*role, &label);
+                trace::append(tx, tenant, no_call_line(*role, reason)).await?;
+            }
+        }
         if !matches!(started.status.as_str(), "Abstained" | "Declined") {
             sqlx::query(
                 "INSERT INTO desk.research_job (tenant_id, run_id, kind, dedupe_key)
@@ -1317,8 +1374,8 @@ pub fn market_role_reason(role: RoleKey, scoring_label: &str) -> String {
                 .into()
         }
         RoleKey::PositionMonitor => {
-            "a Market position is supervised by Rust from ingested bars; no monitor commentary \
-             on Market runs yet."
+            "a Market position is supervised by Rust from ingested bars; on a filled paper run \
+             the monitor only picks a registered exit policy."
                 .into()
         }
         RoleKey::OutcomeReviewer => "no outcome review on Market runs yet.".into(),
@@ -1353,7 +1410,7 @@ fn no_call_key(role: RoleKey) -> String {
 /// FIX3-NEWS: the research worker records why a Market role made no model call (`code` from
 /// `WORKER_NO_CALL_REASONS`). The desk writes that lane's "No model call: <reason>" line, once
 /// per role and run (the same producer key as a line written at start, so the first reason
-/// stands). Only for a role that may call a model on a Market run (`research::MARKET_ROLES`).
+/// stands). Only for a role that may call a model on a Market run (`usage::market_roles`).
 /// It is a `usage.recorded` tape line and changes nothing else.
 pub async fn record_no_model_call(
     pool: &PgPool,
@@ -1368,15 +1425,6 @@ pub async fn record_no_model_call(
             "Unknown no-model-call reason code.",
         ));
     };
-    if !research::MARKET_ROLES.contains(&role) {
-        return Err(refused(
-            ErrorCode::PolicyRejected,
-            format!(
-                "The {} makes no model call on a Market run; its reason was written at start.",
-                role.display_name()
-            ),
-        ));
-    }
     let reason = reason.to_string();
     tx::with_retry(pool, tenant, move |t| {
         let reason = reason.clone();
@@ -1394,6 +1442,17 @@ pub async fn record_no_model_call(
             let Some((account, env, bar)) = row else {
                 return Err(refused(ErrorCode::Conflict, "Not a Market run."));
             };
+            let environment: domain::enums::Environment = env.parse()?;
+            // The run's own crew: a live run's monitor makes no call, so it records no line.
+            if !crate::usage::market_roles(environment).contains(&role) {
+                return Err(refused(
+                    ErrorCode::PolicyRejected,
+                    format!(
+                        "The {} makes no model call on a Market run; its reason was written at start.",
+                        role.display_name()
+                    ),
+                ));
+            }
             let detail = format!("{NO_MODEL_CALL}: {reason}");
             trace::append(
                 t,
@@ -1401,7 +1460,7 @@ pub async fn record_no_model_call(
                 NewEvent {
                     run_id: run,
                     account_id: domain::ids::AccountId::from_uuid(account),
-                    environment: env.parse()?,
+                    environment,
                     decision_id: None,
                     event_type: EventType::UsageRecorded,
                     producer: "api".into(),
@@ -1542,6 +1601,17 @@ async fn propose(
             started.decision_id = Some(id);
         }
         Err(unpriced) => {
+            // S2: a Market refusal still stores its risk decision with every cap (§7).
+            if let Some(row) = market_proposal::refused_risk_decision(
+                run_id,
+                &snap,
+                manifest,
+                &current,
+                (&unpriced.code, &unpriced.message),
+                now,
+            )? {
+                crate::risk_decision::record(tx, &row).await?;
+            }
             decisions::abstain_run_in_tx(tx, tenant, run_id, &unpriced.code, &unpriced.message)
                 .await?;
         }
@@ -1689,10 +1759,19 @@ pub async fn research_context(
     })))
 }
 
-/// Read-only: would a Market run of (mandate, symbol) at `now` select a pair? Runs the same
-/// eligibility, signal, calibration load and scoring as `start_in_tx` (one shared `evaluate`),
-/// writes nothing. A refusal a start would raise (closed session, stale data, symbol not allowed)
-/// is "no", not an error; storage faults still are errors.
+/// S1: the scan's verdict on (mandate, symbol) at `now`, for the selection funnel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanVerdict {
+    pub qualified: bool,
+    /// `None` when qualified; else the run-level code (or the refusal's gate or error code).
+    pub reason_code: Option<String>,
+    pub pairs: Vec<PairOutcome>,
+    /// Features, spread and quote age; `{}` for a refusal before evaluation.
+    pub inputs: serde_json::Value,
+}
+
+/// Read-only: would a Market run of (mandate, symbol) at `now` select a pair?
+/// [`evaluate_for_scan`]'s `qualified`.
 pub async fn would_qualify(
     pool: &PgPool,
     tenant: TenantId,
@@ -1701,6 +1780,23 @@ pub async fn would_qualify(
     strategies_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<bool, StorageError> {
+    evaluate_for_scan(pool, tenant, mandate, symbol, strategies_dir, now)
+        .await
+        .map(|v| v.qualified)
+}
+
+/// Read-only: runs the same eligibility, signal, calibration load and scoring as `start_in_tx`
+/// (one shared `evaluate`), writes nothing. A refusal a start would raise (closed session, stale
+/// data, symbol not allowed) is a "no" with its code, not an error; storage faults still are
+/// errors.
+pub async fn evaluate_for_scan(
+    pool: &PgPool,
+    tenant: TenantId,
+    mandate: MandateId,
+    symbol: &str,
+    strategies_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<ScanVerdict, StorageError> {
     let manifests = strategy::load_manifests_for(strategies_dir, RunSource::Market)
         .map_err(|e| refused(ErrorCode::Validation, e.to_string()))?;
     let mut t = tx::scoped_snapshot(pool, tenant).await?;
@@ -1717,8 +1813,31 @@ pub async fn would_qualify(
     .await;
     // A READ ONLY snapshot: the database refuses any write; nothing to commit, it rolls back on drop.
     match evaluated {
-        Ok(e) => Ok(e.qualified),
-        Err(StorageError::Api(_)) => Ok(false),
+        Ok(e) => Ok(ScanVerdict {
+            qualified: e.qualified,
+            reason_code: (!e.qualified).then_some(e.code),
+            pairs: e.outcomes,
+            inputs: e.inputs,
+        }),
+        Err(StorageError::Api(e)) => Ok(refusal_verdict(&e)),
         Err(e) => Err(e),
+    }
+}
+
+/// A "no" from a refusal: the gate code when the refusal names one, else the error code.
+pub fn refusal_verdict(e: &ApiError) -> ScanVerdict {
+    let code = match e.gate {
+        Some(g) => serde_json::to_value(g),
+        None => serde_json::to_value(e.code),
+    };
+    ScanVerdict {
+        qualified: false,
+        reason_code: Some(
+            code.ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "REFUSED".into()),
+        ),
+        pairs: Vec::new(),
+        inputs: json!({}),
     }
 }

@@ -422,7 +422,8 @@ mod trading_market_live {
     #[sqlx::test(migrator = "storage::MIGRATOR")]
     async fn a_reviewed_live_market_entry_is_sized_within_the_live_limits(pool: PgPool) {
         let d = desk(pool).await;
-        // Live capital 1,000 (the mandate allows 2,050): cash (1000 - 1) / 189.37 -> 5 shares.
+        // Live capital 1,000 (the mandate allows 2,050): cash (1000 - 1) / 189.37 -> 5, sector room
+        // 40% of 1,000 = 400 / 189.37 -> 2 shares.
         d.all_steps(LiveAuthority::Review, dec!(1000)).await;
         // Without a person's approval of the draft, unreviewed version the proposal is refused.
         let refused = d.start("live-market-0003a", true).await.unwrap();
@@ -443,7 +444,7 @@ mod trading_market_live {
         .fetch_one(&d.owner)
         .await
         .unwrap();
-        assert_eq!(quantity, 5);
+        assert_eq!(quantity, 2);
         let disposition = d
             .approve(&out, "approve-live-0003", on(now() + Duration::seconds(10)))
             .await
@@ -455,6 +456,49 @@ mod trading_market_live {
                 .await,
             0
         );
+    }
+
+    /// D10 (a) on live: a 10-share proposal built while the live mandate held 5,000 (sector room
+    /// 2,000) meets the gate at 2,050 (room 820) in T1 and is refused `EXPOSURE_LIMIT`.
+    #[sqlx::test(migrator = "storage::MIGRATOR")]
+    async fn a_live_entry_over_the_sector_cap_is_refused_exposure_limit(pool: PgPool) {
+        let d = desk(pool).await;
+        let set_capital = |c: i64| {
+            format!(
+                "UPDATE desk.mandate_version SET capital_usd = {c} WHERE mandate_id = '{}'",
+                d.mandate
+            )
+        };
+        d.sql(&set_capital(5000)).await;
+        d.all_steps(LiveAuthority::Review, dec!(5000)).await;
+        d.approve_strategy().await;
+        let out = d.start("live-market-sector", true).await.unwrap();
+        assert_eq!(out.status, "Review ready", "{out:?}");
+        let quantity: i64 = sqlx::query_scalar(
+            "SELECT (proposal->>'quantity')::bigint FROM desk.decision WHERE status = 'pending_approval'",
+        )
+        .fetch_one(&d.owner)
+        .await
+        .unwrap();
+        assert_eq!(quantity, 10);
+        d.sql(&set_capital(2050)).await;
+        let e = match d
+            .approve(
+                &out,
+                "approve-live-sector",
+                on(now() + Duration::seconds(10)),
+            )
+            .await
+        {
+            Err(e) => ApiError::from(e),
+            Ok(v) => panic!("expected a refusal, got {v:?}"),
+        };
+        assert_eq!(
+            e.gate,
+            Some(domain::enums::GateCode::ExposureLimit),
+            "{e:?}"
+        );
+        assert_eq!(d.count(LIVE_INTENTS).await, 0);
     }
 
     /// M1 (round-4 invariants review): on a live account every foreign open order at the venue

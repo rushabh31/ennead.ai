@@ -1,7 +1,9 @@
 //! Owner: task B1. Pure order reducer, protection planner and flatten planner.
+pub mod exit_registry;
 pub mod exit_resolve;
 pub mod exits;
 pub mod flatten;
+pub mod operator;
 pub mod order;
 pub mod overnight; // overnight paper N-A (stub by N-P0)
 pub mod protection;

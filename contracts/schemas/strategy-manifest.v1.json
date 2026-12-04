@@ -43,7 +43,7 @@
     "validation_window": { "type": "string" },
     "calibration_artifact": { "type": "string", "description": "Path to the frozen statistical artifact (fixture: precomputed payoff table)." },
     "monitoring_rules": { "type": "array", "items": { "type": "string" } },
-    "capacity": { "type": "object", "required": ["max_participation_pct", "max_qty"], "properties": { "max_participation_pct": { "$ref": "defs.v1.json#/$defs/Decimal" }, "max_qty": { "type": "integer" } } },
+    "capacity": { "type": "object", "required": ["max_participation_pct", "max_qty"], "properties": { "max_participation_pct": { "$ref": "defs.v1.json#/$defs/Decimal" }, "max_qty": { "type": "integer", "minimum": 1 } } },
     "status": { "type": "string", "enum": ["draft", "backtest", "holdout", "shadow", "forward_paper", "canary", "approved", "quarantined"] },
     "reviewer": { "type": "string" },
     "content_digest": { "$ref": "defs.v1.json#/$defs/Digest" },

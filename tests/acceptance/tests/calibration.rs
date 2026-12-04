@@ -10,10 +10,10 @@
 //!
 //! The worker runs on the system clock, so the live session is laid out around the real time (as
 //! in `market_proofs.rs`) and the synthetic history ends a few days before today.
-#[path = "../../../crates/storage/tests/b1/support.rs"]
-mod support;
 #[path = "../src/paper_record.rs"]
 mod paper_record;
+#[path = "../../../crates/storage/tests/b1/support.rs"]
+mod support;
 
 use account_worker::calibrate::{self, CalibrateArgs};
 use account_worker::market_scan::{self, ScanMode, StoragePort};
@@ -899,7 +899,9 @@ async fn paper_edge_history_to_booked_fills(owner: PgPool) {
         pair.score_bp,
         "{receipt}"
     );
-    assert_eq!(dec_of(&receipt["net_contribution"]), Some(dec!(24.50)));
+    // The 40% sector cap sizes 4 shares on 2,050 capital: 2 out at 192.10, 2 at 191.40,
+    // 2 x 2.73 + 2 x 2.03 = 9.52.
+    assert_eq!(dec_of(&receipt["net_contribution"]), Some(dec!(9.52)));
 
     fresh.cancel();
     refresher.await.unwrap();
@@ -1906,8 +1908,8 @@ async fn live_with_every_condition_met_routes_to_the_alpaca_live_stub(owner: PgP
         .expect("an entry POST at the live host");
     assert_eq!(entry_post["symbol"], "AAPL", "{entry_post}");
     assert_eq!(
-        entry_post["qty"], "5",
-        "capital 1,000 -> 5 shares: {entry_post}"
+        entry_post["qty"], "2",
+        "capital 1,000, 40% sector cap = 400 / 189.37 -> 2 shares: {entry_post}"
     );
     assert_eq!(
         dec_of(&entry_post["limit_price"]),

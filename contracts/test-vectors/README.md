@@ -31,3 +31,5 @@ digest in for the placeholder only to check the shape against the schema.
 
 Ennead_8 additions are additive: new files, a `target2_cases` key in `room.json`, and `@5` rows plus
 `expected_selected_t2` in `numeric.json#scoring`.
+
+`rust-design.json` (2026-12-04): the golden numbers of the Rust technical design (sizing caps and binding, target split, operator commands, scenario cash, win-rate bound). Additive; plan `docs/superpowers/plans/2026-12-04-rust-design-rebuild.md` §5.

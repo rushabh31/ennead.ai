@@ -703,6 +703,22 @@ async fn accept_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(|e| reservation_error(e, d.proposal.cash_reservation))?;
+    // S2: the authorised risk decision with the caps T1 sized, in the reservation's transaction.
+    let risk = match &server.assessment.explained {
+        Some(explained) => {
+            let row = crate::risk_decision::RiskDecisionRow::of(
+                d.run_id,
+                Some(id),
+                explained,
+                None,
+                &mandate.policy_digest,
+                gate.now,
+            )?;
+            crate::risk_decision::record(tx, &row).await?;
+            Some(row)
+        }
+        None => None,
+    };
 
     let (approval, status, disposition) = if mandate_authority {
         (
@@ -752,14 +768,18 @@ async fn accept_in_tx(
             }
             payload
         }),
-        (
-            EventType::RiskReserved,
-            "Cash reserved for the entry.",
-            json!({
+        (EventType::RiskReserved, "Cash reserved for the entry.", {
+            let mut payload = json!({
                 "intent_id": intent,
                 "cash_reservation": domain::money::fmt2(d.proposal.cash_reservation),
-            }),
-        ),
+            });
+            if let (Some(r), Some(map)) = (&risk, payload.as_object_mut()) {
+                if let serde_json::Value::Object(fields) = r.event_fields() {
+                    map.extend(fields);
+                }
+            }
+            payload
+        }),
     ] {
         let ev = account_event(&run, Some(id), event_type, id, summary, payload);
         trace::append(tx, p.tenant, ev).await?;
@@ -918,7 +938,8 @@ async fn accept_inner(
         ));
     }
     let (p, input, plan_override) = (*p, Arc::new(input), Arc::new(plan_override));
-    decisions::record_loss_state(pool, p.tenant, input.decision_id).await?;
+    let decision_id = input.decision_id;
+    decisions::record_loss_state(pool, p.tenant, decision_id).await?;
     let committed = tx::with_retry(pool, p.tenant, move |t| {
         let (input, plan_override) = (input.clone(), plan_override.clone());
         async move {
@@ -934,11 +955,41 @@ async fn accept_inner(
         }
         .boxed()
     })
-    .await?;
+    .await;
+    let committed = match committed {
+        // S2: a person's approval refused in T1 commits a refused risk decision; a mandate's own
+        // refusal is recorded by `decisions::admit_mandate_authorized`, which also abstains.
+        Err(StorageError::Api(e)) if !mandate_authority && t1_refusal(e.code) => {
+            let code = e.gate.map_or(e.code.as_str(), GateCode::as_str).to_string();
+            decisions::refuse_approval(
+                pool,
+                p.tenant,
+                decision_id,
+                code,
+                e.message.clone(),
+                gate.now,
+            )
+            .await?;
+            return Err(StorageError::Api(e));
+        }
+        other => other?,
+    };
     match committed {
         Committed::Disposition(d) => Ok(d),
         Committed::Expired => Err(expired()),
     }
+}
+
+/// The error codes of a T1 refusal (as opposed to a conflict, a replay or a bad request).
+pub(crate) fn t1_refusal(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::PolicyRejected
+            | ErrorCode::Paused
+            | ErrorCode::RequoteRequired
+            | ErrorCode::Expired
+            | ErrorCode::LiveDisabled
+    )
 }
 
 /// The paper-only exploration lane (finding edge 7, owner decision X-1). The limits live here, in

@@ -857,6 +857,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/accounts/{accountId}/selection-funnel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * @description Rust design §5 and 20 DoD. The archived selection funnel of the account (desk.selection_funnel): one row per
+         *     mandate, symbol, session date and bar where the scan's verdict changed, a scan "no" with its per-pair codes or
+         *     the candidate record of a run that did start (run_id set). Tenant-scoped; cursor-paged, oldest bar first;
+         *     `after` is an exclusive bar number within `session_date`. Read only.
+         */
+        get: operations["listSelectionFunnel"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/accounts/{accountId}/missed-opportunities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * @description Rust design §3B, 6 and 8. Entry intents of the account that ended unsent (desk.missed_opportunity), newest first:
+         *     the refusal code, how many send attempts were held, the entry cap, the slippage tolerance and the last quote.
+         *     Tenant-scoped; cursor-paged. Read only.
+         */
+        get: operations["listMissedOpportunities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/positions/{episodeId}/operator-commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Operator commands of the episode with their latest status, newest first. Tenant-scoped; read only. */
+        get: operations["listOperatorCommands"];
+        put?: never;
+        /**
+         * @description Rust design §16C, 16D, 16F and 16G. An operator command on one position episode (scope risk:flatten), paper
+         *     only and immediate execution only: TakeProfitQty, TakeProfitPercent (rounded down; a zero result is 422),
+         *     CloseAll (cancels a working entry and sells the rest; held 0 with no working entry answers AlreadyFlat),
+         *     TakeControl (controller human, epoch +1) and ResumeAuto (controller agent, epoch +1). A command only ever
+         *     reduces the position: it reuses the supervisor's reducing exit path and never places a buy. Under human control
+         *     only discretionary agent exits are refused; stops, targets, the time stop and account flatten still fire.
+         *     A live episode is 403 LIVE_DISABLED (decision D4 pending). Same Idempotency-Key and body returns the stored
+         *     receipt; same key with another body is 409 IDEMPOTENCY_CONFLICT; an `expected_held_qty` that differs from the
+         *     held quantity is 409 CONFLICT with `current` = a fresh OperatorCommandPreview.
+         */
+        post: operations["submitOperatorCommand"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/accounts/{accountId}/receipts": {
         parameters: {
             query?: never;
@@ -898,6 +969,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getPerformance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/accounts/{accountId}/outcomes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Rust design §17, report only (D9 (a)). One account is one book (paper or live); there is no shadow book. */
+        get: operations["getOutcomes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2903,6 +2991,8 @@ export interface components {
                 terms_digest: components["schemas"]["Digest"];
                 amended_at: components["schemas"]["Timestamp"];
             };
+            /** @description Rust design §7 and 13. The stored risk decision of this decision (desk.risk_decision); absent when none was recorded. */
+            risk?: components["schemas"]["RiskDecision"];
             /** @description Ennead_8. The terms in force; equal to the proposal unless there is an amendment. After approval review.stop_trigger / modeled_gap_loss follow these. */
             effective?: {
                 stop_trigger: components["schemas"]["Decimal"];
@@ -3133,6 +3223,41 @@ export interface components {
             receipt_status: "provisional" | "final";
             /** Format: uuid */
             trade_id?: string | null;
+        };
+        OutcomeReport: {
+            environment: components["schemas"]["Environment"];
+            /**
+             * @description One-sided 95% critical value used for the bound, 8 dp.
+             * @example 1.64485363
+             */
+            z_one_sided: string;
+            total: components["schemas"]["OutcomeStats"];
+            /** @description Every mandate of the account, including ones with no run. */
+            by_mandate: components["schemas"]["OutcomeStats"][];
+        };
+        /** @description A closed position is a closed position episode; its net is the run's ledger net (gross - broker fees - model - other). A win is a net above zero; breakevens stay in the denominator. Eligible = runs that ended (Closed, Abstained, Declined) or filled; filled = runs with a position episode; abstained = Abstained or Declined runs (a Declined run is a person's choice, counted as an abstention). Ratios are 6 dp half-even strings and null when their denominator is zero. */
+        OutcomeStats: {
+            /**
+             * Format: uuid
+             * @description Null on the account total.
+             */
+            mandate_id: string | null;
+            closed_positions: number;
+            wins: number;
+            net: components["schemas"]["Decimal"];
+            /** @description wins / closed_positions. */
+            win_rate: string | null;
+            /** @description One-sided 95% Wilson lower bound of the win rate. */
+            win_rate_lower_bound: string | null;
+            /** @description Lower bound above 0.5. Reported only, never a gate. */
+            above_half: boolean | null;
+            eligible: number;
+            filled: number;
+            abstained: number;
+            fill_rate: string | null;
+            abstention_rate: string | null;
+            /** @description Decimal, 2 dp: the sum of every eligible run's ledger net / eligible. Unlike net it includes runs without a closed position, so model and other spend on abstained and unfilled runs lowers it. */
+            net_per_opportunity: string | null;
         };
         Performance: {
             currency: components["schemas"]["Currency"];
@@ -4070,6 +4195,103 @@ export interface components {
             /** @constant */
             confirm: "GO LIVE";
         };
+        /** @description Every sizing cap's quantity in whole shares, keyed by the snake_case Binding name (test-vectors/rust-design.json#sizing). `stress` is present only when a stress cap applies. */
+        RiskCaps: {
+            [key: string]: number;
+        };
+        RiskDecision: {
+            authorized: boolean;
+            quantity: number;
+            binding: null | ("cash" | "planned_loss" | "liquidity" | "exposure" | "ceiling" | "stress");
+            caps: components["schemas"]["RiskCaps"];
+            /** @description A GateCode, or a Market refusal code (GAP_STRESS, NO_EXECUTABLE_QUOTE, ...). */
+            gate_code: string | null;
+            gate_message: string | null;
+            policy_digest: string;
+            as_of: components["schemas"]["Timestamp"];
+        };
+        PairOutcome: {
+            strategy_version: components["schemas"]["StrategyVersionId"];
+            /** @description RejectionCode (or another refusal code); null when the pair qualified. */
+            code: string | null;
+        };
+        FunnelRow: {
+            /** Format: uuid */
+            mandate_id: string;
+            /** Format: uuid */
+            account_id: string;
+            environment: components["schemas"]["Environment"];
+            symbol: string;
+            /** Format: date */
+            session_date: string;
+            bar: number;
+            scan_key: string;
+            qualified: boolean;
+            reason_code: string | null;
+            pairs: components["schemas"]["PairOutcome"][];
+            /** @description Features, spread and quote age the scan saw; money and prices as Decimal strings. */
+            inputs: Record<string, never>;
+            codes_digest: components["schemas"]["Digest"];
+            run_id: null | string;
+            as_of: components["schemas"]["Timestamp"];
+        };
+        MissedOpportunity: {
+            /** Format: uuid */
+            intent_id: string;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: uuid */
+            decision_id: string;
+            /** Format: uuid */
+            account_id: string;
+            environment: components["schemas"]["Environment"];
+            symbol: string;
+            code: components["schemas"]["MissedCode"];
+            entry_cap: components["schemas"]["Decimal"];
+            max_slippage_bp: components["schemas"]["Decimal"];
+            bid: null | components["schemas"]["Decimal"];
+            ask: null | components["schemas"]["Decimal"];
+            quote_at: null | components["schemas"]["Timestamp"];
+            refusals: number;
+            at: components["schemas"]["Timestamp"];
+        };
+        /** @description `quantity` is required for TakeProfitQty and `percent_bp` for TakeProfitPercent; both are refused (422) on any other action. */
+        OperatorCommandInput: {
+            action: components["schemas"]["OperatorAction"];
+            quantity?: number;
+            percent_bp?: number;
+            /** @description Held quantity the user saw; 409 with a fresh preview when it differs. */
+            expected_held_qty: number;
+            /** @description Who manages what remains. Default 'agent'. */
+            remainder_owner?: components["schemas"]["Controller"];
+        };
+        OperatorCommandPreview: {
+            /** Format: uuid */
+            episode_id: string;
+            held_qty: number;
+            pending_exit_qty: number;
+            working_entry: boolean;
+            controller: components["schemas"]["Controller"];
+            controller_epoch: number;
+        };
+        OperatorCommandReceipt: {
+            /** Format: uuid */
+            command_id: string;
+            /** Format: uuid */
+            episode_id: string;
+            action: components["schemas"]["OperatorAction"];
+            status: components["schemas"]["CommandStatus"];
+            requested_qty: number | null;
+            requested_percent_bp: number | null;
+            accepted_start_qty: number | null;
+            desired_residual_qty: number | null;
+            remainder_owner: components["schemas"]["Controller"];
+            controller_epoch: number;
+            clicked_at: components["schemas"]["Timestamp"];
+            accepted_at: null | components["schemas"]["Timestamp"];
+            /** @description Refusal or completion text; omitted when there is none. */
+            message?: string;
+        };
         /** @enum {string} */
         ErrorCode: "VALIDATION" | "UNAUTHENTICATED" | "FORBIDDEN" | "NOT_FOUND" | "CONFLICT" | "IDEMPOTENCY_CONFLICT" | "PRECONDITION_FAILED" | "REQUOTE_REQUIRED" | "EXPIRED" | "POLICY_REJECTED" | "BUDGET_EXHAUSTED" | "PAUSED" | "FENCED" | "LIVE_DISABLED" | "UNSUPPORTED_CAPABILITY" | "RATE_LIMITED" | "UNAVAILABLE" | "INTERNAL" | "PROFILE_REVOKED" | "NO_CREDENTIAL";
         /** Format: uuid */
@@ -4199,7 +4421,7 @@ export interface components {
             schema_version: 1;
             event_id: components["schemas"]["Uuid"];
             /** @enum {string} */
-            type: "run.created" | "snapshot.pinned" | "evidence.verified" | "features.checked" | "payoff.estimated" | "strategy.selected" | "stress.tested" | "challenge.raised" | "proposal.created" | "run.abstained" | "approval.requested" | "approval.granted" | "approval.declined" | "approval.rejected" | "approval.expired" | "risk.reserved" | "risk.rejected" | "order.submitted" | "order.acknowledged" | "order.rejected" | "order.unknown" | "order.cancel_requested" | "order.canceled" | "fill.booked" | "fill.duplicate" | "fill.conflict" | "protection.updated" | "protection.uncovered" | "position.opened" | "position.reviewed" | "exit.triggered" | "position.closed" | "receipt.published" | "usage.recorded" | "budget.exhausted" | "invalidation.opened" | "pause.applied" | "pause.released" | "flatten.planned" | "reconciliation.break" | "writer.fenced" | "clock.changed" | "break.dispositioned";
+            type: "run.created" | "snapshot.pinned" | "evidence.verified" | "features.checked" | "payoff.estimated" | "strategy.selected" | "stress.tested" | "challenge.raised" | "proposal.created" | "run.abstained" | "approval.requested" | "approval.granted" | "approval.declined" | "approval.rejected" | "approval.expired" | "risk.reserved" | "risk.rejected" | "order.submitted" | "order.acknowledged" | "order.rejected" | "order.unknown" | "order.cancel_requested" | "order.canceled" | "fill.booked" | "fill.duplicate" | "fill.conflict" | "protection.updated" | "protection.uncovered" | "position.opened" | "position.reviewed" | "exit.triggered" | "position.closed" | "receipt.published" | "usage.recorded" | "budget.exhausted" | "invalidation.opened" | "pause.applied" | "pause.released" | "flatten.planned" | "reconciliation.break" | "writer.fenced" | "clock.changed" | "break.dispositioned" | "entry.skipped" | "operator.command";
             seq: number;
             tenant_id: components["schemas"]["Uuid"];
             account_id: components["schemas"]["Uuid"];
@@ -4445,6 +4667,26 @@ export interface components {
         /** @enum {string} */
         OrderState: "risk_accepted" | "ready" | "submitting" | "acknowledged" | "partially_filled" | "filled" | "rejected" | "expired" | "canceled" | "cancel_pending" | "replace_pending" | "submission_unknown";
         /**
+         * @description Why an entry intent ended unsent (desk.missed_opportunity).
+         * @enum {string}
+         */
+        MissedCode: "SKIPPED_PRICE" | "STALE_DATA" | "BID_AT_STOP" | "ENTRY_EXPIRED";
+        /**
+         * @description Operator position command (Rust design 16F), paper only; immediate execution only.
+         * @enum {string}
+         */
+        OperatorAction: "TakeProfitQty" | "TakeProfitPercent" | "CloseAll" | "TakeControl" | "ResumeAuto";
+        /**
+         * @description Status of an operator position command (desk.position_command_event).
+         * @enum {string}
+         */
+        CommandStatus: "Accepted" | "Working" | "PartFilled" | "Completed" | "Expired" | "AlreadyFlat" | "Rejected" | "Reconciling";
+        /**
+         * @description Who manages a position episode. Under human control only discretionary agent exits are refused; stops, targets, the time stop and account flatten still fire.
+         * @enum {string}
+         */
+        Controller: "agent" | "human";
+        /**
          * Broker adapter capabilities v1 (spec ch. 8 adapter contract)
          * @description Returned by brokers::BrokerAdapter::capabilities and by GET /v1/connections/{c}/capabilities. Unsupported operations produce typed rejections (UNSUPPORTED_CAPABILITY); a strategy requiring native protection is ineligible when brackets_oco=false and native_stop=false.
          */
@@ -4508,6 +4750,7 @@ export interface components {
         StrategyVersionId: components["schemas"]["StrategyVersionId"];
         ProfileId: string;
         ConnectionId: string;
+        EpisodeId: string;
         CalibrationId: string;
         IdempotencyKey: string;
         IdempotencyKeyRequired: string;
@@ -5795,6 +6038,135 @@ export interface operations {
             409: components["responses"]["Error"];
         };
     };
+    listSelectionFunnel: {
+        parameters: {
+            query?: {
+                /** @description One session. Omitted: the account's latest session_date in the archive. */
+                session_date?: string;
+                symbol?: string;
+                after?: number;
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                accountId: components["parameters"]["AccountId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["FunnelRow"][];
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    listMissedOpportunities: {
+        parameters: {
+            query?: {
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                accountId: components["parameters"]["AccountId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["MissedOpportunity"][];
+                        next_cursor: string | null;
+                    };
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    listOperatorCommands: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                episodeId: components["parameters"]["EpisodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["OperatorCommandReceipt"][];
+                    };
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    submitOperatorCommand: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": components["parameters"]["IdempotencyKeyRequired"];
+            };
+            path: {
+                episodeId: components["parameters"]["EpisodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorCommandInput"];
+            };
+        };
+        responses: {
+            /** @description Stored receipt of a repeated request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorCommandReceipt"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorCommandReceipt"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
     listReceipts: {
         parameters: {
             query?: never;
@@ -5866,6 +6238,29 @@ export interface operations {
                     "application/json": components["schemas"]["Performance"];
                 };
             };
+        };
+    };
+    getOutcomes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: components["parameters"]["AccountId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutcomeReport"];
+                };
+            };
+            404: components["responses"]["Error"];
         };
     };
     listStrategyVersions: {

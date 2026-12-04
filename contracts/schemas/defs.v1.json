@@ -42,6 +42,10 @@
       "type": "string",
       "enum": ["VALIDATION", "UNAUTHENTICATED", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "IDEMPOTENCY_CONFLICT", "PRECONDITION_FAILED", "REQUOTE_REQUIRED", "EXPIRED", "POLICY_REJECTED", "BUDGET_EXHAUSTED", "PAUSED", "FENCED", "LIVE_DISABLED", "UNSUPPORTED_CAPABILITY", "RATE_LIMITED", "UNAVAILABLE", "INTERNAL", "PROFILE_REVOKED", "NO_CREDENTIAL"]
     },
+    "OperatorAction": { "type": "string", "enum": ["TakeProfitQty", "TakeProfitPercent", "CloseAll", "TakeControl", "ResumeAuto"], "description": "Operator position command (Rust design 16F), paper only; immediate execution only." },
+    "CommandStatus": { "type": "string", "enum": ["Accepted", "Working", "PartFilled", "Completed", "Expired", "AlreadyFlat", "Rejected", "Reconciling"], "description": "Status of an operator position command (desk.position_command_event)." },
+    "Controller": { "type": "string", "enum": ["agent", "human"], "description": "Who manages a position episode. Under human control only discretionary agent exits are refused; stops, targets, the time stop and account flatten still fire." },
+    "MissedCode": { "type": "string", "enum": ["SKIPPED_PRICE", "STALE_DATA", "BID_AT_STOP", "ENTRY_EXPIRED"], "description": "Why an entry intent ended unsent (desk.missed_opportunity)." },
     "RetryClass": { "type": "string", "enum": ["none", "safe", "after_reconcile", "after_requote"] },
     "Error": {
       "type": "object",

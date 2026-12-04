@@ -725,8 +725,14 @@ async fn the_room_shows_who_called_a_model_on_a_market_run(owner: PgPool) {
             .unwrap()
             .to_string()
     };
-    for i in [0, 2, 3, 4, 5] {
-        // coordinator, technical, quant, selector, challenger
+    // M1: on a qualified paper run the Challenger calls a model itself (the paper crew), so its
+    // lane has no start line; it fills when the research worker runs.
+    assert_eq!(line(5), "", "challenger");
+    // P1b: the paper position agent is woken by the position job after a fill, so its lane has
+    // no start line either (an abstained run writes it, above): the Room says what it waits for.
+    assert_eq!(line(7), "Waiting for execution events.", "position monitor");
+    for i in [0, 2, 3, 4] {
+        // coordinator, technical, quant, selector
         assert!(
             line(i).starts_with("No model call: "),
             "lane {i}: {}",

@@ -49,6 +49,8 @@ crate::string_enum!(EventType {
     WriterFenced => "writer.fenced",
     ClockChanged => "clock.changed",
     BreakDispositioned => "break.dispositioned",
+    EntrySkipped => "entry.skipped",
+    OperatorCommand => "operator.command",
 });
 
 /// Candle-tape block of an event.

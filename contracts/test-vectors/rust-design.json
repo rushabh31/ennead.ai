@@ -1,0 +1,60 @@
+{
+  "source": "Rust design for an AI trading desk, 2026-12-03, sections 6, 7, 16, 16A-16G, 17",
+  "sizing": [
+    { "name": "planned_loss_binds",
+      "input": { "allocation_available": "100000.00", "fee_reserve": "10.00", "entry_limit": "50.02",
+        "stop_trigger": "49.62", "adverse_execution_per_share": "0.08", "planned_loss": "480.00",
+        "liquidity_cap_qty": 100000, "exposure_cap_qty": 100000, "sizing_ceiling_qty": 100000, "lot_size": 1,
+        "stress_exit_price": "49.30", "expected_entry_price": "50.02", "fee_per_execution": "0.00",
+        "expected_executions": 3, "expected_model_cost": "0.00", "other_allocated_cost": "0.00" },
+      "stress_cap_qty": null,
+      "expect": { "quantity": 1000, "binding": "planned_loss", "loss_per_share": "0.48",
+        "caps": { "cash": 1999, "planned_loss": 1000, "liquidity": 100000, "exposure": 100000, "ceiling": 100000 },
+        "cash_reservation": "50030.00", "planned_loss_at_stop": "480.00", "stress_loss": "720.00" } },
+    { "name": "stress_binds", "input": "same as planned_loss_binds",
+      "stress_cap_qty": 400, "stress_cap_from": { "stress_budget": "500.00", "stress_loss_per_share": "1.25" },
+      "expect": { "quantity": 400, "binding": "stress",
+        "caps": { "cash": 1999, "planned_loss": 1000, "liquidity": 100000, "exposure": 100000, "ceiling": 100000, "stress": 400 } } },
+    { "name": "zero_size_still_explains", "input": "same as planned_loss_binds, with planned_loss 0.40",
+      "override": { "planned_loss": "0.40" },
+      "stress_cap_qty": null,
+      "expect": { "quantity": 0, "error": "ZERO_SIZE", "binding": "planned_loss",
+        "caps": { "cash": 1999, "planned_loss": 0, "liquidity": 100000, "exposure": 100000, "ceiling": 100000 } } }
+  ],
+  "allocation": [
+    { "quantity": 1000, "bps": [5000, 5000], "expect": [500, 500] },
+    { "quantity": 1001, "bps": [5000, 5000], "expect": [500, 501] },
+    { "quantity": 400,  "bps": [5000, 5000], "expect": [200, 200] }
+  ],
+  "skipped_price": { "limit": "50.02", "stop_trigger": "49.62", "bid": "50.08", "ask": "50.10", "max_slippage_bp": "10.00",
+    "drift_bp": "15.99", "expect": { "local_status": "local:slippage_exceeded", "code": "SKIPPED_PRICE", "sent": false, "exposure": 0 } },
+  "scenarios": [
+    { "id": "01", "buys": [[500, "50.00"], [500, "50.02"]], "sells": [[500, "50.60"], [500, "51.00"]],
+      "fees": "10.00", "avg_entry": "50.01", "cash_paid": "50010.00", "proceeds": "50800.00", "gross": "790.00", "net": "780.00" },
+    { "id": "02", "buys": [[1000, "50.01"]], "sells": [[500, "50.60"], [500, "50.68"]], "fees": "10.00", "gross": "630.00", "net": "620.00" },
+    { "id": "03", "buys": [[1000, "50.01"]], "sells": [[500, "50.60"], [500, "50.90"]], "fees": "10.00", "gross": "740.00", "net": "730.00" },
+    { "id": "04", "buys": [[1000, "50.01"]], "sells": [[1000, "50.08"]], "fees": "10.00", "gross": "70.00", "net": "60.00", "exit_reason": "TIME_LIMIT" },
+    { "id": "05", "buys": [[1000, "50.01"]], "sells": [[1000, "49.30"]], "fees": "10.00", "gross": "-710.00", "net": "-720.00",
+      "stop_trigger": "49.62", "planned_loss": "480.00", "gross_loss_beyond_planned": "230.00" },
+    { "id": "06", "buys": [[1000, "50.01"]], "sells": [[100, "50.73"], [150, "50.71"], [750, "50.88"]], "fees": "10.00",
+      "human_gross": "177.00", "agent_gross": "652.50", "gross": "829.50", "net": "819.50", "preview_gross_at_bid_50_74": "182.50" },
+    { "id": "07", "buys": [[1000, "50.01"]], "sells": [[500, "50.60"], [500, "50.70"]], "fees": "10.00", "gross": "640.00", "net": "630.00" },
+    { "id": "08", "buys": [[1000, "50.01"]], "sells": [[500, "50.60"], [200, "50.70"], [300, "50.66"]], "fees": "10.00", "gross": "628.00", "net": "618.00" },
+    { "id": "12", "buys": [[400, "50.01"]], "sells": [[200, "50.60"], [200, "51.00"]], "fees": "4.00", "gross": "316.00", "net": "312.00" },
+    { "id": "14", "buys": [[1000, "50.01"]], "sells": [[500, "50.60"], [500, "50.55"]], "fees": "10.00", "gross": "565.00", "net": "555.00" },
+    { "id": "17", "buys": [[400, "50.01"], [100, "50.01"]], "sells": [[500, "50.40"]], "fees": "5.00", "gross": "195.00", "net": "190.00" }
+  ],
+  "operator": [
+    { "id": "06-resolve", "held": 1000, "action": "TakeProfitPercent", "percent_bp": 2500, "expect": { "qty": 250, "desired_residual": 750 } },
+    { "id": "zero-result", "held": 3, "action": "TakeProfitPercent", "percent_bp": 2500, "expect": { "refused": true } },
+    { "id": "16a", "accepted_start": 1000, "desired_residual": 750, "held_now": 900, "pending_exit": 0, "expect": { "sell": 150 } },
+    { "id": "16b", "accepted_start": 1000, "desired_residual": 750, "held_now": 700, "pending_exit": 0, "expect": { "sell": 0, "status": "Completed", "remaining": 700 } },
+    { "id": "10", "held": 0, "working_entry": false, "action": "CloseAll", "expect": { "status": "AlreadyFlat", "sell": 0 } },
+    { "id": "17", "held": 400, "working_entry": true, "action": "CloseAll", "late_entry_fill": 100, "expect": { "cancel_entry": true, "total_sold": 500, "flat": true } },
+    { "id": "18", "held": 500, "action": "CloseAll", "same_key_twice": true, "expect": { "orders_added_by_repeat": 0, "same_receipt": true } }
+  ],
+  "win_rate": [
+    { "wins": 60, "closed": 100, "z_one_sided_95": "1.64485363", "expect": { "rate": "0.60", "wilson_lower_bound_6dp": "0.517810", "above_half": true } },
+    { "example": "nine wins of 1.00, one loss of 15.00", "wins": 9, "closed": 10, "expect": { "rate": "0.90", "net": "-6.00" } }
+  ]
+}

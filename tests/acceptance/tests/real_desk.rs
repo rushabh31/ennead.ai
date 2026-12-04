@@ -1901,7 +1901,7 @@ async fn go_live_auto(d: &Live) {
         ),
         (
             "/v1/live-access/limits",
-            json!({"capital": "1000", "planned_loss": "25", "stress_limit": "55",
+            json!({"capital": "2500", "planned_loss": "25", "stress_limit": "55",
                    "daily_loss": "100"}),
         ),
         (

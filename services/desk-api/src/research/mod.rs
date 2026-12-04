@@ -16,3 +16,6 @@ mod team_questions;
 
 #[cfg(all(test, feature = "testkit"))]
 mod agent_exit;
+
+#[cfg(all(test, feature = "testkit"))]
+mod funnel;

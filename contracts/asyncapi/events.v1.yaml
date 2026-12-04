@@ -43,6 +43,13 @@ channels:
           the event with the same intent_id. position.reviewed may carry payload.rule = "agent_exit" (paper only).
           exit.triggered also carries payload.trigger_usd (Decimal string): the price its rule fired at, the
           modelled price of that market exit's slippage (desk.fill_quality).
+          Rust design rebuild (2026-12-04, additive): risk.reserved and risk.rejected may carry payload.binding (snake_case
+          Binding name or null), payload.caps (object of Binding name to whole shares, e.g. {"cash":1999,"planned_loss":1000,
+          "liquidity":100000,"exposure":100000,"ceiling":100000,"stress":400}) and payload.quantity (integer); never a
+          generated id. entry.skipped (one per entry intent that expired unsent) carries payload.intent_id, payload.code
+          (MISSED code: SKIPPED_PRICE | STALE_DATA | BID_AT_STOP | ENTRY_EXPIRED) and payload.refusals. operator.command
+          carries payload.action (OperatorAction), payload.status (CommandStatus) and payload.qty
+          (paper only; no generated id, as above).
         payload: { $ref: '../schemas/event-envelope.v1.json' }
       clock:
         name: clock
