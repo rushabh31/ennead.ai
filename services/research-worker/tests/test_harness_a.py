@@ -112,10 +112,15 @@ def test_db_name_throwaway_by_default(ev):
 def test_db_name_durable_when_asked(ev):
     assert ev.db_name({"REAL_RUN_EVIDENCE": "1"}, "x") == ("desk_paper_evidence", True)
     assert ev.db_name({"REAL_RUN_DB": "desk_mine"}, "x") == ("desk_mine", True)
-    assert ev.db_name({"REAL_RUN_DB": "desk_mine", "REAL_RUN_EVIDENCE": "1"}, "x") == ("desk_mine", True)
+    assert ev.db_name({"REAL_RUN_DB": "desk_mine", "REAL_RUN_EVIDENCE": "1"}, "x") == (
+        "desk_mine",
+        True,
+    )
 
 
-@pytest.mark.parametrize("bad", ["Desk", "desk-x", "x;drop", "a" * 64, "1desk", "desk_dev", "postgres"])
+@pytest.mark.parametrize(
+    "bad", ["Desk", "desk-x", "x;drop", "a" * 64, "1desk", "desk_dev", "postgres"]
+)
 def test_db_name_refuses_unsafe_names(ev, bad):
     with pytest.raises(ValueError):
         ev.db_name({"REAL_RUN_DB": bad}, "x")
@@ -124,6 +129,9 @@ def test_db_name_refuses_unsafe_names(ev, bad):
 def test_db_steps_create_or_reuse_and_always_migrate(ev):
     assert ev.db_steps(durable=False, exists=False) == ["create", "migrate"]
     assert ev.db_steps(durable=True, exists=False) == ["create", "migrate"]
-    assert ev.db_steps(durable=True, exists=True) == ["migrate", "token"]  # deskctl's --seed is a no-op there
+    assert ev.db_steps(durable=True, exists=True) == [
+        "migrate",
+        "token",
+    ]  # deskctl's --seed is a no-op there
     with pytest.raises(ValueError):  # a throwaway name that exists is never reused
         ev.db_steps(durable=False, exists=True)
