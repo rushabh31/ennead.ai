@@ -231,7 +231,8 @@ pub async fn tick(
         }
         if sd::scan_for(&mut t, connection, date).await?.is_some() {
             t.commit().await?;
-            return Ok(());
+            // The day's scan exists: the intraday spread re-check may be due (paper only).
+            return recheck_tick(pool, cfg, data, now, date).await;
         }
         let state = sd::state_row(&mut t, connection).await?;
         t.commit().await?;
@@ -728,6 +729,13 @@ async fn scan_body(
     let mut facts = Vec::with_capacity(symbols.len());
     {
         let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+        // Intraday spread re-checks of the most recent earlier session: paper only (never read for
+        // a live connection; spec 2026-12-04-intraday-spread-recheck-design).
+        let rechecks = if env == Environment::Paper {
+            sd::recheck_spreads_before(&mut t, connection, date).await?
+        } else {
+            BTreeMap::new()
+        };
         for (symbol, o) in &origins {
             let asset = assets.get(symbol);
             let snap = snaps.get(symbol);
@@ -744,6 +752,7 @@ async fn scan_body(
                     Some(m) => m.get(symbol).copied().flatten(),
                     None => snap.and_then(|s| spread_bp(s.bid, s.ask)),
                 },
+                recheck_spread_bp: rechecks.get(symbol).copied(),
                 has_history: has_history(&mut t, connection, symbol).await?,
             });
         }
@@ -1085,6 +1094,178 @@ fn origin_strings(f: &SymbolFacts) -> Vec<String> {
         .iter()
         .filter_map(|o| serde_json::to_value(o).ok()?.as_str().map(str::to_owned))
         .collect()
+}
+
+// ---------- intraday spread re-check (spec 2026-12-04-intraday-spread-recheck-design) ----------
+
+/// Re-check slots, minutes after midnight New York time: hourly from 10:30 to 14:30.
+pub const RECHECK_SLOTS: [i16; 5] = [630, 690, 750, 810, 870];
+/// Most SPREAD_WIDE symbols re-checked per slot, in scan rank order (about 120 quote calls).
+const RECHECK_MAX_SYMBOLS: usize = 10;
+/// One-minute quote samples per symbol, every five minutes over the last hour.
+const RECHECK_INSTANTS: i64 = 12;
+const RECHECK_STEP_MINUTES: i64 = 5;
+
+/// The re-check slot due at `now` for a session closing at `close_at`: the slot that started within
+/// the last hour, while the session is open. Pure.
+pub fn recheck_slot(now: DateTime<Utc>, close_at: DateTime<Utc>) -> Option<i16> {
+    use chrono::Timelike;
+    if now >= close_at {
+        return None;
+    }
+    let local = now.with_timezone(&crate::calibrate::us_eastern_offset(local_date(now)));
+    let minute = i16::try_from(local.hour() * 60 + local.minute()).ok()?;
+    RECHECK_SLOTS
+        .iter()
+        .copied()
+        .find(|slot| minute >= *slot && minute < *slot + 60)
+}
+
+/// Spawns the slot's re-check when one is due: a paper connection with a data client, the session
+/// open, the slot not yet recorded. Single flight under the scan lock. Never blocks on it.
+async fn recheck_tick(
+    pool: &PgPool,
+    cfg: &IngestConfig,
+    data: Option<Arc<AlpacaDataClient>>,
+    now: DateTime<Utc>,
+    date: NaiveDate,
+) -> anyhow::Result<()> {
+    let Some(data) = data else {
+        return Ok(());
+    };
+    let connection = cfg.connection;
+    let slot = {
+        let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+        if environment(&mut t, connection).await? != Environment::Paper {
+            t.commit().await?;
+            return Ok(());
+        }
+        let sessions = md::sessions_between(&mut t, connection, date, date).await?;
+        let Some(session) = sessions.iter().find(|s| s.date == date && s.open_at <= now) else {
+            t.commit().await?;
+            return Ok(());
+        };
+        let Some(slot) = recheck_slot(now, session.close_at) else {
+            t.commit().await?;
+            return Ok(());
+        };
+        let done = sd::recheck_slot_done(&mut t, connection, date, slot).await?;
+        t.commit().await?;
+        if done {
+            return Ok(());
+        }
+        slot
+    };
+    let mut lock = pool.acquire().await?;
+    let key = scan_lock_key(connection);
+    if !sd::try_scan_lock(&mut lock, &key).await? {
+        return Ok(());
+    }
+    let (pool, cfg) = (pool.clone(), cfg.clone());
+    tokio::spawn(async move {
+        let run = {
+            let (pool, cfg) = (pool.clone(), cfg.clone());
+            tokio::spawn(
+                async move { run_recheck(&pool, &cfg, data.as_ref(), now, date, slot).await },
+            )
+        };
+        match run.await {
+            Ok(Ok((checked, passed))) => tracing::info!(
+                connection = %cfg.connection.as_uuid(),
+                slot,
+                checked,
+                passed,
+                "spread re-check finished"
+            ),
+            Ok(Err(e)) => tracing::warn!(error = %e, slot, "spread re-check failed"),
+            Err(e) => tracing::error!(error = %e, slot, "spread re-check panicked"),
+        }
+        if !matches!(sd::release_scan_lock(&mut lock, &key).await, Ok(true)) {
+            drop(lock.detach());
+        }
+    });
+    Ok(())
+}
+
+/// Re-measures today's SPREAD_WIDE candidates (rank order, at most 10, none that already passed
+/// today) on the last hour of quotes and records the slot. A symbol whose quotes fail or are too
+/// few records no spread (fails closed). Returns (checked, passed).
+pub async fn run_recheck(
+    pool: &PgPool,
+    cfg: &IngestConfig,
+    data: &dyn QuoteHistory,
+    now: DateTime<Utc>,
+    date: NaiveDate,
+    slot: i16,
+) -> anyhow::Result<(usize, usize)> {
+    let connection = cfg.connection;
+    let (policy, feed, symbols) = {
+        let mut t = tx::scoped_read(pool, cfg.tenant).await?;
+        let (policy, _) = sd::policy(&mut t, connection).await?;
+        let feed = md::universe_feed(&mut t, connection).await?;
+        // Checked again under the scan lock: another tick may have finished this slot meanwhile.
+        let scan = match sd::scan_for(&mut t, connection, date).await? {
+            Some(scan) if !sd::recheck_slot_done(&mut t, connection, date, slot).await? => scan,
+            _ => {
+                t.commit().await?;
+                return Ok((0, 0));
+            }
+        };
+        let passed = sd::passed_rechecks_on(&mut t, connection, date).await?;
+        let mut wide: Vec<CandidateRow> = sd::candidates(&mut t, scan.scan_id)
+            .await?
+            .into_iter()
+            .filter(|c| c.reason_code.as_deref() == Some("SPREAD_WIDE"))
+            .filter(|c| !passed.contains(&c.symbol) && !policy.excludes.contains(&c.symbol))
+            .collect();
+        t.commit().await?;
+        wide.sort_by_key(|c| c.rank);
+        let symbols: Vec<String> = wide
+            .into_iter()
+            .take(RECHECK_MAX_SYMBOLS)
+            .map(|c| c.symbol)
+            .collect();
+        (policy, feed, symbols)
+    };
+    let mut rows = Vec::with_capacity(symbols.len());
+    for symbol in &symbols {
+        let mut half = Vec::new();
+        for k in 1..=RECHECK_INSTANTS {
+            let at = now - Duration::minutes(k * RECHECK_STEP_MINUTES);
+            let mut answer = data.sample(symbol, at, &feed).await;
+            for _ in 0..THROTTLE_RETRIES {
+                let Err(BrokerError::Throttled { retry_after_ms }) = answer else {
+                    break;
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    retry_after_ms.clamp(250, 60_000),
+                ))
+                .await;
+                answer = data.sample(symbol, at, &feed).await;
+            }
+            match answer {
+                Ok(Some(q)) => half.extend(q.half_spread_bp),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, symbol, "spread re-check: quotes failed");
+                    half.clear();
+                    break;
+                }
+            }
+        }
+        let spread = calibration::cost::recheck_spread_bp(&half).map(|s| s.round_dp(4));
+        rows.push(sd::RecheckRow {
+            symbol: symbol.clone(),
+            spread_bp: spread,
+            samples: i32::try_from(half.len()).unwrap_or(i32::MAX),
+            passed: spread.is_some_and(|s| s <= policy.max_spread_bp),
+        });
+    }
+    let passed = rows.iter().filter(|r| r.passed).count();
+    let mut t = tx::scoped(pool, cfg.tenant).await?;
+    sd::record_rechecks(&mut t, connection, date, slot, now, &rows).await?;
+    t.commit().await?;
+    Ok((rows.len(), passed))
 }
 
 #[cfg(test)]

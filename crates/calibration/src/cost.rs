@@ -116,6 +116,24 @@ pub fn discovery_spread_bp(samples: &[SpreadSample]) -> Option<Decimal> {
     Some(median * Decimal::TWO)
 }
 
+/// The full spread (bp) of an intraday re-check (spec 2026-12-04-intraday-spread-recheck-design):
+/// 2 x the median of the last hour's half-spread samples, when there are at least 9; `None` =
+/// unknown (fails closed). One session is enough, unlike [`discovery_spread_bp`].
+pub fn recheck_spread_bp(half_spreads: &[Decimal]) -> Option<Decimal> {
+    if half_spreads.len() < 9 {
+        return None;
+    }
+    let mut v = half_spreads.to_vec();
+    v.sort();
+    let n = v.len();
+    let median = if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / Decimal::TWO
+    };
+    Some(median * Decimal::TWO)
+}
+
 /// Fewest fills of one order type before their measured slippage may move the cost model.
 pub const MIN_MEASURED_FILLS: u32 = 50;
 

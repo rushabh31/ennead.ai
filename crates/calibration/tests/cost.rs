@@ -135,3 +135,20 @@ mod cost {
         assert_eq!(r.fee_per_execution, base.fee_per_execution);
     }
 }
+
+// 2026-12-04 intraday spread re-check: the last hour's samples, one session is enough.
+#[test]
+fn the_recheck_spread_is_twice_the_median_of_at_least_nine_samples() {
+    use calibration::cost::recheck_spread_bp;
+    let d = |v: i64| rust_decimal::Decimal::from(v);
+    let eight: Vec<_> = (1..=8).map(d).collect();
+    assert_eq!(recheck_spread_bp(&eight), None, "fewer than 9 fails closed");
+    let nine: Vec<_> = [9, 1, 8, 2, 7, 3, 6, 4, 5].into_iter().map(d).collect();
+    assert_eq!(recheck_spread_bp(&nine), Some(d(10)), "2 x median 5");
+    let ten: Vec<_> = (1..=10).map(d).collect();
+    assert_eq!(
+        recheck_spread_bp(&ten),
+        Some(d(11)),
+        "even count: 2 x (5 + 6) / 2"
+    );
+}

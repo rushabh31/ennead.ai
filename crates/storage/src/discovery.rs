@@ -1117,3 +1117,111 @@ pub async fn workspace_kind(tx: &mut Tx<'_>) -> Result<WorkspaceKind, StorageErr
     kind.parse()
         .map_err(|e: String| StorageError::Sqlx(sqlx::Error::Decode(e.into())))
 }
+
+// ---------- intraday spread re-check (spec 2026-12-04-intraday-spread-recheck-design) ----------
+
+/// One symbol's intraday re-check (`desk.discovery_spread_recheck`). `spread_bp` None: too few
+/// quotes (fails closed, never passed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecheckRow {
+    pub symbol: String,
+    pub spread_bp: Option<Decimal>,
+    pub samples: i32,
+    pub passed: bool,
+}
+
+/// Stores one slot's re-checks. Append-only and idempotent per (session, slot, symbol): a repeated
+/// slot keeps the first rows. Returns the rows written.
+pub async fn record_rechecks(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    session_date: NaiveDate,
+    slot: i16,
+    checked_at: DateTime<Utc>,
+    rows: &[RecheckRow],
+) -> Result<u64, StorageError> {
+    let mut written = 0;
+    for r in rows {
+        written += sqlx::query(
+            "INSERT INTO desk.discovery_spread_recheck
+                    (tenant_id, connection_id, session_date, slot, symbol, checked_at, spread_bp,
+                     samples, passed)
+             VALUES (desk.current_tenant(), $1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(connection.as_uuid())
+        .bind(session_date)
+        .bind(slot)
+        .bind(&r.symbol)
+        .bind(checked_at)
+        .bind(r.spread_bp)
+        .bind(r.samples)
+        .bind(r.passed)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
+    Ok(written)
+}
+
+/// True when `slot` of `session_date` was already re-checked on `connection`.
+pub async fn recheck_slot_done(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    session_date: NaiveDate,
+    slot: i16,
+) -> Result<bool, StorageError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM desk.discovery_spread_recheck
+                         WHERE tenant_id = desk.current_tenant() AND connection_id = $1
+                           AND session_date = $2 AND slot = $3)",
+    )
+    .bind(connection.as_uuid())
+    .bind(session_date)
+    .bind(slot)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Symbols that already passed a re-check on `session_date` (not asked again that day).
+pub async fn passed_rechecks_on(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    session_date: NaiveDate,
+) -> Result<BTreeSet<String>, StorageError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT symbol FROM desk.discovery_spread_recheck
+          WHERE tenant_id = desk.current_tenant() AND connection_id = $1
+            AND session_date = $2 AND passed",
+    )
+    .bind(connection.as_uuid())
+    .bind(session_date)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// What a scan for `before` reads: for the most recent session date earlier than `before` that has
+/// re-checks on `connection`, each symbol's newest measured spread (latest slot with a measurement).
+/// The newest, not the best, so a name that widened again later in the day does not pass.
+pub async fn recheck_spreads_before(
+    tx: &mut Tx<'_>,
+    connection: ConnectionId,
+    before: NaiveDate,
+) -> Result<BTreeMap<String, Decimal>, StorageError> {
+    let rows: Vec<(String, Decimal)> = sqlx::query_as(
+        "SELECT DISTINCT ON (symbol) symbol, spread_bp
+           FROM desk.discovery_spread_recheck
+          WHERE tenant_id = desk.current_tenant() AND connection_id = $1
+            AND spread_bp IS NOT NULL
+            AND session_date = (SELECT max(session_date) FROM desk.discovery_spread_recheck
+                                 WHERE tenant_id = desk.current_tenant() AND connection_id = $1
+                                   AND session_date < $2)
+          ORDER BY symbol, slot DESC",
+    )
+    .bind(connection.as_uuid())
+    .bind(before)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}

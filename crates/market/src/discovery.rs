@@ -88,6 +88,11 @@ pub struct SymbolFacts {
     pub last_price: Option<Decimal>,
     pub prev_dollar_volume: Option<Decimal>,
     pub spread_bp: Option<Decimal>,
+    /// The newest measured intraday re-check of the previous session (paper only; spec
+    /// 2026-12-04-intraday-spread-recheck-design). At most `max_spread_bp`, it lifts `SpreadWide` and
+    /// ranks first among new symbols; `spread_bp` stays the multi-session number.
+    #[serde(default)]
+    pub recheck_spread_bp: Option<Decimal>,
     /// Enough `calibration_bar` rows already stored.
     pub has_history: bool,
 }
@@ -129,15 +134,17 @@ pub fn select(policy: &DiscoveryPolicy, facts: Vec<SymbolFacts>) -> Selected {
             None => survivors.push(f),
         }
     }
-    // Pins first in symbol order, then dollar volume descending, then symbol.
+    // Pins first in symbol order, then re-checked (option A: they take the new-symbol slots
+    // first), then dollar volume descending, then symbol.
     survivors.sort_by_key(|f| {
         let pin = is_pin(f);
+        let rechecked = !pin && rechecked(policy, f);
         let dv = if pin {
             Decimal::ZERO
         } else {
             -f.prev_dollar_volume.unwrap_or_default()
         };
-        (!pin, dv, f.symbol.clone())
+        (!pin, !rechecked, dv, f.symbol.clone())
     });
     let max_watch = policy.max_watch.min(MAX_WATCH_CEILING) as usize;
     let mut watch = Vec::new();
@@ -155,6 +162,12 @@ pub fn select(policy: &DiscoveryPolicy, facts: Vec<SymbolFacts>) -> Selected {
     }
     skipped.sort_by(|a, b| a.0.symbol.cmp(&b.0.symbol));
     Selected { watch, skipped }
+}
+
+/// A passing intraday spread re-check (at most `max_spread_bp`).
+fn rechecked(policy: &DiscoveryPolicy, f: &SymbolFacts) -> bool {
+    f.recheck_spread_bp
+        .is_some_and(|r| r <= policy.max_spread_bp)
 }
 
 /// The first failing check in enum order, or None when the symbol passes the filter.
@@ -178,7 +191,7 @@ fn first_failure(policy: &DiscoveryPolicy, f: &SymbolFacts) -> Option<Skip> {
         Some(Skip::PriceBelowMin)
     } else if dv < policy.min_dollar_volume {
         Some(Skip::Illiquid)
-    } else if spread > policy.max_spread_bp {
+    } else if spread > policy.max_spread_bp && !rechecked(policy, f) {
         Some(Skip::SpreadWide)
     } else {
         None
@@ -209,6 +222,7 @@ fn merge(group: Vec<SymbolFacts>) -> SymbolFacts {
         last_price: agree(g.iter().map(|f| f.last_price)),
         prev_dollar_volume: agree(g.iter().map(|f| f.prev_dollar_volume)),
         spread_bp: agree(g.iter().map(|f| f.spread_bp)),
+        recheck_spread_bp: agree(g.iter().map(|f| f.recheck_spread_bp)),
         has_history: g.iter().all(|f| f.has_history),
     }
 }

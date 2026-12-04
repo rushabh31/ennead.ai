@@ -59,7 +59,13 @@ Facts come from the Alpaca asset list (tradable, listed) and snapshots (last pri
 | `OVER_CAP` | The watchlist already holds `max_watch` symbols |
 | `NEW_SYMBOL_CAP` | Symbol has no stored history and `max_new_per_day` new symbols are already in |
 
-Survivors are ordered pins first (by symbol), then by dollar volume descending, then by symbol, and fill the watchlist up to `max_watch`. Golden cases are in `contracts/test-vectors/discovery.json`.
+Survivors are ordered pins first (by symbol), then re-checked symbols (below), then by dollar volume descending, then by symbol, and fill the watchlist up to `max_watch`. Golden cases are in `contracts/test-vectors/discovery.json`.
+
+### Intraday spread re-check (paper)
+
+The five-session spread median can lag a name whose spread has tightened. On a **paper** connection, once the day's scan exists, the account worker re-measures the day's `SPREAD_WIDE` symbols hourly at 10:30, 11:30, 12:30, 13:30 and 14:30 New York time while the session is open: at most 10 symbols per slot in scan rank order, skipping any that already passed that day. Each symbol is sampled at 12 instants, 5 minutes apart, over the last hour; the full spread is 2 x the median half spread and needs at least 9 valid samples, otherwise no result is recorded (it fails closed). Results go to the append-only `desk.discovery_spread_recheck`.
+
+The next scan reads, per symbol, the newest measured re-check from the most recent earlier session. A re-check at most `max_spread_bp` lifts `SPREAD_WIDE`, and the symbol takes a `max_new_per_day` slot ahead of higher dollar-volume new symbols; the cap itself is unchanged. The stored candidate keeps its five-session spread, calibration keeps its own spread cost, and every run still checks the live quote's spread before entry. Live connections are never re-checked.
 
 ### Policy
 
