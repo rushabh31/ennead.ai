@@ -1036,14 +1036,16 @@ pub async fn follows(tx: &mut Tx<'_>, mandate: MandateId) -> Result<bool, Storag
 /// The active revision's list (none active: nothing). The connection is the account's market
 /// connection as `market_data::symbol_connection` resolves it (non-withdrawn Alpaca of the
 /// account's environment; on the live book the live-access connection), lowest id first. Only the
-/// newest scan counts, and only its eligible rows with `valid_until > now`.
+/// newest scan counts, and only its eligible rows with `valid_until > now`; a mandate in the
+/// paper-only exploration lane also gets that scan's calibrated skipped (no-edge) rows, unexpired
+/// (spec 2026-12-04-exploration-watches-shortlist-design).
 pub async fn mandate_symbols(
     tx: &mut Tx<'_>,
     mandate: MandateId,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>, StorageError> {
-    let row: Option<(Uuid, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT m.account_id, v.policy
+    let row: Option<(Uuid, bool, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT m.account_id, m.exploration, v.policy
            FROM desk.mandate m
            LEFT JOIN desk.mandate_version v
              ON v.tenant_id = m.tenant_id AND v.mandate_id = m.mandate_id
@@ -1053,7 +1055,7 @@ pub async fn mandate_symbols(
     .bind(mandate.as_uuid())
     .fetch_optional(&mut **tx)
     .await?;
-    let (account, Some(policy)) = row.ok_or(StorageError::NotFound("mandate"))? else {
+    let (account, exploration, Some(policy)) = row.ok_or(StorageError::NotFound("mandate"))? else {
         return Ok(Vec::new());
     };
     let policy: domain::policy::MandatePolicy = serde_json::from_value(policy).map_err(decode)?;
@@ -1083,10 +1085,16 @@ pub async fn mandate_symbols(
             let eligible: Vec<String> = sqlx::query_scalar(
                 "SELECT symbol FROM desk.discovery_candidate
                   WHERE tenant_id = desk.current_tenant() AND scan_id = $1
-                    AND state = 'eligible' AND valid_until > $2",
+                    AND valid_until > $2
+                    AND (state = 'eligible'
+                         -- Exploration lane (paper only, DB CHECK mandate_exploration_paper): it
+                         -- trades when nothing shows an edge, so it also watches calibrated
+                         -- no-edge pairs (spec 2026-12-04-exploration-watches-shortlist-design).
+                         OR ($3 AND state = 'skipped' AND calibration_id IS NOT NULL))",
             )
             .bind(scan.scan_id)
             .bind(now)
+            .bind(exploration)
             .fetch_all(&mut **tx)
             .await?;
             symbols.extend(eligible);

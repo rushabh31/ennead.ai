@@ -1143,6 +1143,97 @@ async fn mandate_symbols_follow_the_newest_unexpired_shortlist_minus_excludes(ow
     assert_eq!(read(d.api.clone()).await, syms(&["MRDN", "ORLN", "VLTA"]));
 }
 
+/// A skipped candidate that was calibrated (a stored calibration, it showed no edge).
+async fn tested(d: &Desk, symbol: &str, rank: i32, valid_until: &str) -> CandidateRow {
+    calibration_of(d, symbol, false).await;
+    let id: Uuid =
+        sqlx::query_scalar("SELECT calibration_id FROM desk.calibration WHERE symbol = $1")
+            .bind(symbol)
+            .fetch_one(&d.owner)
+            .await
+            .unwrap();
+    CandidateRow {
+        reason_code: Some("selection_failed".into()),
+        calibration_id: Some(id),
+        ..cand(symbol, rank, false, Some(valid_until))
+    }
+}
+
+// 2026-12-04 exploration shakedown: the lane trades when nothing shows an edge, so a following
+// mandate in the lane also watches the shortlist's calibrated, unexpired, no-edge candidates.
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn an_exploration_mandate_also_watches_the_shortlists_tested_pairs(owner: PgPool) {
+    let d = desk(owner).await;
+    let c = d.paper();
+    let m = d.t.ids.mandate;
+    let tenant = d.tenant();
+    let read = |pool: PgPool| async move {
+        let mut t = tx::scoped(&pool, tenant).await.unwrap();
+        disc::mandate_symbols(&mut t, m, now()).await.unwrap()
+    };
+    let base = syms(&["KITE", "MRDN", "ORLN", "VLTA"]);
+    d.record(
+        c,
+        "2026-12-01",
+        vec![
+            cand("NVDA", 1, true, Some("2026-12-02T21:00:00Z")),
+            tested(&d, "SPY", 2, "2026-12-02T21:00:00Z").await,
+            tested(&d, "IWM", 3, "2026-12-02T21:00:00Z").await,
+            tested(&d, "OLDT", 4, "2026-12-01T14:00:00Z").await,
+            cand("WIDE", 5, false, Some("2026-12-02T21:00:00Z")),
+        ],
+    )
+    .await;
+    let mut t = tx::scoped(&d.api, tenant).await.unwrap();
+    disc::set_follow(&mut t, tenant, m, true, d.t.ids.user)
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    let following = syms(&["KITE", "MRDN", "NVDA", "ORLN", "VLTA"]);
+    assert_eq!(
+        read(d.worker.clone()).await,
+        following,
+        "lane off: edge only"
+    );
+
+    sqlx::query("UPDATE desk.mandate SET exploration = true WHERE mandate_id = $1")
+        .bind(m.as_uuid())
+        .execute(&d.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        read(d.worker.clone()).await,
+        syms(&["IWM", "KITE", "MRDN", "NVDA", "ORLN", "SPY", "VLTA"]),
+        "lane on: plus calibrated, unexpired, no-edge; never uncalibrated or expired"
+    );
+
+    d.save(
+        c,
+        &DiscoveryPolicy {
+            excludes: syms(&["SPY"]),
+            ..DiscoveryPolicy::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(d.api.clone()).await,
+        syms(&["IWM", "KITE", "MRDN", "NVDA", "ORLN", "VLTA"]),
+        "excludes still win"
+    );
+
+    let mut t = tx::scoped(&d.api, tenant).await.unwrap();
+    disc::set_follow(&mut t, tenant, m, false, d.t.ids.user)
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+    assert_eq!(
+        read(d.worker.clone()).await,
+        base,
+        "not following: allow-list only"
+    );
+}
+
 #[sqlx::test(migrator = "storage::MIGRATOR")]
 async fn proposals_are_capped_at_ten_a_day(owner: PgPool) {
     let d = desk(owner).await;
