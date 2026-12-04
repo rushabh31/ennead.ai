@@ -120,6 +120,7 @@ fn rank_matches_vectors_and_is_order_invariant() {
                 last_price: None,
                 prev_dollar_volume: None,
                 spread_bp: None,
+                recheck_spread_bp: None,
                 has_history: true,
             })
             .collect();
@@ -168,6 +169,7 @@ fn fact_strategy() -> impl Strategy<Value = SymbolFacts> {
             last_price: price,
             prev_dollar_volume: dv,
             spread_bp: spread,
+            recheck_spread_bp: None,
             has_history: h,
         })
 }
@@ -196,4 +198,72 @@ proptest! {
         rev.reverse();
         prop_assert_eq!(select(&p, rev), out);
     }
+}
+
+// 2026-12-04 intraday spread re-check (spec 2026-12-04-intraday-spread-recheck-design, option A).
+fn fact(symbol: &str, dv: i64, spread: i64, recheck: Option<i64>, history: bool) -> SymbolFacts {
+    SymbolFacts {
+        symbol: symbol.into(),
+        name: None,
+        origins: BTreeSet::from([Origin::Base]),
+        tradable: Some(true),
+        listed: Some(true),
+        last_price: Some(Decimal::from(50)),
+        prev_dollar_volume: Some(Decimal::from(dv)),
+        spread_bp: Some(Decimal::from(spread)),
+        recheck_spread_bp: recheck.map(Decimal::from),
+        has_history: history,
+    }
+}
+
+fn recheck_policy() -> DiscoveryPolicy {
+    policy(&serde_json::json!({"max_spread_bp": "10", "max_new_per_day": 1}))
+}
+
+#[test]
+fn a_passing_recheck_lifts_spread_wide_and_a_failing_one_does_not() {
+    let out = select(
+        &recheck_policy(),
+        vec![
+            fact("TGHT", 9_000_000, 40, Some(8), true),
+            fact("WIDE", 9_000_000, 40, Some(12), true),
+            fact("NONE", 9_000_000, 40, None, true),
+        ],
+    );
+    assert_eq!(symbols(&out.watch), ["TGHT"]);
+    assert_eq!(
+        skipped_json(&out),
+        serde_json::json!([
+            {"symbol": "NONE", "reason": "SPREAD_WIDE"},
+            {"symbol": "WIDE", "reason": "SPREAD_WIDE"}
+        ])
+    );
+}
+
+#[test]
+fn a_rechecked_new_symbol_takes_the_cap_slot_first_but_pins_stay_first() {
+    // One new-symbol slot: the re-checked one beats a higher dollar volume new symbol.
+    let out = select(
+        &recheck_policy(),
+        vec![
+            fact("BIGV", 90_000_000, 5, None, false),
+            fact("RECH", 3_000_000, 40, Some(6), false),
+        ],
+    );
+    assert_eq!(symbols(&out.watch), ["RECH"]);
+    assert_eq!(
+        skipped_json(&out),
+        serde_json::json!([{"symbol": "BIGV", "reason": "NEW_SYMBOL_CAP"}])
+    );
+    // A pin still comes first and takes the slot.
+    let p =
+        policy(&serde_json::json!({"max_spread_bp": "10", "max_new_per_day": 1, "pins": ["PINN"]}));
+    let out = select(
+        &p,
+        vec![
+            fact("PINN", 2_500_000, 5, None, false),
+            fact("RECH", 3_000_000, 40, Some(6), false),
+        ],
+    );
+    assert_eq!(symbols(&out.watch), ["PINN"]);
 }

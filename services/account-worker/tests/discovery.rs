@@ -1028,3 +1028,163 @@ async fn a_refused_sampler_keeps_the_snapshot_rule(owner: PgPool) {
     assert_eq!(s.universe().await, ["AAAA", "BBBB", "CCCC", "MSFT"]);
     assert_eq!(s.count("SELECT count(*) FROM desk.spread_sample").await, 0);
 }
+
+// 2026-12-04 intraday spread re-check: hourly slots 10:30..14:30 New York time, while open.
+#[test]
+fn the_recheck_slot_is_the_hourly_slot_started_within_the_last_hour_while_open() {
+    use account_worker::discovery::recheck_slot;
+    // 2026-12-04 is EST (UTC-5): 10:30 ET = 15:30Z, close 16:00 ET = 21:00Z.
+    let close: DateTime<Utc> = "2026-12-04T21:00:00Z".parse().unwrap();
+    let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(
+        recheck_slot(at("2026-12-04T15:29:00Z"), close),
+        None,
+        "before 10:30"
+    );
+    assert_eq!(recheck_slot(at("2026-12-04T15:30:00Z"), close), Some(630));
+    assert_eq!(recheck_slot(at("2026-12-04T16:29:59Z"), close), Some(630));
+    assert_eq!(recheck_slot(at("2026-12-04T16:30:00Z"), close), Some(690));
+    assert_eq!(
+        recheck_slot(at("2026-12-04T19:45:00Z"), close),
+        Some(870),
+        "14:45"
+    );
+    assert_eq!(
+        recheck_slot(at("2026-12-04T20:30:00Z"), close),
+        None,
+        "15:30: no slot"
+    );
+    // An early close (13:00 ET = 18:00Z) ends the re-checks.
+    let early: DateTime<Utc> = "2026-12-04T18:00:00Z".parse().unwrap();
+    assert_eq!(recheck_slot(at("2026-12-04T18:10:00Z"), early), None);
+}
+
+/// Quote history for the re-check: AAA and D* trade 4 bp wide, BBB 60 bp, CCC's quotes fail.
+struct Hour;
+
+#[async_trait]
+impl brokers::alpaca_quotes::QuoteHistory for Hour {
+    async fn sample(
+        &self,
+        symbol: &str,
+        at: DateTime<Utc>,
+        _feed: &str,
+    ) -> Result<Option<brokers::alpaca_quotes::QuoteSample>, BrokerError> {
+        let half = match symbol {
+            "CCC" => return Err(BrokerError::Unsupported("500".into())),
+            "BBB" => dec!(30),
+            _ => dec!(2),
+        };
+        Ok(Some(brokers::alpaca_quotes::QuoteSample {
+            symbol: symbol.into(),
+            at,
+            half_spread_bp: Some(half),
+            quotes: 5,
+        }))
+    }
+}
+
+#[sqlx::test(migrator = "storage::MIGRATOR")]
+async fn a_recheck_measures_ten_spread_wide_symbols_in_rank_order_and_skips_passed_ones(
+    owner: PgPool,
+) {
+    use account_worker::discovery::run_recheck;
+    use storage::discovery::{self as sd, CandidateRow, NewScan};
+    let s = setup(owner, 1, false).await;
+    let date = d("2026-12-04");
+    let cand = |symbol: &str, rank: i32, reason: &str| CandidateRow {
+        symbol: symbol.into(),
+        name: None,
+        origins: vec!["base".into()],
+        rank,
+        state: "skipped".into(),
+        reason_code: Some(reason.into()),
+        last_price: Some(dec!(50)),
+        prev_dollar_volume: Some(dec!(90000000)),
+        spread_bp: Some(dec!(46)),
+        calibration_id: None,
+        strategy_version_id: None,
+        score_bp: None,
+        ev_net: None,
+        es95: None,
+        lower_bound: None,
+        valid_until: None,
+    };
+    // 12 SPREAD_WIDE (AAA, BBB, CCC, DDA..DDI) and one ILLIQUID; the last two wide ones miss the cap.
+    let mut cands = vec![
+        cand("AAA", 1, "SPREAD_WIDE"),
+        cand("BBB", 2, "SPREAD_WIDE"),
+        cand("CCC", 3, "SPREAD_WIDE"),
+        cand("ILL", 4, "ILLIQUID"),
+    ];
+    for (i, sym) in [
+        "DDA", "DDB", "DDC", "DDD", "DDE", "DDF", "DDG", "DDH", "DDI",
+    ]
+    .iter()
+    .enumerate()
+    {
+        cands.push(cand(sym, 5 + i as i32, "SPREAD_WIDE"));
+    }
+    let mut t = storage::tx::scoped(&s.worker, s.cfg.tenant).await.unwrap();
+    sd::record_scan(
+        &mut t,
+        s.cfg.connection,
+        NewScan {
+            session_date: date,
+            policy_revision: 0,
+            policy: DiscoveryPolicy::default(),
+            source_status: Default::default(),
+            considered: 13,
+            passed_filter: 0,
+            calibrated: 0,
+            with_edge: 0,
+            digest: "sha256:ignored".into(),
+            finished_at: "2026-12-04T14:00:00Z".parse().unwrap(),
+            candidates: cands,
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let now: DateTime<Utc> = "2026-12-04T15:35:00Z".parse().unwrap();
+    let r = run_recheck(&s.worker, &s.cfg, &Hour, now, date, 630)
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        (10, 8),
+        "AAA and DDA..DDG pass; BBB wide; CCC failed closed"
+    );
+    let rows: Vec<(String, Option<rust_decimal::Decimal>, i32, bool)> = sqlx::query_as(
+        "SELECT symbol, spread_bp, samples, passed FROM desk.discovery_spread_recheck
+         WHERE slot = 630 ORDER BY symbol",
+    )
+    .fetch_all(&s.owner)
+    .await
+    .unwrap();
+    let get = |sym: &str| rows.iter().find(|r| r.0 == sym).cloned();
+    assert_eq!(get("AAA"), Some(("AAA".into(), Some(dec!(4)), 12, true)));
+    assert_eq!(get("BBB"), Some(("BBB".into(), Some(dec!(60)), 12, false)));
+    assert_eq!(get("CCC"), Some(("CCC".into(), None, 0, false)));
+    assert_eq!(get("ILL"), None, "only SPREAD_WIDE is re-checked");
+    assert_eq!(get("DDH"), None, "the 10-symbol cap");
+
+    // The next slot skips today's passes: BBB, CCC, DDH, DDI remain.
+    let r = run_recheck(
+        &s.worker,
+        &s.cfg,
+        &Hour,
+        now + chrono::Duration::hours(1),
+        date,
+        690,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, (4, 2));
+    // A slot already done is not measured again.
+    let r = run_recheck(&s.worker, &s.cfg, &Hour, now, date, 630)
+        .await
+        .unwrap();
+    assert_eq!(r, (0, 0));
+}
