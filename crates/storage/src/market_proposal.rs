@@ -19,8 +19,9 @@
 //!   current mandate (bounded by the saved live limits on a live account).
 //! - Modelled inputs (documented, deterministic, no calibration): the liquidity cap is
 //!   `floor(last closed bar volume * policy.max_participation_pct / 100)`, capped at the manifest
-//!   capacity; the exposure cap is `floor(capital * policy.max_issuer_concentration_pct / 100 /
-//!   limit)`; the stress exit is one more stop distance below the stop (an overnight run: the lower
+//!   capacity; the exposure cap is `floor(min(capital * policy.max_issuer_concentration_pct / 100,
+//!   sector room) / limit)`, the sector room being `risk::sector::sector_cap(capital)` less the
+//!   account's other exposure in the sector (D10 (a); `SYN:` fixture instruments exempt); the stress exit is one more stop distance below the stop (an overnight run: the lower
 //!   of that and `limit * (1 - g)`, and the size is capped by the gap loss, design 7); the expected entry price is
 //!   the limit; four venue executions are assumed (two entry fills, scale-out, exit), as in the
 //!   fixture sessions; no model cost is reserved (the Market start invokes no model role).
@@ -38,6 +39,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strategy::{StrategyManifest, StrategyManifestLite};
+use uuid::Uuid;
 
 /// How long a Market decision stays valid after it was made (wall clock, plan §0.3: checked in T1
 /// against the same wall clock).
@@ -128,6 +130,9 @@ pub struct MarketSnapshot {
     pub digest: String,
     pub evidence_refs: Vec<String>,
     pub terms: MarketTerms,
+    /// D10 (a): the account's open plus pending notional in the symbol's sector, other runs
+    /// only, read now in the caller's transaction (not stored in the snapshot).
+    pub sector_held: Decimal,
 }
 
 pub fn snapshot_id(run: RunId) -> String {
@@ -153,6 +158,19 @@ pub(crate) async fn snapshot(tx: &mut Tx<'_>, run: RunId) -> Result<MarketSnapsh
         .as_str()
         .ok_or_else(|| bad("no digest"))?
         .to_string();
+    let account: Uuid = sqlx::query_scalar(
+        "SELECT account_id FROM desk.workflow_run
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_one(&mut **tx)
+    .await?;
+    // An unmapped symbol is its own sector.
+    let sector = crate::sectors::sector_of(tx, &terms.symbol)
+        .await?
+        .unwrap_or_else(|| terms.symbol.clone());
+    let sector_held =
+        crate::sectors::sector_exposure(tx, AccountId::from_uuid(account), run, &sector).await?;
     let evidence_refs = snap["evidence_refs"]
         .as_array()
         .map(|a| {
@@ -166,6 +184,7 @@ pub(crate) async fn snapshot(tx: &mut Tx<'_>, run: RunId) -> Result<MarketSnapsh
         digest,
         evidence_refs,
         terms,
+        sector_held,
     })
 }
 
@@ -259,6 +278,9 @@ fn assess_overnight(
         ..input.clone()
     };
     let mut assessment = research::assess_sized(m, strategy_version, gated);
+    // R1 explains the original input with the stress cap, sized or refused (the gated input
+    // would read `ceiling` and carry no `stress` cap).
+    assessment.explained = Some((input.clone(), risk::explain_long(&input, Some(cap))));
     if let Some((stored, sizing)) = assessment.sizing.as_mut() {
         let capped =
             risk::sizing::size_long_capped(&input, Some(cap)).map_err(|_| gap_unavailable())?;
@@ -277,6 +299,7 @@ pub fn sizing_input(
     terms: &MarketTerms,
     manifest: &StrategyManifest,
     m: &MandateState,
+    sector_held: Decimal,
 ) -> Result<risk::SizingInput, Unpriced> {
     let limit = terms.ask;
     if limit <= Decimal::ZERO || limit.normalize().scale() > 2 || terms.bid <= Decimal::ZERO {
@@ -307,7 +330,17 @@ pub fn sizing_input(
     let liquidity = terms.last_volume.map_or(0, |v| {
         floor_qty(pct(Decimal::from(v), m.policy.max_participation_pct)).min(capacity)
     });
-    let exposure = floor_qty(pct(m.capital, m.policy.max_issuer_concentration_pct) / limit);
+    // D10 (a): the sector room left under `risk::sector` also caps the exposure; a fixture
+    // instrument (`SYN:`) is exempt, as in the gate. Overflow sizes nothing.
+    let issuer = pct(m.capital, m.policy.max_issuer_concentration_pct);
+    let room = if terms.symbol.starts_with("SYN:") {
+        Some(issuer)
+    } else {
+        risk::sector::sector_cap(m.capital)
+            .and_then(|cap| cap.checked_sub(sector_held))
+            .map(|room| issuer.min(room.max(Decimal::ZERO)))
+    };
+    let exposure = room.and_then(|r| r.checked_div(limit)).map_or(0, floor_qty);
     let stress_exit = (stop - (limit - stop)).max(tick());
     let mut stress_exit = stress_exit;
     stress_exit.rescale(2);
@@ -350,6 +383,7 @@ pub fn recompute(
     terms: &MarketTerms,
     manifest: Option<&StrategyManifest>,
     m: &MandateState,
+    sector_held: Decimal,
 ) -> MarketRecomputed {
     let none = |code: &str, message: String| MarketRecomputed {
         selected: None,
@@ -357,6 +391,7 @@ pub fn recompute(
             sizing: None,
             gate: Some((leak(code), message)),
             gate_code: None,
+            explained: None,
         },
         exit_policy: None,
     };
@@ -366,7 +401,7 @@ pub fn recompute(
             format!("No strategy qualified for {}.", terms.symbol),
         );
     };
-    let input = match sizing_input(terms, manifest, m) {
+    let input = match sizing_input(terms, manifest, m, sector_held) {
         Ok(input) => input,
         Err(u) => return none(&u.code, u.message),
     };
@@ -400,6 +435,35 @@ pub fn recompute(
     }
 }
 
+/// S2: the refused risk decision of a Market proposal `build` could not make (`code`, `message`
+/// are its `Unpriced`), or `None` when nothing was sized. The caller records it in the
+/// abstention's transaction (`market_runs::propose`).
+pub fn refused_risk_decision(
+    run_id: RunId,
+    snap: &MarketSnapshot,
+    manifest: &StrategyManifest,
+    m: &MandateState,
+    refusal: (&str, &str),
+    now: DateTime<Utc>,
+) -> Result<Option<crate::risk_decision::RiskDecisionRow>, StorageError> {
+    let server = recompute(&snap.terms, Some(manifest), m, snap.sector_held);
+    server
+        .assessment
+        .explained
+        .as_ref()
+        .map(|e| {
+            crate::risk_decision::RiskDecisionRow::of(
+                run_id,
+                None,
+                e,
+                Some(refusal),
+                &m.policy_digest,
+                now,
+            )
+        })
+        .transpose()
+}
+
 /// Reason codes are `&'static str` in `Assessment`; Market codes come from this fixed set.
 fn leak(code: &str) -> &'static str {
     match code {
@@ -431,7 +495,7 @@ pub fn build(
         .selected
         .as_ref()
         .ok_or_else(|| unpriced("NO_ELIGIBLE_SCORE", "No strategy qualified."))?;
-    let server = recompute(terms, Some(manifest), m);
+    let server = recompute(terms, Some(manifest), m, snap.sector_held);
     let (Some((input, sizing)), Some(exit_policy)) =
         (server.assessment.sizing.as_ref(), server.exit_policy)
     else {

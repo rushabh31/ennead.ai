@@ -7,17 +7,32 @@ use rust_decimal_macros::dec;
 
 #[test]
 fn halves_from_half_the_drawdown_limit() {
-    assert_eq!(throttled_planned_loss(dec!(25), dec!(0), dec!(100)), dec!(25));
-    assert_eq!(throttled_planned_loss(dec!(25), dec!(49.99), dec!(100)), dec!(25));
-    assert_eq!(throttled_planned_loss(dec!(25), dec!(50), dec!(100)), dec!(12.5));
-    assert_eq!(throttled_planned_loss(dec!(25), dec!(120), dec!(100)), dec!(12.5));
+    assert_eq!(
+        throttled_planned_loss(dec!(25), dec!(0), dec!(100)),
+        dec!(25)
+    );
+    assert_eq!(
+        throttled_planned_loss(dec!(25), dec!(49.99), dec!(100)),
+        dec!(25)
+    );
+    assert_eq!(
+        throttled_planned_loss(dec!(25), dec!(50), dec!(100)),
+        dec!(12.5)
+    );
+    assert_eq!(
+        throttled_planned_loss(dec!(25), dec!(120), dec!(100)),
+        dec!(12.5)
+    );
 }
 
 #[test]
 fn no_drawdown_is_never_throttled() {
     // A zero limit allows no drawdown, but no drawdown is not a breach (limits.rs).
     assert_eq!(throttled_planned_loss(dec!(25), dec!(0), dec!(0)), dec!(25));
-    assert_eq!(throttled_planned_loss(dec!(25), dec!(0.01), dec!(0)), dec!(12.5));
+    assert_eq!(
+        throttled_planned_loss(dec!(25), dec!(0.01), dec!(0)),
+        dec!(12.5)
+    );
 }
 
 proptest! {

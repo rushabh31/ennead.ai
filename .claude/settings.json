@@ -30,6 +30,13 @@
       "Bash(git log:*)",
       "Bash(git show:*)"
     ],
+    "deny": [
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Read(./.env)",
+      "Read(./deploy/.env)",
+      "Read(./secrets/**)"
+    ],
     "ask": [
       "Bash(make dev-db:*)",
       "Bash(scripts/dev-db.sh:*)",
@@ -40,13 +47,6 @@
       "Bash(pnpm add:*)",
       "Bash(uv add:*)",
       "Bash(make ci)"
-    ],
-    "deny": [
-      "Bash(git push --force:*)",
-      "Bash(git push -f:*)",
-      "Read(./.env)",
-      "Read(./deploy/.env)",
-      "Read(./secrets/**)"
     ]
   },
   "hooks": {
@@ -54,7 +54,10 @@
       {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-paths.sh" }
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard-paths.sh"
+          }
         ]
       }
     ],
@@ -62,9 +65,16 @@
       {
         "matcher": "Edit|Write|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/format-file.sh", "timeout": 30 }
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/format-file.sh",
+            "timeout": 30
+          }
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "ponytail@ponytail": true
   }
 }

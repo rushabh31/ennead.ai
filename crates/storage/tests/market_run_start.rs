@@ -130,7 +130,7 @@ async fn desk(owner: PgPool, quote_age: Duration) -> Desk {
     // The seeded mandate pins only fixture versions; this one pins the three market versions.
     // R-E 2: a Market run also needs the symbol in the mandate's own `allowed_symbols`.
     sqlx::query(
-        "UPDATE desk.mandate_version SET strategy_version_ids =
+        "UPDATE desk.mandate_version SET capital_usd = 5000, strategy_version_ids =
            ARRAY['event-continuation@4','range-breakout@3','trend-following@5'],
            policy = jsonb_set(policy, '{allowed_symbols}', '[\"AAPL\"]')",
     )
@@ -339,7 +339,7 @@ mod research_market_run_start {
     }
 
     /// The proposal of a qualifying pair (TEST-ONLY calibration of range-breakout@3), priced from
-    /// the run's own snapshot: AAPL ask 189.37, seeded mandate (capital 2,050, planned loss 25,
+    /// the run's own snapshot: AAPL ask 189.37, seeded mandate (capital raised to 5,000 here, planned loss 25,
     /// fee buffer 1.00), last closed bar volume 1,000.
     #[sqlx::test(migrator = "storage::MIGRATOR")]
     async fn a_qualifying_test_calibration_gets_a_real_market_proposal(pool: PgPool) {
@@ -372,8 +372,8 @@ mod research_market_run_start {
         // Entry limit = the snapshot's ask; stop = 189.37 * (1 - 105.94 bp), half-even to a cent.
         assert_eq!(p.limit_price, dec!(189.37));
         assert_eq!(p.stop_trigger, dec!(187.36));
-        // Loss/share 189.37 - 187.36 + 0.07 = 2.08 -> 12; cash (2050 - 1) / 189.37 -> 10;
-        // liquidity 5% of 1,000 = 50; issuer cap 2050 / 189.37 -> 10: 10 shares.
+        // Loss/share 189.37 - 187.36 + 0.07 = 2.08 -> 12; cash (5000 - 1) / 189.37 -> 26;
+        // liquidity 5% of 1,000 = 50; sector room 40% of 5,000 = 2,000 / 189.37 -> 10: 10 shares.
         assert_eq!(p.quantity, 10);
         assert_eq!(p.cash_reservation, dec!(1894.70));
         assert_eq!(p.planned_loss, dec!(20.80));

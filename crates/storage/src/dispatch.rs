@@ -6,9 +6,9 @@ use crate::positions::{self, Fact, RunRef};
 use crate::tx::{self, Tx};
 use crate::{lease, StorageError};
 use brokers::{BrokerError, BrokerOrder, CommandOutcome, OrderRequest, SimOrderRole};
-use domain::enums::{Environment, GatewayKind, OrderState, RunStatus};
+use domain::enums::{Environment, GatewayKind, MissedCode, OrderState, RunStatus};
 use domain::events::EventType;
-use domain::ids::{AccountId, IntentId, RunId, TenantId};
+use domain::ids::{AccountId, DecisionId, IntentId, RunId, TenantId};
 use execution::{apply, resend_allowed, ApplyResult, OrderEvent, OrderView, Side};
 use futures::FutureExt;
 use rust_decimal::Decimal;
@@ -522,6 +522,112 @@ pub fn entry_quote_refusal(
     None
 }
 
+fn json_decimal(v: &serde_json::Value) -> Option<Decimal> {
+    match v {
+        serde_json::Value::String(s) => s.parse().ok(),
+        serde_json::Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+/// S3: the missed-opportunity code of an entry that expired unsent, from the last quote refusal
+/// its held attempts closed with (a later `local:held` does not hide it). Only the three quote refusals have their own code.
+pub fn missed_code(last_local_status: Option<&str>) -> MissedCode {
+    match last_local_status {
+        Some("local:slippage_exceeded") => MissedCode::SkippedPrice,
+        Some("local:bid_at_or_below_stop") => MissedCode::BidAtStop,
+        Some("local:stale_market_data") => MissedCode::StaleData,
+        _ => MissedCode::EntryExpired,
+    }
+}
+
+/// S3: an entry whose intent expiry passed unsent: one `desk.missed_opportunity` row and one
+/// `entry.skipped` event, in the transaction that disposes of it. The entry cap is the decision's
+/// (effective) limit price, the tolerance the pinned mandate's `max_slippage_bp`; the quote is
+/// the newest one stored (none for a fixture run).
+async fn record_missed(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    claimed: &ClaimedIntent,
+    intent: &Intent,
+) -> Result<(), StorageError> {
+    let (Some(run), Some(decision)) = (intent.run, intent.decision) else {
+        return Ok(());
+    };
+    let (last, refusals, at): (Option<String>, i64, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "SELECT (SELECT native_status FROM desk.dispatch_attempt
+                      WHERE tenant_id = desk.current_tenant() AND intent_id = $1
+                        AND event_type = $2 AND outcome = 'rejected'
+                        AND native_status IN ('local:slippage_exceeded',
+                              'local:bid_at_or_below_stop', 'local:stale_market_data')
+                      ORDER BY attempt_no DESC LIMIT 1),
+                    (SELECT count(*) FROM desk.dispatch_attempt
+                      WHERE tenant_id = desk.current_tenant() AND intent_id = $1
+                        AND event_type = $2 AND outcome = 'rejected'
+                        AND native_status LIKE 'local:%'),
+                    clock_timestamp()",
+        )
+        .bind(intent.id)
+        .bind(&claimed.event_type)
+        .fetch_one(&mut **tx)
+        .await?;
+    let terms: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT d.proposal, v.policy FROM desk.decision d
+           JOIN desk.mandate_version v ON v.tenant_id = d.tenant_id
+                AND v.mandate_id = d.mandate_id AND v.revision = d.mandate_revision
+          WHERE d.tenant_id = desk.current_tenant() AND d.decision_id = $1",
+    )
+    .bind(decision)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((proposal, policy)) = terms else {
+        return Ok(());
+    };
+    let proposal = crate::decisions::effective_proposal_json(tx, Some(decision), proposal).await?;
+    let (Some(entry_cap), Some(max_slippage_bp)) = (
+        json_decimal(&proposal["limit_price"]),
+        json_decimal(&policy["max_slippage_bp"]),
+    ) else {
+        // The row needs both; a decision without them was never a priced entry.
+        return Ok(());
+    };
+    let symbol = claimed.request.symbol.clone();
+    let quote = crate::market_data::latest_quote(tx, claimed.account_id, &symbol).await?;
+    let code = missed_code(last.as_deref());
+    let refusals = i32::try_from(refusals).unwrap_or(i32::MAX);
+    crate::missed::record(
+        tx,
+        &crate::missed::MissedRow {
+            intent_id: claimed.intent_id,
+            run_id: run,
+            decision_id: DecisionId::from_uuid(decision),
+            account_id: claimed.account_id,
+            environment: intent.env,
+            symbol,
+            code,
+            entry_cap,
+            max_slippage_bp,
+            bid: quote.as_ref().map(|q| q.bid),
+            ask: quote.as_ref().map(|q| q.ask),
+            quote_at: quote.as_ref().map(|q| q.venue_ts),
+            refusals,
+            at,
+        },
+    )
+    .await?;
+    trace(
+        tx,
+        tenant,
+        intent,
+        EventType::EntrySkipped,
+        format!("entry.skipped:{}", intent.id),
+        "The entry expired unsent; it is recorded as a missed opportunity.",
+        json!({ "code": code.as_str(), "refusals": refusals }),
+    )
+    .await
+}
+
 /// [`entry_quote_refusal`] for a claimed Market entry, read fresh in its own transaction: the
 /// newest quote of the entry's symbol (wall clock `now`), the decision's limit and stop, and the
 /// pinned mandate's `max_slippage_bp`. Anything missing refuses. Entries only: the caller never
@@ -556,13 +662,7 @@ pub async fn market_entry_refusal(
     let staleness = crate::market_data::staleness(&mut tx, claimed.account_id, symbol, now).await?;
     let quote = crate::market_data::latest_quote(&mut tx, claimed.account_id, symbol).await?;
     tx.commit().await?;
-    let number = |v: &serde_json::Value| -> Option<Decimal> {
-        match v {
-            serde_json::Value::String(s) => s.parse().ok(),
-            serde_json::Value::Number(n) => n.to_string().parse().ok(),
-            _ => None,
-        }
-    };
+    let number = json_decimal;
     let Some((proposal, policy)) = terms else {
         return Ok(Some("local:no_decision"));
     };
@@ -1214,6 +1314,28 @@ async fn recheck_tx(
             // The claim moved the order to `submitting`; either disposition ends it unsent.
             let view = applied(&intent.view, &event);
             settle_order(tx, tenant, account, &intent, &view).await?;
+            // A revoked entry was withdrawn, not missed: only an expiry is recorded.
+            if result == Recheck::Expired {
+                // A record, not a gate: its failure must not undo the disposal (the entry would
+                // stay `submitting` with its cash reserved). A serialization failure still retries.
+                sqlx::query("SAVEPOINT missed_record")
+                    .execute(&mut **tx)
+                    .await?;
+                match record_missed(tx, tenant, claimed, &intent).await {
+                    Ok(()) => {
+                        sqlx::query("RELEASE SAVEPOINT missed_record")
+                            .execute(&mut **tx)
+                            .await?;
+                    }
+                    Err(e @ StorageError::Retryable(_)) => return Err(e),
+                    Err(e) => {
+                        sqlx::query("ROLLBACK TO SAVEPOINT missed_record")
+                            .execute(&mut **tx)
+                            .await?;
+                        tracing::warn!(intent = %intent.id, error = %e, "missed-opportunity record skipped");
+                    }
+                }
+            }
             return Ok(result);
         }
     }

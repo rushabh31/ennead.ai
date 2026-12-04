@@ -271,6 +271,20 @@ class InternalApi:
         body = {"quantity": quantity, "reason": reason}
         return self._call("POST", f"/runs/{run_id}/exit", tenant_id, body)
 
+    def get_position_frame(self, tenant_id: UUID, run_id: UUID) -> dict[str, Any]:
+        """The paper Market run's position frame (P1): held, pending, cost, stop, mark, generation."""
+        frame: dict[str, Any] = self._call("GET", f"/runs/{run_id}/position-frame", tenant_id)
+        return frame
+
+    def submit_exit_intent(
+        self, tenant_id: UUID, episode_id: UUID, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The position agent names a registered exit policy; the desk computes every level."""
+        receipt: dict[str, Any] = self._call(
+            "POST", f"/positions/{episode_id}/exit-intents", tenant_id, body
+        )
+        return receipt
+
     def ask_team_question(
         self, tenant_id: UUID, run_id: UUID, question: dict[str, Any]
     ) -> dict[str, Any]:

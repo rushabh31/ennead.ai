@@ -37,7 +37,14 @@ fn bar(i: usize, open: i64, high: i64, low: i64, close: i64, volume: i64) -> Bar
 /// 21 quiet days (range 2, close 100, volume 1000: ATR(20) = 2) then the signal day.
 fn days(open: i64, close: i64, volume: i64) -> Vec<Bar> {
     let mut v: Vec<Bar> = (0..21).map(|i| bar(i, 100, 101, 99, 100, 1000)).collect();
-    v.push(bar(21, open, open.max(close) + 1, open.min(close) - 1, close, volume));
+    v.push(bar(
+        21,
+        open,
+        open.max(close) + 1,
+        open.min(close) - 1,
+        close,
+        volume,
+    ));
     v
 }
 
@@ -74,7 +81,10 @@ fn reason(m: &StrategyManifest, bars: &[Bar]) -> String {
 fn a_held_gap_on_volume_enters() {
     let m = manifest();
     // gap 3 / ATR 2 = 1.5 >= 1; close >= open; volume 3x
-    assert_eq!(gap_drift::gap_strength(&days(103, 104, 3000), 20), Some(Decimal::new(15, 1)));
+    assert_eq!(
+        gap_drift::gap_strength(&days(103, 104, 3000), 20),
+        Some(Decimal::new(15, 1))
+    );
     assert_eq!(reason(&m, &days(103, 104, 3000)), "enter");
     // boundaries: exactly 1 ATR, close == open, exactly 2x volume
     assert_eq!(reason(&m, &days(102, 102, 2000)), "enter");
@@ -86,7 +96,10 @@ fn each_rule_holds_in_order() {
     assert_eq!(reason(&m, &days(101, 104, 3000)), "gap_too_small");
     assert_eq!(reason(&m, &days(103, 102, 3000)), "gap_not_held");
     assert_eq!(reason(&m, &days(103, 104, 1999)), "low_volume");
-    assert_eq!(reason(&m, &days(103, 104, 3000)[2..]), "insufficient_history");
+    assert_eq!(
+        reason(&m, &days(103, 104, 3000)[2..]),
+        "insufficient_history"
+    );
     let minutes: Vec<Bar> = days(103, 104, 3000)
         .into_iter()
         .enumerate()
@@ -100,7 +113,11 @@ fn each_rule_holds_in_order() {
 
 #[test]
 fn a_missing_parameter_is_unsupported_never_a_default() {
-    for p in ["lookback_sessions", "min_gap_strength", "min_relative_volume"] {
+    for p in [
+        "lookback_sessions",
+        "min_gap_strength",
+        "min_relative_volume",
+    ] {
         let mut m = manifest();
         m.parameters.remove(p);
         assert!(matches!(

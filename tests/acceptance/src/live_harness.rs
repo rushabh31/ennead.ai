@@ -373,11 +373,12 @@ impl Live {
                    current_revision, active_revision)
                  VALUES ('{tenant}', '{mandate}', '{live}', 'live', 1, 1)"
             ),
+            // Capital 2,500 (and live limits 2,500): the 40% sector cap (1,000) fits 5 AAPL shares.
             format!(
                 "INSERT INTO desk.mandate_version (tenant_id, mandate_id, revision, status, name,
                    capital_usd, planned_loss_usd, stress_limit_usd, daily_loss_usd,
                    daily_model_budget_usd, authority, strategy_version_ids, policy, policy_digest)
-                 SELECT tenant_id, '{mandate}', 1, 'active', 'Live market', capital_usd,
+                 SELECT tenant_id, '{mandate}', 1, 'active', 'Live market', 2500,
                    planned_loss_usd, stress_limit_usd, daily_loss_usd, daily_model_budget_usd,
                    'review', strategy_version_ids, policy, policy_digest
                    FROM desk.mandate_version WHERE mandate_id = '{paper_mandate}' AND revision = 1"
@@ -627,7 +628,7 @@ impl Live {
             .http(
                 "PUT",
                 "/v1/live-access/limits",
-                json!({"capital": "1000", "planned_loss": "25", "stress_limit": "55",
+                json!({"capital": "2500", "planned_loss": "25", "stress_limit": "55",
                        "daily_loss": "100"}),
             )
             .await;
@@ -716,7 +717,7 @@ impl Live {
             tenant,
             user,
             LiveLimits {
-                capital: dec!(1000),
+                capital: dec!(2500),
                 planned_loss: dec!(25),
                 stress_limit: dec!(55),
                 daily_loss: dec!(100),

@@ -13,7 +13,7 @@ use domain::ids::{AccountId, RunId, TradeId};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use storage::attention::AttentionDto;
-use storage::summary::{AccountSummaryDto, EquityHistoryDto, PerformanceDto};
+use storage::summary::{AccountSummaryDto, EquityHistoryDto, OutcomeReportDto, PerformanceDto};
 use storage::{attention, receipts, runs_read, summary, tx};
 
 const READ_SCOPE: &str = "performance:read";
@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/accounts/{accountId}/receipts", get(list_receipts))
         .route("/v1/trades/{tradeId}/receipt", get(get_trade_receipt))
         .route("/v1/accounts/{accountId}/performance", get(get_performance))
+        .route("/v1/accounts/{accountId}/outcomes", get(get_outcomes))
         .route("/v1/accounts/{accountId}/attention", get(get_attention))
 }
 
@@ -176,6 +177,19 @@ async fn get_performance(
     let account: AccountId = path_id(&account, "account")?;
     let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
     Ok(Json(summary::performance(&mut t, account).await?))
+}
+
+/// getOutcomes (G1, Rust design §17): win rate with breakevens in the denominator, its one-sided
+/// 95% lower bound, eligible opportunities, fill and abstention rates. Report only.
+async fn get_outcomes(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(account): Path<String>,
+) -> ApiResult<Json<OutcomeReportDto>> {
+    principal.require(READ_SCOPE)?;
+    let account: AccountId = path_id(&account, "account")?;
+    let mut t = tx::scoped_snapshot(&state.pool, principal.tenant).await?;
+    Ok(Json(summary::outcomes(&mut t, account).await?))
 }
 
 /// getAttention (Ennead_8 A §4.6): what needs the user now, computed by the server. Scope

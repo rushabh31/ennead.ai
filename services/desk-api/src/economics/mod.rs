@@ -7,6 +7,8 @@ use crate::error::ApiErrorResponse;
 #[cfg(test)]
 mod fix_usage;
 #[cfg(test)]
+mod outcomes;
+#[cfg(test)]
 mod tests;
 
 /// A path id that does not parse names nothing.

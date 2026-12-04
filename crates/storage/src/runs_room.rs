@@ -1294,6 +1294,17 @@ fn transcript(input: &RoomInput) -> Vec<TranscriptRowDto> {
             }
         };
     let mut flatten_bars = Vec::new();
+    // decisions.rs appends `risk.rejected` then `run.abstained`, which already renders "Entry
+    // blocked": the abstained row carries the binding sentence instead of a second row.
+    let abstained = input
+        .events
+        .iter()
+        .any(|e| e.event_type == EventType::RunAbstained);
+    let binding = input
+        .events
+        .iter()
+        .filter(|e| e.event_type == EventType::RiskRejected)
+        .find_map(|e| binding_sentence(&e.payload));
     for e in input.events {
         let bar = event_bar(fx, e);
         match (e.event_type, &e.display) {
@@ -1387,6 +1398,28 @@ fn transcript(input: &RoomInput) -> Vec<TranscriptRowDto> {
                 "You cancelled".into(),
                 "The working order was pulled before any fill.".into(),
             )),
+            // Wave 3 UI2: the mock's "Entry blocked" Gate row (Ennead_10 line 868).
+            (EventType::RiskRejected, None) if !abstained => rows.push(row(
+                e,
+                bar,
+                RoleKey::PortfolioPlanner.index(),
+                "Gate",
+                "Entry blocked".into(),
+                risk_rejected_detail(&e.payload),
+            )),
+            (EventType::EntrySkipped, None) => rows.push(row(
+                e,
+                bar,
+                GATEWAY,
+                "Gate",
+                "Entry skipped".into(),
+                entry_skipped_detail(&e.payload),
+            )),
+            // The mock's "You cancelled" Answered row (Ennead_10 line 883).
+            (EventType::OperatorCommand, None) => {
+                let (title, detail) = operator_command_row(&e.payload);
+                rows.push(row(e, bar, YOU, "Answered", title.into(), detail));
+            }
             _ => {}
         }
         let Some(d) = e.display.as_ref().filter(|_| e.tape) else {
@@ -1399,15 +1432,69 @@ fn transcript(input: &RoomInput) -> Vec<TranscriptRowDto> {
         } else {
             d.kind.as_str().to_string()
         };
+        let detail = match (&binding, e.event_type) {
+            (Some(b), EventType::RunAbstained) => format!("{} {b}", d.detail),
+            _ => d.detail.clone(),
+        };
         rows.push(TranscriptRowDto {
             qty: d.qty,
             price: d.price,
-            ..row(e, d.bar, d.role, &kind, d.title.clone(), d.detail.clone())
+            ..row(e, d.bar, d.role, &kind, d.title.clone(), detail)
         });
     }
     // Stable: rows of one bar keep the trace order.
     rows.sort_by_key(|r| r.bar);
     rows
+}
+
+/// The refusal's message, then the binding limit and its quantity when the sizing was explained.
+fn risk_rejected_detail(p: &Value) -> String {
+    let message = p["message"].as_str().unwrap_or("Risk refused the entry.");
+    match binding_sentence(p) {
+        Some(b) => format!("{message} {b}"),
+        None => message.to_string(),
+    }
+}
+
+fn binding_sentence(p: &Value) -> Option<String> {
+    let (b, q) = (p["binding"].as_str()?, p["quantity"].as_i64()?);
+    Some(format!(
+        "The binding limit was {}: {q} shares.",
+        b.replace('_', " ")
+    ))
+}
+
+fn entry_skipped_detail(p: &Value) -> String {
+    let why = match p["code"].as_str() {
+        Some("SKIPPED_PRICE") => "The ask moved past the limit price. ",
+        Some("STALE_DATA") => "The quote was too old to send on. ",
+        Some("BID_AT_STOP") => "The bid was at or below the stop. ",
+        _ => "",
+    };
+    let checks = match p["refusals"].as_i64() {
+        Some(n) if n > 0 => format!(" after {n} refused checks"),
+        _ => String::new(),
+    };
+    format!("{why}The entry expired unsent{checks}; no shares were bought and it is recorded as a missed opportunity.")
+}
+
+/// (title, detail) of an `operator.command`: what you asked and what was sent.
+fn operator_command_row(p: &Value) -> (&'static str, String) {
+    let title = match p["action"].as_str() {
+        Some("TakeProfitQty" | "TakeProfitPercent") => "You took profit",
+        Some("CloseAll") => "You closed the position",
+        Some("TakeControl") => "You took control",
+        Some("ResumeAuto") => "You handed control back",
+        _ => "You sent a command",
+    };
+    let qty = p["qty"].as_i64().unwrap_or(0);
+    let detail = match p["status"].as_str() {
+        Some("Rejected") => "The command was refused. Nothing was sent.".to_string(),
+        Some("AlreadyFlat") => "The position was already flat. Nothing was sent.".to_string(),
+        _ if qty > 0 => format!("Sell {qty} shares at market."),
+        _ => "Nothing was sent.".to_string(),
+    };
+    (title, detail)
 }
 
 /// "Stop $49.50 → $49.60. Target 2 $51.10 → $51.00. Planned loss $20.80." from an

@@ -760,7 +760,11 @@ async fn ten_worker_driven_paper_round_trips_count_toward_approval(owner: PgPool
     let (status, out) = http(&router, &token, &approve_path, body.clone(), "auto-rec-ten").await;
     assert_eq!(status, 409, "{out}");
     assert_eq!(out["current"]["reason"], "paper_record", "{out}");
-    assert!(out.to_string().contains("10 closed paper trades; 40 are required"), "{out}");
+    assert!(
+        out.to_string()
+            .contains("10 closed paper trades; 40 are required"),
+        "{out}"
+    );
     assert_eq!(status_of(&w, id).await, cal::CalibrationStatus::Draft);
 
     nothing_open(&v.venue, "ten paper round trips").await;

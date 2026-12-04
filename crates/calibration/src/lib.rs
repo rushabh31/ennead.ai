@@ -12,5 +12,6 @@ pub mod pool;
 pub mod run;
 pub mod stats;
 pub mod types;
+pub mod win_rate;
 
 pub use types::*;

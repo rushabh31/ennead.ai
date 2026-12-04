@@ -2,7 +2,7 @@
 use crate::tx::{self, Tx};
 use crate::{settlement, StorageError};
 use chrono::{DateTime, Utc};
-use domain::enums::RoleKey;
+use domain::enums::{Environment, RoleKey};
 use domain::error::{ApiError, ErrorCode};
 use domain::ids::{AttemptId, MandateId, ReservationId, RunId, TenantId};
 use domain::money::parse_decimal;
@@ -140,16 +140,37 @@ fn invalid(message: impl Into<String>) -> StorageError {
     api(ErrorCode::Validation, message)
 }
 
-/// The two budgets a run spends from, with the limits of its mandate revision.
+/// The tenant-wide model spend per UTC day on Market runs, paper and live (user, 2026-12-03,
+/// plan D7 b): a cap only; raising it needs the user.
+pub const MARKET_DAY_MODEL_CAP_USD: Decimal = Decimal::from_parts(500, 0, 0, false, 2);
+
+/// The roles that may call a model on a Market run. Live keeps the News analyst only; on paper
+/// the crew adds typed observations (user, 2026-12-03, D7 b). Rust still scores, sizes and decides.
+pub fn market_roles(environment: Environment) -> &'static [RoleKey] {
+    match environment {
+        Environment::Live => &[RoleKey::NewsAnalyst],
+        // Technical and Quant must cite feature / scenario ids, which only fixture runs serve today;
+        // they join once the desk serves Market ones (lead ruling 2026-12-03, M1 blocker).
+        // P1b: the position monitor picks a registered exit policy id; Rust computes every level.
+        Environment::Paper => &[
+            RoleKey::NewsAnalyst,
+            RoleKey::Challenger,
+            RoleKey::PositionMonitor,
+        ],
+    }
+}
+
+/// The budgets a run spends from, with the limits of its mandate revision.
 struct Budgets {
-    /// (scope, key, limit) in lock order: run, then day.
-    rows: [(&'static str, String, Decimal); 2],
+    /// (scope, key, limit) in lock order: run, then mandate day, then (Market runs) tenant day.
+    rows: Vec<(&'static str, String, Decimal)>,
 }
 
 async fn budgets(tx: &mut Tx<'_>, tenant: TenantId, run: RunId) -> Result<Budgets, StorageError> {
-    let (mandate, daily, policy, created_at): (Uuid, Decimal, Value, DateTime<Utc>) =
+    let (mandate, daily, policy, created_at, market): (Uuid, Decimal, Value, DateTime<Utc>, bool) =
         sqlx::query_as(
-            "SELECT r.mandate_id, m.daily_model_budget_usd, m.policy, r.created_at
+            "SELECT r.mandate_id, m.daily_model_budget_usd, m.policy, r.created_at,
+                    r.run_source = 'market'
                FROM desk.workflow_run r
                JOIN desk.mandate_version m
                  ON m.tenant_id = r.tenant_id AND m.mandate_id = r.mandate_id
@@ -163,49 +184,59 @@ async fn budgets(tx: &mut Tx<'_>, tenant: TenantId, run: RunId) -> Result<Budget
         .ok_or(StorageError::NotFound("run"))?;
     let policy: MandatePolicy = serde_json::from_value(policy)
         .map_err(|e| StorageError::Conflict(format!("unreadable mandate policy: {e}")))?;
-    let day = format!(
-        "{}|{}",
-        created_at.date_naive(),
-        MandateId::from_uuid(mandate)
-    );
-    Ok(Budgets {
-        rows: [
-            ("run", run.to_string(), policy.per_run_model_cap),
-            ("day", day, daily),
-        ],
-    })
+    let date = created_at.date_naive();
+    let mut rows = vec![
+        ("run", run.to_string(), policy.per_run_model_cap),
+        (
+            "day",
+            format!("{date}|{}", MandateId::from_uuid(mandate)),
+            daily,
+        ),
+    ];
+    if market {
+        // scope 'day' (the table allows only run/day); the key never matches `<date>|<uuid>`
+        rows.push(("day", format!("{date}|market"), MARKET_DAY_MODEL_CAP_USD));
+    }
+    Ok(Budgets { rows })
 }
 
-/// Creates or refreshes both rows (which locks them, run first) and returns what each has
+/// Creates or refreshes every row (which locks them, in order) and returns what each has
 /// committed: settled plus reserved. A tightened limit never drops below what is committed.
 async fn lock_budgets(
     tx: &mut Tx<'_>,
     tenant: TenantId,
     b: &Budgets,
-) -> Result<[Decimal; 2], StorageError> {
-    let mut committed = [Decimal::ZERO; 2];
-    for ((scope, key, limit), total) in b.rows.iter().zip(&mut committed) {
-        *total = sqlx::query_scalar(
-            "INSERT INTO desk.usage_budget AS b (tenant_id, scope, scope_key, limit_usd)
-             VALUES ($1,$2,$3,$4)
-             ON CONFLICT (tenant_id, scope, scope_key) DO UPDATE
-               SET limit_usd = GREATEST(EXCLUDED.limit_usd, b.settled_usd + b.reserved_usd)
-             RETURNING settled_usd + reserved_usd",
-        )
-        .bind(tenant.as_uuid())
-        .bind(scope)
-        .bind(key)
-        .bind(limit)
-        .fetch_one(&mut **tx)
-        .await?;
+) -> Result<Vec<Decimal>, StorageError> {
+    let mut committed = Vec::with_capacity(b.rows.len());
+    for (scope, key, limit) in &b.rows {
+        committed.push(
+            sqlx::query_scalar(
+                "INSERT INTO desk.usage_budget AS b (tenant_id, scope, scope_key, limit_usd)
+                 VALUES ($1,$2,$3,$4)
+                 ON CONFLICT (tenant_id, scope, scope_key) DO UPDATE
+                   SET limit_usd = GREATEST(EXCLUDED.limit_usd, b.settled_usd + b.reserved_usd)
+                 RETURNING settled_usd + reserved_usd",
+            )
+            .bind(tenant.as_uuid())
+            .bind(scope)
+            .bind(key)
+            .bind(limit)
+            .fetch_one(&mut **tx)
+            .await?,
+        );
     }
     Ok(committed)
 }
 
-/// settled + reserved + `max_cost` must fit the run budget and the day budget.
-fn admit(b: &Budgets, committed: [Decimal; 2], max_cost: Decimal) -> Result<(), StorageError> {
-    for ((scope, _, limit), total) in b.rows.iter().zip(committed) {
+/// settled + reserved + `max_cost` must fit every budget of the run.
+fn admit(b: &Budgets, committed: &[Decimal], max_cost: Decimal) -> Result<(), StorageError> {
+    for ((scope, key, limit), total) in b.rows.iter().zip(committed) {
         if total + max_cost > *limit {
+            let scope = if key.ends_with("|market") {
+                "Market day"
+            } else {
+                *scope
+            };
             return Err(api(
                 ErrorCode::BudgetExhausted,
                 format!("The {scope} model budget is exhausted."),
@@ -213,6 +244,19 @@ fn admit(b: &Budgets, committed: [Decimal; 2], max_cost: Decimal) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Releases `amount` of reservations from every budget of `run`, in lock order (for callers
+/// outside this module that release held reservations, e.g. at run terminal).
+pub async fn release_reserved(
+    tx: &mut Tx<'_>,
+    tenant: TenantId,
+    run: RunId,
+    amount: Decimal,
+) -> Result<(), StorageError> {
+    let b = budgets(tx, tenant, run).await?;
+    lock_budgets(tx, tenant, &b).await?;
+    adjust_budgets(tx, tenant, &b, Decimal::ZERO, -amount).await
 }
 
 /// Moves money between reserved and settled. A pure reservation only adds to `reserved_usd`, so
@@ -386,7 +430,7 @@ async fn hold(
     tx: &mut Tx<'_>,
     tenant: TenantId,
     b: &Budgets,
-    committed: [Decimal; 2],
+    committed: &[Decimal],
     run: Uuid,
     role: &str,
     role_cap: Option<RoleCap>,
@@ -429,7 +473,17 @@ async fn reserve_in(
             state,
         });
     }
-    hold(tx, tenant, &b, committed, run, role, role_cap, req.max_cost).await?;
+    hold(
+        tx,
+        tenant,
+        &b,
+        &committed,
+        run,
+        role,
+        role_cap,
+        req.max_cost,
+    )
+    .await?;
     let id = ReservationId::new_v4();
     sqlx::query(
         "INSERT INTO desk.usage_reservation (tenant_id, reservation_id, run_id, role,
@@ -515,7 +569,7 @@ async fn start_in(
     let outstanding = outstanding_attempts(tx, tenant, req.reservation_id.as_uuid()).await?;
     let closed = state == "settled" || state == "released";
     if closed || outstanding > 0 {
-        hold(tx, tenant, &b, committed, run, &role, role_cap, max_cost).await?;
+        hold(tx, tenant, &b, &committed, run, &role, role_cap, max_cost).await?;
         if closed {
             set_reservation_state(tx, tenant, req.reservation_id.as_uuid(), "held").await?;
         }
@@ -1178,7 +1232,7 @@ mod fix_usg {
             .await
             .unwrap();
         let b = Budgets {
-            rows: [
+            rows: vec![
                 ("run", "r".into(), dec!(0.50)),
                 ("day", "d".into(), dec!(0.50)),
             ],

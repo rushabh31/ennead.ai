@@ -366,6 +366,83 @@ paths:
         '409': { description: CONFLICT, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
         '422': { description: Invalid quantity or reason, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
 
+  /internal/v1/runs/{runId}/position-frame:
+    get:
+      operationId: getPositionFrame
+      x-owner: P1
+      summary: The position agent's frame of the run's open position (paper Market runs only).
+      description: |
+        Held and pending-exit quantity, average entry cost, the pinned stop, scale-out and final targets, a fresh
+        executable mark (the bid of a fresh quote; null when nothing is fresh) and `position_generation`, which changes
+        with every fill, exit-policy change and change of control. An exit intent must name the generation it was
+        decided on. Money is a decimal string. 403 LIVE_DISABLED on a live run; 404 no position episode; 409 CONFLICT
+        (message `MARKET_ONLY:`) on a fixture run.
+      parameters: [ { $ref: '#/components/parameters/RunId' }, { $ref: '#/components/parameters/Tenant' } ]
+      responses:
+        '200':
+          description: The frame
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PositionFrame' }
+        '403': { description: LIVE_DISABLED, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '404': { description: No position episode, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409': { description: MARKET_ONLY, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
+  /internal/v1/positions/{episodeId}/exit-intents:
+    post:
+      operationId: submitExitIntent
+      x-owner: P1
+      summary: The paper position agent asks for a registered exit policy on its open position (decision D2 b).
+      description: |
+        The agent names a policy id from the Rust registry (`exit-all/v1`, `trim/v1` with `fraction_bp` 2500|5000|7500,
+        `tighten-to-breakeven/v1`) and never a price or a quantity: Rust computes every level and size and only ever
+        reduces (a sell is at most held minus pending exits, through the supervisor's clamp, protection-first and exit
+        path; a stop is only raised, never to or above the fresh bid). Several intents per episode; each accepted `key`
+        is stored once and a repeat with the same body returns the same receipt (200); `reason` is not part of the body's
+        identity (a retried job may word it differently and still replays). Refusals store nothing; another body under a used
+        key is 409 IDEMPOTENCY_CONFLICT. Trace: a sell is `position.reviewed` (producer `account.supervisor`, key
+        `agent_exit:<key>`), a raised stop `protection.updated` (key `agent_stop:<key>`).
+        403 LIVE_DISABLED for a live episode (checked first); 404 unknown episode; 409 CONFLICT when the run is not a
+        paper Market run (`MARKET_ONLY:`), the mandate is not on Automatic execution (`REVIEW_REQUIRED:`), a person
+        controls the position (`HUMAN_CONTROL:`), `position_generation` is stale (`STALE_FRAME:`, with the current
+        frame in `current`; nothing stored), an order of unknown fate must settle (`EXIT_PENDING:`), the agent's own earlier exit is still
+        working (`EXIT_WORKING:`; queuing an exit does not move `position_generation`, so no intent is taken on a
+        frame read before it), or the registry
+        refuses (`NOTHING_HELD:`, `NOTHING_FREE:`, `ZERO_QUANTITY:`, `NO_MARK:`, `NOT_TIGHTER:`, `AT_OR_ABOVE_MARK:`,
+        `FRACTION_REQUIRED:`, `FRACTION_NOT_ALLOWED:`). 422 on an unknown policy id, a trim without a fraction in
+        2500|5000|7500, a fraction on another policy, or a key / reason outside 1..200 characters.
+      parameters:
+        - { name: episodeId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Tenant' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [policy, position_generation, key, reason]
+              properties:
+                policy: { type: string, enum: [exit-all/v1, trim/v1, tighten-to-breakeven/v1] }
+                fraction_bp: { type: [integer, 'null'], enum: [2500, 5000, 7500, null] }
+                position_generation: { type: integer, minimum: 0 }
+                key: { type: string, minLength: 1, maxLength: 200 }
+                reason: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/ExitIntentReceipt' } } } }
+        '200': { description: Replay of the same key and body, content: { application/json: { schema: { $ref: '#/components/schemas/ExitIntentReceipt' } } } }
+        '403': { description: LIVE_DISABLED, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '404': { description: Unknown episode, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+        '409':
+          description: CONFLICT or IDEMPOTENCY_CONFLICT. On `STALE_FRAME:` the Error's `current` is the current PositionFrame; nothing is stored.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: '../schemas/defs.v1.json#/$defs/Error' }
+                  - properties: { current: { anyOf: [ { $ref: '#/components/schemas/PositionFrame' }, { type: 'null' } ] } }
+        '422': { description: VALIDATION, content: { application/json: { schema: { $ref: '../schemas/defs.v1.json#/$defs/Error' } } } }
+
   /internal/v1/runs/{runId}/review:
     post:
       operationId: submitOutcomeReview
@@ -714,3 +791,36 @@ components:
         expires_at: { type: string, format: date-time }
         run_status: { $ref: '../schemas/defs.v1.json#/$defs/RunStatus' }
         gate_message: { type: [string, 'null'] }
+    ExitIntentReceipt:
+      type: object
+      additionalProperties: false
+      required: [key, episode_id, policy, fraction_bp, position_generation, status, quantity, stop_from, stop_to, requested_at]
+      properties:
+        key: { type: string }
+        episode_id: { type: string, format: uuid }
+        policy: { type: string }
+        fraction_bp: { type: [integer, 'null'] }
+        position_generation: { type: integer, minimum: 0 }
+        status: { type: string, enum: [Queued, StopRaised] }
+        quantity: { type: [integer, 'null'], minimum: 1 }
+        stop_from: { type: [string, 'null'] }
+        stop_to: { type: [string, 'null'] }
+        requested_at: { type: string, format: date-time }
+    PositionFrame:
+      type: object
+      additionalProperties: false
+      required: [episode_id, run_id, instrument_id, controller, position_generation, held_qty, pending_exit_qty, avg_cost, stop, scale_out_trigger, final_target, mark, tick]
+      properties:
+        episode_id: { type: string, format: uuid }
+        run_id: { type: string, format: uuid }
+        instrument_id: { type: string }
+        controller: { type: string, enum: [agent, human] }
+        position_generation: { type: integer, minimum: 0 }
+        held_qty: { type: integer, minimum: 0 }
+        pending_exit_qty: { type: integer, minimum: 0 }
+        avg_cost: { type: string }
+        stop: { type: string }
+        scale_out_trigger: { type: string }
+        final_target: { type: [string, 'null'] }
+        mark: { type: [string, 'null'] }
+        tick: { type: string }

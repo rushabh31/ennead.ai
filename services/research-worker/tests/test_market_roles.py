@@ -60,6 +60,7 @@ class MarketDesk(FakeDesk):
     def context(self) -> dict[str, Any]:
         body = super().context()
         body["fixture"] = None
+        body["environment"] = "live"  # M1: paper Market runs call the crew (test_market_crew.py)
         body["seed"] = 0
         body["run_source"] = "market"
         body["market_symbol"] = "AAPL"

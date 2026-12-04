@@ -13,14 +13,18 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from psycopg_pool import ConnectionPool
 
+from research_worker import position_agent
 from research_worker.api_client import InternalApi
 from research_worker.autonomy import dispatch as team
 from research_worker.checkpoint import open_checkpointer
 from research_worker.checks import run_check
 from research_worker.config import Settings, load_settings
-from research_worker.gateway.registry import Gateway
-from research_worker.graph.build import compiled
+from research_worker.gateway.base import Abstain
+from research_worker.gateway.registry import Gateway, uses_fixture
+from research_worker.graph.build import Nodes, compiled
 from research_worker.jobs import BadJob, Job, JobQueue
+from research_worker.models import MonitorOutput, RunContext
+from research_worker.position_agent import Chooser, ExitChoice
 from research_worker.reconcile import reconcile_tenant
 
 log = logging.getLogger(__name__)
@@ -201,6 +205,54 @@ class Worker:
             job.lease_epoch,
         )
 
+    def position_agent(self, job: Job) -> bool:
+        """`run.watch` on a paper Market run: the position agent (P1) reads the frame and may send
+        one exit intent by policy id. False leaves every other job to the graph, as before. With a
+        real model profile the position monitor's model call chooses (`choice_from_monitor`);
+        the fixture provider stays deterministic (`fixture_choice`, which holds unless the
+        `DESK_POSITION_AGENT_DRILL` fixture drill names a policy)."""
+        if job.kind != "run.watch":
+            return False
+        ctx = self.api.get_run_context(job.tenant_id, job.run_id)
+        if not ctx.is_market or ctx.environment != "paper":
+            return False
+        profile = next((p for p in ctx.profiles if p.role == "position_monitor"), None)
+        if self.settings.provider == "fixture" or profile is None or uses_fixture(profile):
+            # no model call: the monitor's lane still says why (the desk keeps the first reason)
+            code = "profile_revoked" if profile is None else "fixture_provider"
+            Nodes(self.api, self.gateway).no_model_call(ctx, "position_monitor", code)
+            choose: Chooser = position_agent.fixture_choice
+        else:
+            choose = self.monitor_choice(ctx, job)
+        position_agent.manage(self.api, job.tenant_id, job.run_id, choose)
+        return True
+
+    def monitor_choice(self, ctx: RunContext, job: Job) -> Chooser:
+        """The position monitor's model call on the frame. The gateway reserves the worst case
+        under the desk's caps (run, mandate day, the $5.00 Market day) before calling; a refused
+        reservation or a failed call holds, and the lane records why. Rust validates the policy id.
+        shortcut: one call per run (logical invocation `watch`, round 1); a later wake reuses the
+        stored answer. Upgrade to a round per position generation if the agent should re-decide."""
+        nodes = Nodes(self.api, self.gateway)
+        config: RunnableConfig = {
+            "configurable": {"thread_id": str(job.run_id), "lease_epoch": job.lease_epoch}
+        }
+
+        def choose(frame: dict[str, Any]) -> ExitChoice | None:
+            try:
+                output, meta = nodes.call(
+                    ctx, "position_monitor", config, tool_facts={"position_frame": frame}
+                )
+                nodes.append(ctx, output, meta, config, {})
+            except Abstain as e:
+                nodes.market_refusal(ctx, "position_monitor", e)
+                return None
+            if not isinstance(output.output, MonitorOutput):
+                return None
+            return position_agent.choice_from_monitor(output.output)
+
+        return choose
+
     def run_once(self) -> bool:
         """Process at most one job. False when none was available."""
         job = self.queue.lease_next()
@@ -211,7 +263,7 @@ class Worker:
             if job.kind == "model.check":
                 run_check(self.api, self.gateway, self.queue, job)
                 self.queue.complete(job)
-            elif self.team_started(job):
+            elif self.team_started(job) or self.position_agent(job):
                 self.queue.complete(job)
             elif execute_job(self.graph, job) == "defer":
                 self.queue.fail(job, "waiting for an earlier step of the run", 5.0)

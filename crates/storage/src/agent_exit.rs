@@ -14,7 +14,7 @@
 //! mandate whose authority cannot be read refuses too.
 use crate::positions::{
     cancel_order, clamp_exits, emit, insert_reducing, load_episode, load_run, minute_of,
-    pending_exit, protect, refresh_desired, Fact,
+    pending_exit, protect, refresh_desired, Episode, Fact, Live, RunRef,
 };
 use crate::tx::{self, Tx};
 use crate::StorageError;
@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// The trace dedupe key and the rule name of the agent's exit.
 pub const RULE: &str = "agent_exit";
@@ -48,6 +49,10 @@ pub const REFUSED: &str = "agent_exit_refused";
 /// The message of the refusal on a mandate that is not on Automatic execution (409).
 pub const REVIEW_REQUIRED: &str = "REVIEW_REQUIRED: the mandate is not on Automatic execution, \
      so a person approves its orders. Nothing was queued.";
+
+/// The refusal of an agent exit while a person controls the position (409).
+pub const HUMAN_CONTROL: &str = "HUMAN_CONTROL: a person has taken control of this position, \
+     so the team's exit was not queued.";
 
 /// What a request came to. A refusal is committed with its trace line and only then answered as
 /// an error (an `Err` inside the transaction would roll the line back).
@@ -119,6 +124,18 @@ async fn request_in_tx(
             quantity,
         }));
     }
+    // Under human control (`TakeControl`) the team's discretionary exit is refused; stops,
+    // targets, the time stop and account flatten are the supervisor's and still fire.
+    let controller: Option<String> = sqlx::query_scalar(
+        "SELECT controller FROM desk.position_episode
+          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
+    )
+    .bind(run.as_uuid())
+    .fetch_optional(&mut **t)
+    .await?;
+    if controller.as_deref() == Some("human") {
+        return Err(StorageError::Conflict(HUMAN_CONTROL.into()));
+    }
     let at = if r.is_market() {
         minute_of(now)
     } else {
@@ -185,45 +202,13 @@ async fn request_in_tx(
             "EXIT_PENDING: an order of unknown fate must settle first.".into(),
         ));
     }
-    clamp_exits(t, episode.held, &mut live).await?;
-    let pending = pending_exit(&live);
-    let free = episode.held - pending;
-    if free <= 0 {
-        return Err(StorageError::Conflict(
-            "EXIT_PENDING: an exit for the whole position is already pending.".into(),
-        ));
-    }
-    // Never more than held minus exits already pending.
-    let qty = quantity.min(free);
-    let policy: ExitPolicy = serde_json::from_value(episode.exit_policy.clone())
-        .map_err(|e| StorageError::Conflict(format!("pinned exit policy: {e}")))?;
-    // Nothing may keep buying while the position is being sold.
-    for o in live.iter().filter(|o| {
-        o.kind == "entry" && matches!(o.state.as_str(), "acknowledged" | "partially_filled")
-    }) {
-        cancel_order(t, o.intent).await?;
-    }
-    // Protection is reduced first so that stop and exit can never sell the same shares.
-    let venue_target = crate::dispatch::venue_stop_target(
-        t,
-        r.account,
-        &episode.instrument,
-        run,
-        episode.held,
-        (episode.held - pending - qty).max(0),
-    )
-    .await?;
-    protect(
-        t,
-        &r,
-        policy.protective_stop.trigger,
-        episode.held,
-        pending + qty,
-        &live,
-        venue_target,
-    )
-    .await?;
-    let intent = insert_reducing(t, &r, "exit", qty, None).await?;
+    let (intent, qty) = reduce(t, &r, &episode, &mut live, quantity)
+        .await?
+        .ok_or_else(|| {
+            StorageError::Conflict(
+                "EXIT_PENDING: an exit for the whole position is already pending.".into(),
+            )
+        })?;
     // No tape row: like the time stop, the agent exit has no gateway tape template (the
     // enumerated ones are the target and trailing rules). The trace event carries it.
     emit(
@@ -247,7 +232,6 @@ async fn request_in_tx(
         },
     )
     .await?;
-    refresh_desired(t, run).await?;
     Ok(Outcome::Queued(ExitDto {
         queued: true,
         quantity: qty,
@@ -282,4 +266,57 @@ pub async fn request(
         // Committed with its trace line; nothing was queued.
         Outcome::ReviewRequired => Err(StorageError::Conflict(REVIEW_REQUIRED.into())),
     }
+}
+
+/// The supervisor's reducing exit, shared by the agent exit and the operator commands: keeps the
+/// live exits within what is held (`clamp_exits`), cancels any working entry, reduces the
+/// protective stop first (`protect`) and queues one market `exit` (`insert_reducing`) for `qty`
+/// clamped to the shares not already being sold. `None` when nothing is free to sell. Only ever
+/// reduces the position.
+pub(crate) async fn reduce(
+    t: &mut Tx<'_>,
+    r: &RunRef,
+    episode: &Episode,
+    live: &mut [Live],
+    qty: i64,
+) -> Result<Option<(Uuid, i64)>, StorageError> {
+    clamp_exits(t, episode.held, live).await?;
+    let pending = pending_exit(live);
+    // Never more than held minus exits already pending.
+    let qty = qty.min(episode.held - pending);
+    if qty <= 0 {
+        return Ok(None);
+    }
+    let policy: ExitPolicy = serde_json::from_value(episode.exit_policy.clone())
+        .map_err(|e| StorageError::Conflict(format!("pinned exit policy: {e}")))?;
+    // Nothing may keep buying while the position is being sold.
+    for o in live.iter_mut().filter(|o| {
+        o.kind == "entry" && matches!(o.state.as_str(), "acknowledged" | "partially_filled")
+    }) {
+        cancel_order(t, o.intent).await?;
+        o.state = "cancel_pending".into();
+    }
+    // Protection is reduced first so that stop and exit can never sell the same shares.
+    let venue_target = crate::dispatch::venue_stop_target(
+        t,
+        r.account,
+        &episode.instrument,
+        r.run,
+        episode.held,
+        (episode.held - pending - qty).max(0),
+    )
+    .await?;
+    protect(
+        t,
+        r,
+        policy.protective_stop.trigger,
+        episode.held,
+        pending + qty,
+        live,
+        venue_target,
+    )
+    .await?;
+    let intent = insert_reducing(t, r, "exit", qty, None).await?;
+    refresh_desired(t, r.run).await?;
+    Ok(Some((intent, qty)))
 }

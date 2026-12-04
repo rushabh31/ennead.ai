@@ -221,9 +221,14 @@ async fn fix_loss_a_refused_approval_keeps_the_drawdown_latch_until_reset(pool: 
     const DRAWDOWN: &str = "Drawdown limit reached. New entries are blocked.";
     let app = TestApp::new(pool).await;
     let (path, body) = pending(&app).await;
+    // #10 (2026-12-03): a drawdown past half its limit halves the planned loss the entry gates
+    // use, and LOSS_LIMIT is checked before DRAWDOWN_LIMIT. Doubling the configured planned loss
+    // keeps the halved one at the proposal's own, so the drawdown latch is what refuses.
     sql(
         &app,
         "UPDATE desk.mandate_version SET daily_loss_usd = 1000,
+           planned_loss_usd = 2 * planned_loss_usd,
+           stress_limit_usd = greatest(stress_limit_usd, 2 * planned_loss_usd),
            policy = policy || '{\"drawdown_limit\":\"100.00\"}'",
     )
     .await;

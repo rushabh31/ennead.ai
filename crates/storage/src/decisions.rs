@@ -3,6 +3,7 @@
 use crate::admission::{self, ApproveInput};
 use crate::idempotency::{self, Lookup};
 use crate::research::{self, MandateState, ResearchData};
+use crate::risk_decision::RiskDecisionRow;
 use crate::trace::{self, NewEvent};
 use crate::tx::{self, Tx};
 use crate::{activity, connections, limits, settlement, StorageError};
@@ -623,6 +624,11 @@ struct PolicyFacts {
     /// Overnight-paper design 6/8: read for a Market run whose snapshot holds overnight; `None`
     /// otherwise (an overnight proposal without them is refused: fails closed).
     overnight: Option<OvernightFacts>,
+    /// The run itself (its own entries are left out of the sector exposure).
+    run: RunId,
+    /// Market runs: (instrument_id, account open plus pending notional in its sector) for the
+    /// sector cap (`risk::sector`); an instrument missing here refuses (fails closed).
+    sectors: Vec<(String, Decimal)>,
 }
 
 /// What an overnight entry needs from the venue and the corporate-action source.
@@ -828,6 +834,8 @@ pub(crate) async fn current_mandate_at(
         market: Vec::new(),
         quotes: Vec::new(),
         overnight,
+        run,
+        sectors: Vec::new(),
     };
     let mut current = CurrentMandate { state, facts };
     // The symbols of the run's decisions; a proposal being submitted adds its own.
@@ -848,6 +856,7 @@ pub(crate) async fn current_mandate_at(
 }
 
 /// A Market run trades a real venue instrument on the wall clock; fixture instruments are `SYN:*`.
+/// Sizing exempts only `SYN:` from the sector clamp (stricter than this gate), so nothing loosens.
 fn market_run(simulated: bool, instrument: &str) -> bool {
     !simulated && !instrument.starts_with("SYN:")
 }
@@ -863,6 +872,15 @@ impl CurrentMandate {
         instrument: &str,
         symbol: &str,
     ) -> Result<(), StorageError> {
+        let f = &self.facts;
+        if market_run(f.simulated, instrument) && !f.sectors.iter().any(|(i, _)| i == instrument) {
+            // An unmapped symbol is its own sector.
+            let sector = crate::sectors::sector_of(tx, instrument)
+                .await?
+                .unwrap_or_else(|| instrument.to_string());
+            let held = crate::sectors::sector_exposure(tx, account, f.run, &sector).await?;
+            self.facts.sectors.push((instrument.to_string(), held));
+        }
         let f = &self.facts;
         if market_run(f.simulated, instrument) && !f.quotes.iter().any(|q| q.symbol == symbol) {
             if let Some(q) = crate::market_data::latest_quote(tx, account, symbol).await? {
@@ -934,7 +952,12 @@ async fn recompute_market(
         Some(s) => Some(load_manifest(tx, &s.strategy_version).await?),
         None => None,
     };
-    let r = crate::market_proposal::recompute(&snap.terms, manifest.as_ref(), mandate);
+    let r = crate::market_proposal::recompute(
+        &snap.terms,
+        manifest.as_ref(),
+        mandate,
+        snap.sector_held,
+    );
     Ok(Recomputed {
         selected: r.selected,
         assessment: r.assessment,
@@ -1279,8 +1302,32 @@ pub(crate) fn gate_live(
     overnight_not_paper(m, e.proposal)
         .or_else(|| risk::evaluate_gates(&gate_context(m, authority, e, live_ready)))
         .or_else(|| risk::evaluate_policy(&policy_context(m, e.proposal, e.priced_at)))
+        .or_else(|| sector_cap(m, e.proposal))
         .or_else(|| market_price_moved(m, e.proposal))
         .or_else(|| corporate_action(m, e.proposal))
+}
+
+/// D10 (a): the account's exposure in the entry's sector stays within `risk::sector` of the
+/// mandate's capital, on paper and live alike. Market runs only: a fixture instrument (`SYN:`)
+/// sizes up to the whole capital by design, and the seed-42 replays stay unchanged.
+fn sector_cap(m: &CurrentMandate, p: &Proposal) -> Option<(GateCode, String)> {
+    if !market_run(m.facts.simulated, &p.instrument_id) {
+        return None;
+    }
+    let refused = || {
+        let g = GateCode::ExposureLimit;
+        Some((g, g.message(None, None)))
+    };
+    let Some((_, held)) = m.facts.sectors.iter().find(|(i, _)| *i == p.instrument_id) else {
+        return refused();
+    };
+    let (Some(notional), Some(cap)) = (
+        p.limit_price.checked_mul(Decimal::from(p.quantity)),
+        risk::sector::sector_cap(m.capital),
+    ) else {
+        return refused();
+    };
+    risk::sector::sector_check(*held, notional, cap)
 }
 
 /// Whether `p` holds overnight: its session time stop, or the Market snapshot's hold.
@@ -1479,25 +1526,11 @@ async fn release_usage_reservations(tx: &mut Tx<'_>, run: &RunRow) -> Result<(),
     if total.is_zero() {
         return Ok(());
     }
-    let created_at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT created_at FROM desk.workflow_run
-          WHERE tenant_id = desk.current_tenant() AND run_id = $1",
-    )
-    .bind(run.run_id.as_uuid())
-    .fetch_one(&mut **tx)
-    .await?;
-    let day = format!("{}|{}", created_at.date_naive(), run.mandate_id);
-    for (scope, key) in [("run", run.run_id.to_string()), ("day", day)] {
-        sqlx::query(
-            "UPDATE desk.usage_budget SET reserved_usd = GREATEST(reserved_usd - $3, 0)
-              WHERE tenant_id = desk.current_tenant() AND scope = $1 AND scope_key = $2",
-        )
-        .bind(scope)
-        .bind(key)
-        .bind(total)
-        .execute(&mut **tx)
+    // M1: every budget row of the run (run, mandate day, and the Market day cap) in lock order.
+    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT desk.current_tenant()")
+        .fetch_one(&mut **tx)
         .await?;
-    }
+    crate::usage::release_reserved(tx, TenantId::from_uuid(tenant), run.run_id, total).await?;
     Ok(())
 }
 
@@ -1911,6 +1944,31 @@ fn approval_requested(run: &RunRow, d: &DecisionRow) -> NewEvent {
     ev
 }
 
+/// `risk.rejected`: the refusal and, when the sizing was explained, its binding, caps and
+/// quantity (no generated id in the payload).
+fn risk_rejected(
+    run: &RunRow,
+    decision: DecisionId,
+    code: &str,
+    message: &str,
+    risk: Option<&RiskDecisionRow>,
+) -> NewEvent {
+    let mut payload = json!({ "reason_code": code, "message": message });
+    if let (Some(r), Some(map)) = (risk, payload.as_object_mut()) {
+        if let Value::Object(fields) = r.event_fields() {
+            map.extend(fields);
+        }
+    }
+    account_event(
+        run,
+        Some(decision),
+        EventType::RiskRejected,
+        decision,
+        "Risk refused the entry.",
+        payload,
+    )
+}
+
 async fn set_awaiting(
     tx: &mut Tx<'_>,
     run: RunId,
@@ -2069,8 +2127,32 @@ async fn submit_in_tx(
     insert_decision(tx, tenant, &decision, s.now).await?;
     run.decided = Some(p.decided_at);
     trace::append(tx, tenant, approval_requested(&run, &decision)).await?;
+    // S2: the risk decision of the submission, refused or not, in the decision's transaction.
+    let risk = match &server.assessment.explained {
+        Some(explained) => {
+            let row = RiskDecisionRow::of(
+                run_id,
+                Some(decision.decision_id),
+                explained,
+                failed.as_ref().map(|(c, m)| (c.as_str(), m.as_str())),
+                &mandate.policy_digest,
+                s.now,
+            )?;
+            crate::risk_decision::record(tx, &row).await?;
+            Some(row)
+        }
+        None => None,
+    };
     match failed {
         Some((code, message)) => {
+            let ev = risk_rejected(
+                &run,
+                decision.decision_id,
+                code.as_str(),
+                &message,
+                risk.as_ref(),
+            );
+            trace::append(tx, tenant, ev).await?;
             let template = tape_template(&run, "run.abstained")?;
             let blocked = Blocked {
                 code: code.as_str(),
@@ -2101,13 +2183,74 @@ async fn read_outcome(
     Ok((d, dto))
 }
 
+/// S2: T1 refused the decision's terms (its own transaction rolled back), so their risk decision
+/// is stored refused with the caps sized before, and `risk.rejected` is appended. Once per
+/// decision: nothing is added when its latest row is already refused.
+async fn refuse_risk_in_tx(
+    t: &mut Tx<'_>,
+    tenant: TenantId,
+    run: &RunRow,
+    decision: DecisionId,
+    code: &str,
+    message: &str,
+    now: DateTime<Utc>,
+) -> Result<(), StorageError> {
+    let risk = match crate::risk_decision::for_decision(t, decision).await? {
+        Some(prior) if !prior.authorized => return Ok(()),
+        Some(prior) => {
+            let row = RiskDecisionRow {
+                authorized: false,
+                gate_code: Some(code.to_string()),
+                gate_message: Some(message.to_string()),
+                as_of: now,
+                ..prior
+            };
+            crate::risk_decision::record(t, &row).await?;
+            Some(row)
+        }
+        None => None,
+    };
+    let ev = risk_rejected(run, decision, code, message, risk.as_ref());
+    trace::append(t, tenant, ev).await?;
+    Ok(())
+}
+
+/// T1 refused a person's approval: the refused risk decision is committed (see
+/// [`refuse_risk_in_tx`]) but the run does not abstain; the decision stays pending, so the
+/// person may approve again once the refusal clears.
+pub(crate) async fn refuse_approval(
+    pool: &PgPool,
+    tenant: TenantId,
+    decision: DecisionId,
+    code: String,
+    message: String,
+    now: DateTime<Utc>,
+) -> Result<(), StorageError> {
+    let args = Arc::new((code, message));
+    tx::with_retry(pool, tenant, move |t| {
+        let args = args.clone();
+        async move {
+            let d = load_decision(t, decision, true).await?;
+            if d.status != DecisionStatus::PendingApproval {
+                return Ok(());
+            }
+            let run = load_run(t, d.run_id).await?;
+            refuse_risk_in_tx(t, tenant, &run, decision, &args.0, &args.1, now).await
+        }
+        .boxed()
+    })
+    .await
+}
+
 /// T1 refused a mandate-authorised entry: a completed business decision, so the run abstains.
 async fn reject_unadmitted(
     pool: &PgPool,
     tenant: TenantId,
     run_id: RunId,
+    decision: DecisionId,
     code: String,
     message: String,
+    now: DateTime<Utc>,
 ) -> Result<(), StorageError> {
     let args = Arc::new((code, message));
     tx::with_retry(pool, tenant, move |t| {
@@ -2119,6 +2262,7 @@ async fn reject_unadmitted(
             if run.status.is_terminal() || admitted(t, run_id).await? {
                 return Ok(());
             }
+            refuse_risk_in_tx(t, tenant, &run, decision, &args.0, &args.1, now).await?;
             let template = tape_template(&run, "run.abstained")?;
             let blocked = Blocked {
                 code: &args.0,
@@ -2245,18 +2389,9 @@ pub(crate) async fn admit_mandate_authorized(
     };
     match admission::accept_gated(pool, &principal, input, true, gate).await {
         Ok(_) => {}
-        Err(StorageError::Api(e))
-            if matches!(
-                e.code,
-                ErrorCode::PolicyRejected
-                    | ErrorCode::Paused
-                    | ErrorCode::RequoteRequired
-                    | ErrorCode::Expired
-                    | ErrorCode::LiveDisabled
-            ) =>
-        {
+        Err(StorageError::Api(e)) if admission::t1_refusal(e.code) => {
             let code = e.gate.map_or(e.code.as_str(), GateCode::as_str);
-            reject_unadmitted(pool, tenant, run, code.into(), e.message).await?;
+            reject_unadmitted(pool, tenant, run, id, code.into(), e.message, now).await?;
         }
         Err(e) => return Err(e),
     }

@@ -8,6 +8,10 @@ use storage::clock::ClockAction;
 #[cfg(test)]
 pub(crate) mod plan_options;
 #[cfg(test)]
+mod position_agent;
+#[cfg(test)]
+mod position_commands;
+#[cfg(test)]
 mod tests;
 
 fn invalid(message: impl Into<String>) -> ApiErrorResponse {

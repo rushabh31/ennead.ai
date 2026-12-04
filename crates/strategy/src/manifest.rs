@@ -716,7 +716,11 @@ mod atr_stop_tests {
         assert!(cap > Decimal::from(-400), "ema-crossover's -50 bp cap");
         assert_eq!(atr_stop_offset_bp(&m, &bars), None, "beyond the cap");
         let mut wide = m.clone();
-        wide.relative_exit.as_mut().unwrap().protective_stop.offset_bp = Decimal::from(-800);
+        wide.relative_exit
+            .as_mut()
+            .unwrap()
+            .protective_stop
+            .offset_bp = Decimal::from(-800);
         assert_eq!(atr_stop_offset_bp(&wide, &bars), Some(Decimal::from(-400)));
         assert_eq!(atr_stop_offset_bp(&wide, &bars[..1]), None, "too few bars");
     }

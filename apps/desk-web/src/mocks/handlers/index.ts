@@ -9,8 +9,9 @@ import { discovery } from './discovery';
 import { room } from './room';
 import { shell } from './shell';
 import { evidence } from './evidence';
+import { rustDesign } from './rustDesign';
 
-export const areas = { shell, desk, room, book, agents, admin, evidence, calibrations, discovery } as const;
+export const areas = { shell, desk, room, book, agents, admin, evidence, calibrations, discovery, rustDesign } as const;
 export type Area = keyof typeof areas;
 
 /** operation id -> handler, merged from every area; an operation handled twice is a bug. */

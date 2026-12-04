@@ -109,3 +109,32 @@ Design: `docs/superpowers/specs/2026-12-03-one-command-setup-design.md`. No cont
 | Path | Owner |
 |---|---|
 | `ennead`, `tests/cli/**`, `apps/deskctl/src/{api,main}.rs` (in-container session, `connection save-paper-setup`), `.github/workflows/ci.yml` and `Makefile` (shellcheck and the script tests), `apps/docs/content/docs/getting-started/*.mdx`, `apps/docs/content/docs/index.mdx`, `README.md`, `docs/runbooks/live.md`, `deploy/env.example` | ONECMD |
+
+## Rust design rebuild (plan 2026-12-04-rust-design-rebuild.md, added by W0)
+
+
+| Path | Wave 1 | Wave 2 | Wave 3 |
+|---|---|---|---|
+| `contracts/test-vectors/rust-design.json` | L0 (lead) | RO | RO |
+| `contracts/**` (rest), `db/migrations/0043`–`0046`, `crates/domain/src/{events,enums}.rs`, `crates/storage/src/lib.rs`, `services/desk-api/src/routes/mod.rs`, `apps/desk-web/src/api/schema.d.ts` | W0 | RO | RO |
+| `crates/risk/**` | R1 | RO | RO |
+| `crates/execution/**` | X1 | RO | RO |
+| `crates/ledger/tests/rust_design_tape.rs` | L1 | RO | RO |
+| `crates/calibration/**` | C1 | RO | RO |
+| `crates/brokers/**` | B1 | RO | RO |
+| `crates/sim/**` | SIM1 | RO | RO |
+| `services/research-worker/tests/eval/**` | PY1 | RO | RO |
+| `crates/storage/src/funnel.rs` | W0 stub | S1 | API1 (reads) |
+| `crates/storage/src/market_runs.rs`, `services/account-worker/src/market_scan.rs`, `services/account-worker/tests/market_scan.rs` | RO | S1 | RO |
+| `crates/storage/src/{risk_decision,research,market_proposal,admission,decisions}.rs` | W0 stub / RO | S2 | RO |
+| `crates/storage/src/missed.rs` | W0 stub | S3 | API1 (reads) |
+| `crates/storage/src/dispatch.rs`, `services/account-worker/src/dispatch.rs` | RO | S3 | RO |
+| `crates/storage/src/{position_commands,agent_exit}.rs`, `services/desk-api/src/routes/position_commands.rs`, `services/desk-api/src/trading/position_commands.rs` | W0 stub / RO | S4 | RO |
+| `services/desk-api/src/routes/funnel.rs`, `services/desk-api/src/research/funnel.rs` | W0 stub | RO | API1 |
+| `crates/storage/src/summary.rs`, `services/desk-api/src/routes/economics.rs`, `services/desk-api/src/economics/**` | RO | RO | G1 |
+| `apps/desk-web/src/**` except `api/schema.d.ts`, `styles/**` | RO | RO | UI1 |
+| `crates/storage/src/runs_room.rs` | RO | RO | UI2 |
+| `tests/acceptance/tests/rust_design_tape.rs` | n/a | n/a | AC1 |
+| New `crates/storage/tests/*.rs` | creator | creator | creator |
+
+W0 also touched, mechanically, `apps/desk-web/src/api/client.ts` (four entries in the operation map, needed for `pnpm typecheck` after regenerating `schema.d.ts`).

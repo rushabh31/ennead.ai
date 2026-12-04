@@ -280,6 +280,7 @@ async fn economics_auth_scopes_and_tenant_isolation(pool: PgPool) {
         account(&app, "summary"),
         account(&app, "equity-history?range=1M"),
         account(&app, "performance"),
+        account(&app, "outcomes"),
         account(&app, "receipts"),
         format!("/v1/runs/{RUN}/receipt"),
         format!("/v1/runs/{RUN}/receipt/export"),

@@ -1767,6 +1767,8 @@ async fn supervise_tx(
     if let Some(epoch) = epoch {
         crate::lease::check(tx, r.account, epoch).await?;
     }
+    // S4: re-drive accepted operator commands after fills they did not cause (paper only).
+    crate::position_commands::advance_in_tx(tx, &r).await?;
     let market_now = now.filter(|_| r.is_market());
     let expired = match market_now {
         Some(now) => expire_market_entries(tx, run, now).await?,
@@ -2020,7 +2022,8 @@ async fn review_due(
     let policy: ExitPolicy = serde_json::from_value(episode.exit_policy.clone())
         .map_err(|e| StorageError::Conflict(format!("pinned exit policy: {e}")))?;
     let filled_at = match last_fill {
-        Some(at) if r.simulated => r.bar_of(at),
+        // A Market run's watch (the position agent) wakes on paper only; live stays exits-by-rule.
+        Some(at) if r.simulated || (r.is_market() && r.env == Environment::Paper) => r.bar_of(at),
         _ => r.bar,
     };
     if !working && r.bar >= filled_at + policy.review_after_entry_bars {
@@ -2858,6 +2861,9 @@ pub(crate) async fn close_if_flat(
     let Some(episode) = load_episode(tx, run_id).await? else {
         return Ok(());
     };
+    // S4 (Fable wave-2 #1): a booked fill may finish an operator command, also when it closes the
+    // run, after which no supervise tick re-drives it.
+    crate::position_commands::advance_in_tx(tx, &run).await?;
     if episode.held == 0 {
         // Nothing is left to protect: the uncovered-shares page is over.
         resolve_break(

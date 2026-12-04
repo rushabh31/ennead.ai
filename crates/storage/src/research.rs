@@ -501,6 +501,10 @@ pub struct Assessment {
     /// (reason code, exact message)
     pub gate: Option<(&'static str, String)>,
     pub gate_code: Option<GateCode>,
+    /// R1's explanation of the sizing (every cap, the binding one), also when nothing fits;
+    /// `None` when no pair was sized. Pure: only the sites that write a decision or a refusal
+    /// store it (`storage::risk_decision`), never a size preview.
+    pub explained: Option<(risk::SizingInput, risk::SizingExplained)>,
 }
 
 impl Assessment {
@@ -509,6 +513,7 @@ impl Assessment {
             sizing: None,
             gate: Some((code.as_str(), message)),
             gate_code: Some(code),
+            explained: None,
         }
     }
 }
@@ -572,6 +577,7 @@ pub fn assess(
                 sizing: None,
                 gate: Some((NO_ELIGIBLE_CODE, NO_ELIGIBLE_MESSAGE.to_string())),
                 gate_code: None,
+                explained: None,
             }
         });
     };
@@ -633,6 +639,7 @@ pub fn assess_sized(
             expected_model_cost: input.expected_model_cost,
         };
     let allocation = input.allocation_available;
+    let explained = Some((input.clone(), risk::explain_long(&input, None)));
     match risk::size_long(&input) {
         Ok(sizing) => {
             let ctx = gate_context(
@@ -646,6 +653,7 @@ pub fn assess_sized(
                 gate_code: gate.as_ref().map(|(c, _)| *c),
                 gate: gate.map(|(c, msg)| (c.as_str(), msg)),
                 sizing: Some((input, sizing)),
+                explained,
             }
         }
         Err(_) => {
@@ -663,7 +671,10 @@ pub fn assess_sized(
                 };
                 (code, code.message(Some(cash), None))
             });
-            Assessment::blocked(code, message)
+            Assessment {
+                explained,
+                ..Assessment::blocked(code, message)
+            }
         }
     }
 }
@@ -2020,6 +2031,7 @@ pub async fn append_role_event_audited(
 /// vendor news pinned in the run's own snapshot. Every other role's inputs are fixture-only or
 /// are decided by the server at start; its output there is commentary that nothing reads, so
 /// it is refused rather than stored.
+/// Live Market runs; paper adds the crew (`usage::market_roles`).
 pub const MARKET_ROLES: [RoleKey; 1] = [RoleKey::NewsAnalyst];
 
 /// What a role event on a Market run needs from the run: no fixture snapshot exists, so the
@@ -2073,12 +2085,16 @@ async fn append_role_event_in_tx(
     fx: Option<&SessionFixture>,
 ) -> Result<AppendResult, StorageError> {
     let market = market_role_run(tx, e.run_id).await?;
-    if market.is_some() && !MARKET_ROLES.contains(&e.role) {
+    if market
+        .as_ref()
+        .is_some_and(|m| !crate::usage::market_roles(m.environment).contains(&e.role))
+    {
         return Err(StorageError::Api(ApiError::new(
             ErrorCode::PolicyRejected,
             format!(
-                "On a Market run only the News analyst makes a model call; the {} has no Market \
-                 inputs. The server scores, sizes and gates a Market run.",
+                "On a Market run only the News analyst (and on paper the Challenger and the \
+                 Position monitor) makes a model call; the {} has no Market inputs. The server \
+                 scores, sizes and gates a Market run.",
                 e.role.display_name()
             ),
         )));

@@ -95,35 +95,12 @@ pub fn size_long_capped(
     stress_cap_qty: Option<i64>,
 ) -> Result<SizingResult, RiskError> {
     let money = |v: Option<Decimal>| v.ok_or(RiskError::ZeroSize);
-    if i.stop_trigger >= i.entry_limit {
-        return Err(RiskError::InvalidStop);
-    }
-    let loss_per_share = i
-        .entry_limit
-        .checked_sub(i.stop_trigger)
-        .and_then(|v| v.checked_add(i.adverse_execution_per_share))
-        .filter(|v| *v > Decimal::ZERO)
-        .ok_or(RiskError::InvalidStop)?;
-    if i.entry_limit <= Decimal::ZERO || i.lot_size <= 0 || i.fee_reserve < Decimal::ZERO {
-        return Err(RiskError::ZeroSize);
-    }
-    let loss_max = whole_shares(i.planned_loss, loss_per_share);
-    let cash_max = whole_shares(
-        money(i.allocation_available.checked_sub(i.fee_reserve))?,
-        i.entry_limit,
-    );
-    let caps = [
-        (cash_max, Binding::Cash),
-        (loss_max, Binding::PlannedLoss),
-        (i.liquidity_cap_qty, Binding::Liquidity),
-        (i.exposure_cap_qty, Binding::Exposure),
-        (i.sizing_ceiling_qty, Binding::Ceiling),
-        (stress_cap_qty.unwrap_or(i64::MAX), Binding::Stress),
-    ];
+    let (loss_per_share, caps) = caps(i, stress_cap_qty)?;
+    let (cash_max, loss_max) = (caps[0].1, caps[1].1);
     // `min_by_key` keeps the first of equal caps, which is the binding precedence.
-    let (cap, binding) = caps
+    let (binding, cap) = caps
         .into_iter()
-        .min_by_key(|(q, _)| *q)
+        .min_by_key(|(_, q)| *q)
         .ok_or(RiskError::ZeroSize)?;
     let quantity = cap.max(0) / i.lot_size * i.lot_size;
     if quantity == 0 {
@@ -150,4 +127,40 @@ pub fn size_long_capped(
         planned_loss_at_stop,
         stress_loss,
     })
+}
+
+/// The loss per share and every cap's quantity in binding precedence (cash, planned loss,
+/// liquidity, exposure, ceiling, then stress only when given). Shared by [`size_long_capped`] and
+/// `explain::explain_long`.
+pub(crate) fn caps(
+    i: &SizingInput,
+    stress_cap_qty: Option<i64>,
+) -> Result<(Decimal, Vec<(Binding, i64)>), RiskError> {
+    let money = |v: Option<Decimal>| v.ok_or(RiskError::ZeroSize);
+    if i.stop_trigger >= i.entry_limit {
+        return Err(RiskError::InvalidStop);
+    }
+    let loss_per_share = i
+        .entry_limit
+        .checked_sub(i.stop_trigger)
+        .and_then(|v| v.checked_add(i.adverse_execution_per_share))
+        .filter(|v| *v > Decimal::ZERO)
+        .ok_or(RiskError::InvalidStop)?;
+    if i.entry_limit <= Decimal::ZERO || i.lot_size <= 0 || i.fee_reserve < Decimal::ZERO {
+        return Err(RiskError::ZeroSize);
+    }
+    let loss_max = whole_shares(i.planned_loss, loss_per_share);
+    let cash_max = whole_shares(
+        money(i.allocation_available.checked_sub(i.fee_reserve))?,
+        i.entry_limit,
+    );
+    let mut caps = vec![
+        (Binding::Cash, cash_max),
+        (Binding::PlannedLoss, loss_max),
+        (Binding::Liquidity, i.liquidity_cap_qty),
+        (Binding::Exposure, i.exposure_cap_qty),
+        (Binding::Ceiling, i.sizing_ceiling_qty),
+    ];
+    caps.extend(stress_cap_qty.map(|q| (Binding::Stress, q)));
+    Ok((loss_per_share, caps))
 }

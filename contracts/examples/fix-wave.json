@@ -996,6 +996,272 @@
         "expires_at": "2026-12-01T15:01:00Z",
         "live_acknowledged": true
       }
+    },
+    {
+      "name": "risk decision with binding stress cap (rust-design sizing)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RiskDecision",
+      "instance": {
+        "authorized": true,
+        "quantity": 400,
+        "binding": "stress",
+        "caps": {
+          "cash": 1999,
+          "planned_loss": 1000,
+          "liquidity": 100000,
+          "exposure": 100000,
+          "ceiling": 100000,
+          "stress": 400
+        },
+        "gate_code": null,
+        "gate_message": null,
+        "policy_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "as_of": "2026-11-20T15:05:00Z"
+      }
+    },
+    {
+      "name": "risk decision refused with zero size still lists caps",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RiskDecision",
+      "instance": {
+        "authorized": false,
+        "quantity": 0,
+        "binding": "planned_loss",
+        "caps": {
+          "cash": 1999,
+          "planned_loss": 0,
+          "liquidity": 100000,
+          "exposure": 100000,
+          "ceiling": 100000
+        },
+        "gate_code": "LOSS_LIMIT",
+        "gate_message": "Proposed exposure exceeds a loss limit.",
+        "policy_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "as_of": "2026-11-20T15:05:00Z"
+      }
+    },
+    {
+      "name": "risk caps as a list is rejected",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RiskDecision",
+      "valid": false,
+      "instance": {
+        "authorized": true,
+        "quantity": 400,
+        "binding": "stress",
+        "caps": [
+          [
+            "cash",
+            1999
+          ]
+        ],
+        "gate_code": null,
+        "gate_message": null,
+        "policy_digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "as_of": "2026-11-20T15:05:00Z"
+      }
+    },
+    {
+      "name": "risk caps with an unknown cap name is rejected",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/RiskCaps",
+      "valid": false,
+      "instance": {
+        "margin": 10
+      }
+    },
+    {
+      "name": "selection funnel row: scan no with pair codes",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/FunnelRow",
+      "instance": {
+        "mandate_id": "00000000-0000-4000-8000-000000000004",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "symbol": "KITE",
+        "session_date": "2026-11-20",
+        "bar": 30,
+        "scan_key": "scan:2026-11-20",
+        "qualified": false,
+        "reason_code": "SCORE_NOT_POSITIVE",
+        "pairs": [
+          {
+            "strategy_version": "event-continuation@6",
+            "code": "SCORE_NOT_POSITIVE"
+          },
+          {
+            "strategy_version": "gap-drift@2",
+            "code": "SPREAD_LIMIT"
+          }
+        ],
+        "inputs": {
+          "spread_bp": "18.20",
+          "quote_age_ms": 400
+        },
+        "codes_digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "run_id": null,
+        "as_of": "2026-11-20T15:30:00Z"
+      }
+    },
+    {
+      "name": "missed opportunity: skipped price (rust-design skipped_price)",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/MissedOpportunity",
+      "instance": {
+        "intent_id": "00000000-0000-4000-8000-000000000070",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "decision_id": "00000000-0000-4000-8000-000000000071",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "symbol": "KITE",
+        "code": "SKIPPED_PRICE",
+        "entry_cap": "50.02",
+        "max_slippage_bp": "10.00",
+        "bid": "50.08",
+        "ask": "50.10",
+        "quote_at": "2026-11-20T15:06:00Z",
+        "refusals": 3,
+        "at": "2026-11-20T15:08:00Z"
+      }
+    },
+    {
+      "name": "missed opportunity with a float price is rejected",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/MissedOpportunity",
+      "valid": false,
+      "instance": {
+        "intent_id": "00000000-0000-4000-8000-000000000070",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "decision_id": "00000000-0000-4000-8000-000000000071",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "environment": "paper",
+        "symbol": "KITE",
+        "code": "ENTRY_EXPIRED",
+        "entry_cap": 50.02,
+        "max_slippage_bp": "10.00",
+        "bid": null,
+        "ask": null,
+        "quote_at": null,
+        "refusals": 0,
+        "at": "2026-11-20T15:08:00Z"
+      }
+    },
+    {
+      "name": "operator command: take profit 25 percent",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/OperatorCommandInput",
+      "instance": {
+        "action": "TakeProfitPercent",
+        "percent_bp": 2500,
+        "expected_held_qty": 1000
+      }
+    },
+    {
+      "name": "operator command with an unknown action is rejected",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/OperatorCommandInput",
+      "valid": false,
+      "instance": {
+        "action": "BuyMore",
+        "expected_held_qty": 1000
+      }
+    },
+    {
+      "name": "operator command receipt: accepted take profit",
+      "schema": "openapi/desk-api.v1.yaml#/components/schemas/OperatorCommandReceipt",
+      "instance": {
+        "command_id": "00000000-0000-4000-8000-000000000080",
+        "episode_id": "00000000-0000-4000-8000-000000000081",
+        "action": "TakeProfitPercent",
+        "status": "Accepted",
+        "requested_qty": null,
+        "requested_percent_bp": 2500,
+        "accepted_start_qty": 1000,
+        "desired_residual_qty": 750,
+        "remainder_owner": "agent",
+        "controller_epoch": 0,
+        "clicked_at": "2026-11-20T15:10:00Z",
+        "accepted_at": "2026-11-20T15:10:01Z"
+      }
+    },
+    {
+      "name": "entry.skipped event",
+      "schema": "schemas/event-envelope.v1.json",
+      "instance": {
+        "schema_version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000060",
+        "type": "entry.skipped",
+        "seq": 1,
+        "tenant_id": "00000000-0000-4000-8000-000000000001",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "environment": "paper",
+        "parent_event_ids": [],
+        "correlation_id": "00000000-0000-4000-8000-000000001042",
+        "producer": "account.gateway",
+        "occurred_at": "2026-11-20T15:12:00Z",
+        "recorded_at": "2026-11-20T15:12:00Z",
+        "evidence_refs": [],
+        "summary": "entry.skipped example.",
+        "payload": {
+          "intent_id": "00000000-0000-4000-8000-000000000070",
+          "code": "SKIPPED_PRICE",
+          "refusals": 3
+        },
+        "tape": false
+      }
+    },
+    {
+      "name": "operator.command event",
+      "schema": "schemas/event-envelope.v1.json",
+      "instance": {
+        "schema_version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000060",
+        "type": "operator.command",
+        "seq": 1,
+        "tenant_id": "00000000-0000-4000-8000-000000000001",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "environment": "paper",
+        "parent_event_ids": [],
+        "correlation_id": "00000000-0000-4000-8000-000000001042",
+        "producer": "api",
+        "occurred_at": "2026-11-20T15:12:00Z",
+        "recorded_at": "2026-11-20T15:12:00Z",
+        "evidence_refs": [],
+        "summary": "operator.command example.",
+        "payload": {
+          "action": "CloseAll",
+          "status": "Completed",
+          "qty": 500
+        },
+        "tape": false
+      }
+    },
+    {
+      "name": "risk.reserved event with binding and caps",
+      "schema": "schemas/event-envelope.v1.json",
+      "instance": {
+        "schema_version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000060",
+        "type": "risk.reserved",
+        "seq": 1,
+        "tenant_id": "00000000-0000-4000-8000-000000000001",
+        "account_id": "00000000-0000-4000-8000-000000000002",
+        "run_id": "00000000-0000-4000-8000-000000001042",
+        "environment": "paper",
+        "parent_event_ids": [],
+        "correlation_id": "00000000-0000-4000-8000-000000001042",
+        "producer": "account.admission",
+        "occurred_at": "2026-11-20T15:12:00Z",
+        "recorded_at": "2026-11-20T15:12:00Z",
+        "evidence_refs": [],
+        "summary": "risk.reserved example.",
+        "payload": {
+          "binding": "stress",
+          "caps": {
+            "cash": 1999,
+            "planned_loss": 1000,
+            "liquidity": 100000,
+            "exposure": 100000,
+            "ceiling": 100000,
+            "stress": 400
+          },
+          "quantity": 400
+        },
+        "tape": false
+      }
     }
   ]
 }
