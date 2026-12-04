@@ -104,7 +104,7 @@ The scan is recorded in `desk.discovery_scan` (counts `considered`, `passed_filt
 
 `PUT /v1/mandates/{mandateId}/discovery` with `follow_discovery` (scope `mandate:write`, stored in `desk.mandate_discovery`; absent means false). On a live mandate the change re-locks an unlocked live account.
 
-`storage::discovery::mandate_symbols` decides a mandate's tradable symbols: its `allowed_symbols`, plus, when it follows discovery, the eligible symbols of its connection's newest scan whose calibration is still valid, minus excludes.
+`storage::discovery::mandate_symbols` decides a mandate's tradable symbols: its `allowed_symbols`, plus, when it follows discovery, the eligible symbols of its connection's newest scan whose calibration is still valid, minus excludes. A paper mandate in the exploration lane also watches that scan's calibrated candidates that showed no edge (still unexpired), because the lane exists to trade when nothing shows an edge; a live mandate can never be in the lane.
 
 ## Market scan
 
