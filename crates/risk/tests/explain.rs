@@ -3,7 +3,6 @@
 use risk::explain::{explain_long, SizingExplained};
 use risk::sizing::{size_long_capped, Binding, SizingInput};
 use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use serde_json::{json, Value};
 
 fn load(text: &str) -> Value {
